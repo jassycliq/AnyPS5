@@ -1949,7 +1949,9 @@ struct WriteTracker {
         auto& pages = found->second.pages;
         const auto blockStart = blockBegin(block);
         for (auto page = (std::max(begin, blockStart) - blockStart) / WritePageBytes; page < pages.size() && blockStart + page * WritePageBytes < end; ++page) pages[page] = 0;
-        if (std::ranges::all_of(pages, [](std::uint64_t stamp) { return stamp == 0; })) rewatchPages.erase(found);
+        if (std::ranges::any_of(pages, [](std::uint64_t stamp) { return stamp != 0; })) return;
+        rewatchPages.erase(found);
+        rewatchStamps.erase(block);
     }
 
     bool blockPartWatched(std::uint64_t first, std::uint64_t stop) const {
@@ -3166,10 +3168,9 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
-    if (count != 0 && (!tracker.rewatchStamps.empty() || !tracker.rewatchPages.empty())) {
+    if (count != 0 && !tracker.rewatchPages.empty()) {
         for (std::size_t index = 0; index < count; ++index) {
             for (auto block = tracker.blockOf(parts[index].first); block <= tracker.blockOf(parts[index].stop - 1); ++block) {
-                tracker.rewatchStamps.erase(block);
                 tracker.forgetRewatchedPages(block, parts[index].first, parts[index].stop);
             }
         }

@@ -560,6 +560,8 @@ struct HostImports {
     std::map<std::pair<std::uint64_t, std::uint64_t>, ImportRefusal> refusals;
     std::map<std::pair<std::uint64_t, std::uint64_t>, EvictingRefusal> evictingRefusals;
     std::map<std::pair<std::uint64_t, std::uint64_t>, GateRefusal> gateRefusals;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> trapRefusals;
+    std::atomic<std::size_t> trapRefusalCount{0};
     // Registry generation the imports were last reconciled with.
     std::uint64_t refreshedGeneration = 0;
     std::vector<RefreshedRange> refreshedRanges;
@@ -856,6 +858,26 @@ void noteHeadroom(HostImports& state, std::uint64_t budget, std::uint64_t bytes,
         }
     }
     if (room.filled) room.widestSinceFilled = std::max(room.widestSinceFilled, open);
+}
+
+constexpr std::size_t TrapRefusalLimit = 16;
+constexpr std::uint64_t TrapRefusalFrames = 8;
+
+template<typename Forgotten>
+void forgetTrapRefusals(HostImports& state, Forgotten forgotten) {
+    if (state.trapRefusals.empty()) return;
+    std::erase_if(state.trapRefusals, forgotten);
+    state.trapRefusalCount.store(state.trapRefusals.size(), std::memory_order_release);
+}
+
+void forgetTrapRefusals(HostImports& state) {
+    forgetTrapRefusals(state, [](const auto&) { return true; });
+}
+
+void rememberTrapRefusal(HostImports& state, std::uint64_t base, std::uint64_t bytes) {
+    state.trapRefusals.insert_or_assign(std::pair{base, bytes}, state.framesEnded);
+    if (state.trapRefusals.size() > TrapRefusalLimit) state.trapRefusals.erase(std::min_element(state.trapRefusals.begin(), state.trapRefusals.end(), [](const auto& left, const auto& right) { return left.second < right.second; }));
+    state.trapRefusalCount.store(state.trapRefusals.size(), std::memory_order_release);
 }
 
 class UntrappedImport {
@@ -3145,7 +3167,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         return nullptr;
     }
     const UntrappedImport untrapped(base, bytes);
-    if (!untrapped.Held()) return gaveUp("read traps over its pages");
+    if (!untrapped.Held()) {
+        rememberTrapRefusal(state, base, bytes);
+        return gaveUp("read traps over its pages");
+    }
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
     ImportConstruction owner(context, base, bytes);
     auto& entry = owner.entry;
@@ -3365,6 +3390,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         it = state.refusals.erase(it);
     }
     if (trace) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx ok (%zu live, %.1f MiB live, %.1f MiB ever)%s by %s\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), state.imports.size() + 1, state.liveBytes / 1048576.0, importedBytes / 1048576.0, joined ? ", joined at bind" : "", ImportRequesterName(requester));
+    forgetTrapRefusals(state, [&](const auto& refusal) { return base <= refusal.first.first && refusal.first.first + refusal.first.second <= base + bytes; });
     entry.joined = joined;
     entry.lastUse = ++state.useCounter;
     state.pendingImports.insert(base);
@@ -3462,6 +3488,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.refusals.clear();
         state.evictingRefusals.clear();
         state.gateRefusals.clear();
+        forgetTrapRefusals(state);
         state.ceiling = 0;
         state.allocationFailures = 0;
         state.allocationFailed = false;
@@ -3490,6 +3517,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     if (generation == state.refreshedGeneration) return;
     state.refreshedGeneration = generation;
     state.gateRefusals.clear();
+    forgetTrapRefusals(state);
     const auto budget = effectiveBudget(context, state);
     const auto window = importWindow.load(std::memory_order_relaxed);
     const bool whole = window == 0 || window != state.refreshedWindow;
@@ -3726,6 +3754,7 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     resetGrowthFloor(state);
     state.refreshedGeneration = current;
     state.gateRefusals.clear();
+    forgetTrapRefusals(state);
     state.pendingImports.clear();
     return true;
 }
@@ -7280,6 +7309,7 @@ void ClearHostImports(VkDevice device) {
     state.refusals.clear();
     state.evictingRefusals.clear();
     state.gateRefusals.clear();
+    forgetTrapRefusals(state);
     state.ceiling = 0;
     state.allocationFailures = 0;
     state.allocationFailed = false;
@@ -7539,6 +7569,7 @@ void NoteHostImportFrame() {
     state.previousFrameFloor = state.frameFloor;
     state.frameFloor = state.useCounter + 1;
     ++state.framesEnded;
+    forgetTrapRefusals(state, [&](const auto& refusal) { return state.framesEnded - refusal.second >= TrapRefusalFrames; });
 }
 
 std::uint64_t HostImportEpoch() {
@@ -8060,6 +8091,16 @@ bool ReadTrappableHostImportCovers(const Context& context, std::uint64_t address
         if (!entry.dmaBuf && !context.readTrapsOverHostPointerImports) return false;
     }
     return true;
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> HostImportsRefusedOverReadTraps() {
+    auto& state = Imports();
+    if (state.trapRefusalCount.load(std::memory_order_acquire) == 0) return {};
+    std::lock_guard lock(state.mutex);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> refused;
+    refused.reserve(state.trapRefusals.size());
+    for (const auto& [run, frame] : state.trapRefusals) refused.push_back(run);
+    return refused;
 }
 
 bool HostImportSegmentsCover(const Context& context, std::uint64_t address, std::size_t bytes) {

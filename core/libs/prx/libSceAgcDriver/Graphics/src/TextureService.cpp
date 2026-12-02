@@ -50,6 +50,15 @@ std::string RejectionDetail(const DeviceImageKeys::Key& key, const std::string& 
         std::snprintf(text, sizeof(text), " %08x", key[word]);
         message += text;
     }
+    if (key[Abi::SamplerClassWord] != Heap::NoSamplerClass) {
+        char text[40];
+        std::snprintf(text, sizeof(text), ", sampler class 0x%08x, S#", key[Abi::SamplerClassWord]);
+        message += text;
+        for (std::uint32_t word = 0; word < Abi::SamplerWords; ++word) {
+            std::snprintf(text, sizeof(text), " %08x", key[Abi::SamplerWord + word]);
+            message += text;
+        }
+    }
     return message + "): rejected by the driver: " + reason;
 }
 

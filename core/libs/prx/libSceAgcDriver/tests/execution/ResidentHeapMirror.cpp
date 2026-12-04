@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -563,6 +564,27 @@ void ChangedHeapRunsTests(AgcDriver::VulkanDevice& device) {
     if (off) Require(skipped == 0 && full == 0 && verified == 0, "changed heap runs: with the switch off a refresh still skipped runs" + counts);
     else if (verify) Require(verified != 0, "changed heap runs: APS5_VERIFY_CHANGED_HEAP_RUNS verified no refresh" + counts);
     else Require(skipped != 0, "changed heap runs: an unchanged heap run was never skipped" + counts);
+    if (off || verify) return;
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace Switches = AgcDriver::Graphics::RuntimeSwitches;
+    const auto storeAndRead = [&](std::uint32_t value, const std::string& step) {
+        read.Store(LateThread * ThreadStride, value);
+        lockedDispatch();
+        Require(output.Data()[LateThread] == value, "resident heap mirror: changed heap runs, " + step + ": the late thread read " + Hex(output.Data()[LateThread]) + ", expected " + Hex(value));
+        CheckStores(written, "changed heap runs, " + step);
+    };
+    Switches::Assign(RuntimeSwitch::NoChangedHeapRuns, true);
+    const auto toggled = AgcDriver::Graphics::MirrorCounters();
+    storeAndRead(Pattern(LateThread) + 100u, "after switching it off mid-run");
+    lockedDispatch();
+    const auto offline = AgcDriver::Graphics::MirrorCounters();
+    Require(offline.heapRunsSkipped == toggled.heapRunsSkipped, "changed heap runs: after APS5_NO_CHANGED_HEAP_RUNS was switched on mid-run a refresh still skipped runs");
+    Switches::Assign(RuntimeSwitch::NoChangedHeapRuns, false);
+    storeAndRead(Pattern(LateThread) + 200u, "after switching it back on");
+    for (std::uint32_t round = 0; round < 3u; ++round) lockedDispatch();
+    storeAndRead(Pattern(LateThread) + 300u, "after a skip that followed switching it back on");
+    const auto resumed = AgcDriver::Graphics::MirrorCounters();
+    Require(resumed.heapRunWatchFull > offline.heapRunWatchFull && resumed.heapRunsSkipped > offline.heapRunsSkipped, "changed heap runs: switching it back on mid-run did not resubscribe with a full refresh and then skip again (" + std::to_string(resumed.heapRunWatchFull - offline.heapRunWatchFull) + " full passes, " + std::to_string(resumed.heapRunsSkipped - offline.heapRunsSkipped) + " runs skipped)");
 }
 
 struct ImportWindow {

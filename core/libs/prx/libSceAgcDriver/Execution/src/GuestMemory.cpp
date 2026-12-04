@@ -177,9 +177,8 @@ std::size_t blockPosition(const WriteSubscription& subscription, std::uint64_t b
     return static_cast<std::size_t>(std::lower_bound(subscription.blocks.begin(), subscription.blocks.end(), block) - subscription.blocks.begin());
 }
 
-void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+void bumpIndex(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
     if (bytes == 0) return;
-    if (const auto listener = noticeListener.load(std::memory_order_acquire); listener != nullptr) listener(address, bytes, source);
     auto& index = Index();
     if (index.live.load(std::memory_order_acquire) == 0 || brokenSource(source)) return;
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -228,6 +227,12 @@ void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSour
     }
     if (overflowed != 0) index.overflows.fetch_add(overflowed, std::memory_order_relaxed);
     if (timed) index.lookupNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+}
+
+void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+    if (bytes == 0) return;
+    if (const auto listener = noticeListener.load(std::memory_order_acquire); listener != nullptr) listener(address, bytes, source);
+    bumpIndex(address, bytes, source);
 }
 
 void releaseSubscription(WriteSubscription* subscription) {
@@ -2354,7 +2359,7 @@ void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t s
         tracker.refused[block] = generation;
         if (block == bumped) return;
         bumped = block;
-        bumpSubscriptions(tracker.blockBegin(block), WriteBlockBytes, WriteBumpSource::Cpu);
+        bumpIndex(tracker.blockBegin(block), WriteBlockBytes, WriteBumpSource::Cpu);
     });
 }
 #endif

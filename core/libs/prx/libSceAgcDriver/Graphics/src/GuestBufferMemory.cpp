@@ -2419,10 +2419,14 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
     }
     noteReportedBudget(state, configured, set, reported);
     const auto budget = HostImportBudgetWith(configured, set, reported, state.allocationFailed, state.ceiling);
-    if (budget > state.growthFloor) state.growthDue = true;
     // Normal imports stop at the reserve's line; importRunAt lets a promoted run fill up to fullBudget.
+    const auto normalLine = budget - ImportHeat::HotReserve(budget, hotReserveSetting());
+    // Owed runs were refused against the normal line, so only a higher normal line is growth: the
+    // reserve sitting above it is not room they can use, and comparing the whole budget would
+    // rebuild every address space on every build while the reserve is set.
+    if (normalLine > state.growthFloor) state.growthDue = true;
     state.fullBudget = budget;
-    return budget - ImportHeat::HotReserve(budget, hotReserveSetting());
+    return normalLine;
 }
 
 std::string budgetSource(const Context& context, const HostImports& state, std::uint64_t budget) {

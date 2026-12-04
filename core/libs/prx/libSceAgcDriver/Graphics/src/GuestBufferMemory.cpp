@@ -4118,7 +4118,7 @@ void planSpaceMirrors(GuestBufferMemory::AddressSpace& space) {
 
 enum class HeapRefreshCaller : std::uint8_t { Build = 0, Retake, Count };
 constexpr const char* HeapRefreshCallerNames[static_cast<std::size_t>(HeapRefreshCaller::Count)] = {"build", "retake"};
-enum class HeapRefreshStep : std::uint8_t { Accessible = 0, Sync, Collect, Unchanged, Append, Flags, Sweep, Bumps, Count };
+enum class HeapRefreshStep : std::uint8_t { Accessible = 0, Sync, Collect, Unchanged, Append, Flags, Sweep, Bumps, Builds, Count };
 enum class HeapWatchFull : std::uint8_t { NewSpace = 0, Forget, Overflow, Overlap, FlagLimit, Count };
 constexpr std::size_t HeapWatchFulls = static_cast<std::size_t>(HeapWatchFull::Count);
 constexpr std::size_t HeapRefreshSteps = static_cast<std::size_t>(HeapRefreshStep::Count);
@@ -4236,7 +4236,7 @@ void reportHeapRefreshes() {
         if (entry.sampled != 0) {
             const auto sampled = static_cast<double>(entry.sampled);
             const auto& step = entry.stepUs;
-            std::snprintf(line, sizeof(line), " (%llu sampled, %.0f runs each, us per call: accessible %.0f, sync %.0f, collect %.0f, unchanged %.0f, append %.0f, flags %.0f, sweep %.0f, bumps %.0f)", static_cast<unsigned long long>(entry.sampled), static_cast<double>(entry.sampledRuns) / sampled, step[0] / sampled, step[1] / sampled, step[2] / sampled, step[3] / sampled, step[4] / sampled, step[5] / sampled, step[6] / sampled, step[7] / sampled);
+            std::snprintf(line, sizeof(line), " (%llu sampled, %.0f runs each, us per call: accessible %.0f, sync %.0f, collect %.0f, unchanged %.0f, append %.0f, flags %.0f, sweep %.0f, bumps %.0f, source builds %.0f)", static_cast<unsigned long long>(entry.sampled), static_cast<double>(entry.sampledRuns) / sampled, step[0] / sampled, step[1] / sampled, step[2] / sampled, step[3] / sampled, step[4] / sampled, step[5] / sampled, step[6] / sampled, step[7] / sampled, step[8] / sampled);
             text += line;
         }
     }
@@ -4250,6 +4250,7 @@ void reportHeapRefreshes() {
 
 enum class HeapRunMode : std::uint8_t { Off, Batch, Verify };
 constexpr std::size_t HeapRunFlagLimit = 16;
+constexpr std::size_t HeapWatchFlagLimit = 256;
 constexpr std::uint64_t HeapRunVerifyEvery = 16;
 
 HeapRunMode heapRunMode(HeapRefreshCaller caller) {
@@ -4639,6 +4640,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
                             found.clear();
                             sources.changedRanges(&previous, [&](std::uint64_t begin, std::uint64_t end) { heapRunsOverlapping(space, begin, end, unvisited, found); });
                             addFrom(unvisited, found, pos);
+                            if (sample) lap(HeapRefreshStep::Builds);
                         }
                         const auto index = todo[pos++];
                         ++call.visited;
@@ -4653,7 +4655,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
                         ++call.flagged;
                         perRun(index);
                         if (index + 1 >= runs) continue;
-                        if (call.flagged == HeapRunFlagLimit) {
+                        if (call.flagged == HeapWatchFlagLimit) {
                             ++call.full[static_cast<std::size_t>(HeapWatchFull::FlagLimit)];
                             for (auto rest = index + 1; rest < runs; ++rest) perRun(rest);
                             call.visited += runs - index - 1;
@@ -4677,6 +4679,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
                             bumpedRuns(index + 1, found);
                         }
                         addFrom(index + 1, found, pos);
+                        if (sample) lap(HeapRefreshStep::Builds);
                     }
                     call.skipped += runs - std::min<std::size_t>(runs, call.visited);
                 }

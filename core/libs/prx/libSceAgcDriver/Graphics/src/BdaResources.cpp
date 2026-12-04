@@ -628,7 +628,11 @@ void BdaResources::CheckFault() const {
 
 void BdaResources::CheckUse(const BdaResources* record) const {
     const auto& checked = record != nullptr ? *record : *this;
-    if (checked.faultChunk == nullptr) return;
+    if (checked.faultChunk == nullptr) {
+        useChecked = false;
+        useStores.clear();
+        return;
+    }
     const struct Cleared {
         std::span<std::byte> bytes;
         ~Cleared() {
@@ -639,10 +643,11 @@ void BdaResources::CheckUse(const BdaResources* record) const {
 }
 
 void BdaResources::checkFault(const BdaResources& record) const {
-    if (record.faultChunk == nullptr) return;
-    if (&record == this && loopGuardStamp) loopGuardStamp();
+    // Reset first: a check that reads nothing must not leave an earlier use's stores to be taken.
     useChecked = false;
     useStores.clear();
+    if (record.faultChunk == nullptr) return;
+    if (&record == this && loopGuardStamp) loopGuardStamp();
     record.collectStorePages();
     if (!reportOnly) {
         markWrittenPages(record);

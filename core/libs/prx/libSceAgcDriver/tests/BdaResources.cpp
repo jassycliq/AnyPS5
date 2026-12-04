@@ -1439,6 +1439,32 @@ void importRefusedWholeRangeTests(const Context& context) {
     Require(kept != nullptr && kept->buffer == buffer, "the range's window was imported again after a refused whole-range import");
 }
 
+// Runs the [import-heat] report (APS5_PROFILE_DRAW) between address-based builds over a range whose whole-range
+// import is refused, so its lock order and its windows run before a boot reaches the 10 s report.
+void importHeatReportTests(const Context& context) {
+    WindowedRange range(context, 2 * WindowedRange::piece, 4, 3 * 2 * WindowedRange::piece);
+    const auto first = range.First();
+    Require(HostImportFor(range.importing, first + 16, 32) != nullptr, "the first window of the import heat range was not imported");
+    for (int round = 0; round < 8; ++round) {
+        for (int build = 0; build < 2; ++build) {
+            GuestBufferMemory leased(range.importing);
+            leased.AcquireRegistered();
+            leased.AddReadable(first + range.bytes - 64, 32);
+            leased.Upload(true);
+            leased.WriteBack();
+        }
+        const auto counts = ReportImportHeat();
+        if (!counts.profiled) {
+            Require(counts.refusedBytes60 == 0 && counts.heldRefusals == 0 && counts.noDirectBytes == 0, "the import heat report counted without APS5_PROFILE_DRAW");
+            return;
+        }
+        Require(counts.refusedBytes10 <= counts.refusedBytes60, "the 10 s refused pages are not part of the 60 s ones (round " + std::to_string(round) + ")");
+        Require(counts.hotRefusedBytes <= counts.refusedBytes60 && counts.hotRefusedBytes <= counts.hotRunBytes && counts.hotRuns <= counts.refusedRuns60, "the hot refused pages or runs exceed what they sit in (round " + std::to_string(round) + ")");
+        Require(counts.heldRefusalsFit <= counts.heldRefusals, "more held refusals fit than are held (round " + std::to_string(round) + ")");
+        Require(counts.spaceOnlyBytes + counts.idleBytes == counts.noDirectBytes, "the imports with no direct use do not split into space-only and idle (round " + std::to_string(round) + ")");
+    }
+}
+
 void importPiecesOverAllocationLimitTests(const Context& context) {
     WindowedRange range(context, 2 * WindowedRange::piece, 5);
     const auto first = range.First();
@@ -6045,6 +6071,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     importMappedFailureGenerationTests(context);
     importStaleProbeTests(context, access);
     importRefusedWholeRangeTests(context);
+    importHeatReportTests(context);
     importPartlyCommittedWindowTests(context);
     importPiecesOverAllocationLimitTests(context);
     importNeighbouringEdgesTests(context);

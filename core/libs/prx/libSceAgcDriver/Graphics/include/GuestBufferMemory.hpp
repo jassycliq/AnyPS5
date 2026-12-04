@@ -122,6 +122,24 @@ const char* ImportRequesterName(ImportRequester requester);
 HostImportCounts HostImportCounters();
 std::string FormatHostImportCounts(const HostImportCounts& counts);
 void ReportHostImports();
+// What the [import-heat] lines of the last ReportImportHeat call counted (all 0 without APS5_PROFILE_DRAW).
+struct ImportHeatCounts {
+    bool profiled = false;
+    std::uint64_t noDirectBytes = 0;
+    std::uint64_t spaceOnlyBytes = 0;
+    std::uint64_t idleBytes = 0;
+    std::uint64_t heldRefusals = 0;
+    std::uint64_t heldRefusalsFit = 0;
+    std::uint64_t refusedBytes10 = 0;
+    std::uint64_t refusedBytes60 = 0;
+    std::uint64_t hotRefusedBytes = 0;
+    std::uint64_t hotRunBytes = 0;
+    std::uint64_t refusedRuns60 = 0;
+    std::uint64_t hotRuns = 0;
+};
+// With APS5_PROFILE_DRAW, prints the three [import-heat] lines now and closes a 10 s window, as the 10 s address
+// build report does after its [upload-cache] lines. For tests.
+ImportHeatCounts ReportImportHeat();
 
 // The host import of the registered allocation containing [address, address + bytes), made on demand
 // (alignment and budget permitting), or null. Bytes at `address` are at `HostImportOffset(*import,

@@ -3368,6 +3368,8 @@ struct UploadCounters {
     std::array<std::atomic<std::uint64_t>, UploadOutcomes> bytes{};
     std::atomic<std::uint64_t> overEntries{0};
     std::atomic<std::uint64_t> overBytes{0};
+    std::array<std::atomic<std::uint64_t>, 2> refusedCopies{};
+    std::array<std::atomic<std::uint64_t>, 2> refusedCopyBytes{};
 };
 
 UploadCounters& UploadCounts() {
@@ -6393,6 +6395,38 @@ void reportUploadCache() {
     AgcDriver::ProfilePrint_nid_no_patch("[upload-cache] 10 s, regions/MiB by outcome: %s; evicted over %zu entries %llu, over the byte budget %llu; held %zu entries, %.1f MiB\n", text.c_str(), uploadCacheEntries(), static_cast<unsigned long long>(overEntries - overEntriesSeen), static_cast<unsigned long long>(overBytes - overBytesSeen), held, static_cast<double>(heldBytes) / 1048576.0);
     overEntriesSeen = overEntries;
     overBytesSeen = overBytes;
+    static std::array<std::uint64_t, 2> copiesSeen{};
+    static std::array<std::uint64_t, 2> copyBytesSeen{};
+    std::array<std::uint64_t, 2> copies{};
+    std::array<std::uint64_t, 2> copyBytes{};
+    for (std::size_t kind = 0; kind < 2; ++kind) {
+        copies[kind] = counts.refusedCopies[kind].load(std::memory_order_relaxed) - copiesSeen[kind];
+        copyBytes[kind] = counts.refusedCopyBytes[kind].load(std::memory_order_relaxed) - copyBytesSeen[kind];
+        copiesSeen[kind] += copies[kind];
+        copyBytesSeen[kind] += copyBytes[kind];
+    }
+    static std::deque<std::pair<std::chrono::steady_clock::time_point, std::uint64_t>> samples;
+    const auto now = std::chrono::steady_clock::now();
+    std::array<std::uint64_t, 3> heat{};
+    std::size_t imports = 0;
+    {
+        auto& state = Imports();
+        std::lock_guard lock(state.mutex);
+        samples.emplace_back(now, state.useCounter);
+        while (samples.size() > 1 && now - samples[1].first >= std::chrono::seconds(60)) samples.pop_front();
+        std::uint64_t recent = 0;
+        std::uint64_t minute = 0;
+        for (const auto& [at, counter] : samples) {
+            if (now - at >= std::chrono::seconds(10)) recent = counter;
+            if (now - at >= std::chrono::seconds(60)) minute = counter;
+        }
+        for (const auto& [base, entry] : state.imports) {
+            const auto use = effectiveUse(state, entry);
+            heat[use > recent ? 0 : use > minute ? 1 : 2] += entry.pinnedBytes;
+            ++imports;
+        }
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[upload-cache] imports: %zu holding %.1f MiB pinned, used in the last 10 s %.1f MiB, 10 to 60 s ago %.1f MiB, longer ago %.1f MiB; retired and still pinned %.1f MiB; copies outside imports (10 s): import refused %llu/%.1f MiB, no refusal %llu/%.1f MiB\n", imports, static_cast<double>(heat[0] + heat[1] + heat[2]) / 1048576.0, static_cast<double>(heat[0]) / 1048576.0, static_cast<double>(heat[1]) / 1048576.0, static_cast<double>(heat[2]) / 1048576.0, static_cast<double>(retiredPinnedBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<unsigned long long>(copies[0]), static_cast<double>(copyBytes[0]) / 1048576.0, static_cast<unsigned long long>(copies[1]), static_cast<double>(copyBytes[1]) / 1048576.0);
 }
 
 }
@@ -6400,7 +6434,7 @@ void reportUploadCache() {
 void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     auto& totals = AddressBuilds();
     auto& timing = ThreadAddressTiming();
-    std::lock_guard lock(totals.mutex);
+    std::unique_lock lock(totals.mutex);
     ++totals.builds;
     totals.sums.leaseUs += timing.leaseUs;
     totals.sums.importsUs += timing.importsUs;
@@ -6445,7 +6479,6 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
         const auto step = [&](std::size_t index) { return static_cast<double>(table.stepNs[index] - seen.stepNs[index]) / 1000.0 / tables; };
         AgcDriver::ProfilePrint_nid_no_patch("[bda-table] build steps (10 s, %llu tables), us per table: setup %.1f, gather %.1f, lookup %.1f, alloc %.1f, write %.1f, cache %.1f; first differing heap range: device address only %llu, inserted %llu, removed %llu, other bounds %llu, permissions %llu, past the shorter table %llu (range count changed %llu)\n", delta(table.timedTables, seen.timedTables), step(0), step(1), step(2), step(3), step(4), step(5), delta(table.heapDeviceOnly, seen.heapDeviceOnly), delta(table.heapInserted, seen.heapInserted), delta(table.heapRemoved, seen.heapRemoved), delta(table.heapBounds, seen.heapBounds), delta(table.heapPermissions, seen.heapPermissions), delta(table.heapTail, seen.heapTail), delta(table.heapCountChanged, seen.heapCountChanged));
     }
-    reportUploadCache();
     totals.tableSeen = table;
     totals.spaceSeen = space;
     totals.builds = 0;
@@ -6454,6 +6487,8 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     totals.slowestSnapshotsUs = 0;
     totals.slowestUs = 0;
     totals.snapshotsUs = 0;
+    lock.unlock();
+    reportUploadCache();
 }
 
 bool GuestBufferMemory::HoldsMirror(const std::shared_ptr<ImageMirror>& mirror) const {
@@ -8460,10 +8495,18 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (addressable ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
     std::uint64_t readBytes = 0;
     bool inImport = false;
+    bool importRefused = false;
     if (profile && context.hostImportAlignment != 0) {
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
         inImport = peekImport(state, region.begin, region.end) != nullptr;
+        if (!inImport) {
+            auto at = state.refusals.upper_bound(std::pair{region.begin, std::numeric_limits<std::uint64_t>::max()});
+            for (int step = 0; step < 4 && at != state.refusals.begin() && !importRefused; ++step) {
+                --at;
+                importRefused = at->first.first + at->first.second > region.begin;
+            }
+        }
     }
     const auto allocateStart = std::chrono::steady_clock::now();
     if (region.sparse && region.buffer == nullptr && (region.hostBacked || region.writable)) {
@@ -8593,6 +8636,8 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         else {
             ++noImport;
             noImportBytes += bufferBytes;
+            UploadCounts().refusedCopies[importRefused ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+            UploadCounts().refusedCopyBytes[importRefused ? 0 : 1].fetch_add(bufferBytes, std::memory_order_relaxed);
             auto& bucket = outside[region.begin >> 28u];
             ++bucket.first;
             bucket.second += bufferBytes;

@@ -834,6 +834,15 @@ struct HookSyncStats {
     double waitedMs = 0;
     std::array<std::uint64_t, SizeBuckets> rangeBuckets{};
     std::array<std::uint64_t, SizeBuckets> accessBuckets{};
+    // Split by what the access hit: a written V#'s note, or only a store reach. unrun counts the
+    // syncs whose bytes came out unchanged although the target had not run (not needed).
+    struct ByNote {
+        std::uint64_t count = 0, unrun = 0;
+        double waitedMs = 0;
+    };
+    ByNote exactNotes, reachNotes;
+    // Noted ranges by wait, to name the ranges the time goes to (begin, end of the noted range).
+    std::map<std::pair<std::uint64_t, std::uint64_t>, ByNote> byRange;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
 
@@ -881,6 +890,17 @@ void ReportHookSyncs(HookSyncStats& stats) {
     for (std::size_t i = 0; i < SizeBuckets; ++i) {
         if (stats.accessBuckets[i] == 0) continue;
         std::snprintf(text, sizeof(text), " %s %llu", SizeBucketNames[i], static_cast<unsigned long long>(stats.accessBuckets[i]));
+        report += text;
+    }
+    std::snprintf(text, sizeof(text), "; by note: written V# %llu/%.0fms (%llu not needed), store reach only %llu/%.0fms (%llu not needed)", count(stats.exactNotes.count), stats.exactNotes.waitedMs, count(stats.exactNotes.unrun), count(stats.reachNotes.count), stats.reachNotes.waitedMs, count(stats.reachNotes.unrun));
+    report += text;
+    std::vector<std::pair<const std::pair<std::uint64_t, std::uint64_t>*, const HookSyncStats::ByNote*>> ranges;
+    ranges.reserve(stats.byRange.size());
+    for (const auto& [range, totals] : stats.byRange) ranges.emplace_back(&range, &totals);
+    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.second->waitedMs > b.second->waitedMs; });
+    report += "; noted ranges by wait (begin+size: count/ms, not needed):";
+    for (std::size_t i = 0; i < ranges.size() && i < 5; ++i) {
+        std::snprintf(text, sizeof(text), " 0x%llx+0x%llx: %llu/%.0fms u%llu", static_cast<unsigned long long>(ranges[i].first->first), static_cast<unsigned long long>(ranges[i].first->second - ranges[i].first->first), count(ranges[i].second->count), ranges[i].second->waitedMs, count(ranges[i].second->unrun));
         report += text;
     }
     report += "; top by wait (queue packet site frames: count/ms, unchanged open/unsignaled/signaled, changed, stores, avg range/access):";
@@ -948,6 +968,14 @@ public:
         }();
         ++(totals.outcomes.*outcome);
         ++(stats.outcomes.*outcome);
+        if (info.has_value()) {
+            const bool unrun = outcome == &HookSyncOutcomes::unchangedOpen || outcome == &HookSyncOutcomes::unchangedPending;
+            for (auto* note : {info->exactStore ? &stats.exactNotes : &stats.reachNotes, &stats.byRange[{info->rangeBegin, info->rangeEnd}]}) {
+                ++note->count;
+                note->waitedMs += ms;
+                if (unrun) ++note->unrun;
+            }
+        }
         if (now - stats.lastReport > std::chrono::seconds(10)) ReportHookSyncs(stats);
     }
     HookSyncScope(const HookSyncScope&) = delete;
@@ -4879,18 +4907,26 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
     // The same choice SyncThrough makes: the open batch forces a full Sync, otherwise the newest
     // overlapping in-flight batch is the target. Of that batch's ranges the first overlapping one
     // is reported (a dispatch notes each written V# once, so it is the range the access hit).
+    // The first overlapping range is reported; exact says whether any overlapping note there is a
+    // written V# rather than a store reach.
+    bool exact = false;
     const auto firstOverlap = [&](const Batch& batch) -> const std::pair<std::uint64_t, std::uint64_t>* {
-        for (const auto& range : batch.writes) {
-            if (address < range.second && range.first < end) return &range;
+        const std::pair<std::uint64_t, std::uint64_t>* first = nullptr;
+        exact = false;
+        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+            const auto& range = batch.writes[index];
+            if (address >= range.second || range.first >= end) continue;
+            if (first == nullptr) first = &range;
+            if (batch.writeValues[index] != ReachValue) exact = true;
         }
-        return nullptr;
+        return first;
     };
     // With SyncThrough disabled every hit is a full Sync: the open batch (if any) is submitted and
     // everything in flight finishes, whichever batch noted the range.
     const bool syncAll = !SyncThroughEnabled();
     const auto allBatches = inFlight.size() + (open != nullptr ? 1 : 0);
     if (open != nullptr) {
-        if (const auto* range = firstOverlap(*open)) return PendingWriteInfo{submissions + 1, true, false, range->first, range->second, inFlight.size() + 1};
+        if (const auto* range = firstOverlap(*open)) return PendingWriteInfo{submissions + 1, true, false, range->first, range->second, inFlight.size() + 1, exact};
     }
     std::size_t finished = inFlight.size();
     for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it, --finished) {
@@ -4898,8 +4934,8 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
         if (range == nullptr) continue;
         // In flight means submitted, so the fence is live; signaled = the GPU already ran it.
         const bool signaled = gpuDone(**it);
-        if (syncAll) return PendingWriteInfo{submissions + (open != nullptr ? 1 : 0), open != nullptr, signaled, range->first, range->second, allBatches};
-        return PendingWriteInfo{(*it)->serial, false, signaled, range->first, range->second, finished};
+        if (syncAll) return PendingWriteInfo{submissions + (open != nullptr ? 1 : 0), open != nullptr, signaled, range->first, range->second, allBatches, exact};
+        return PendingWriteInfo{(*it)->serial, false, signaled, range->first, range->second, finished, exact};
     }
     return std::nullopt;
 }

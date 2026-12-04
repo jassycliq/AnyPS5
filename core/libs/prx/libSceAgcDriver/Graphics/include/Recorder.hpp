@@ -389,6 +389,9 @@ public:
         std::uint64_t rangeBegin;
         std::uint64_t rangeEnd;
         std::size_t batchesToFinish;
+        // Whether a written V#'s note overlaps the access in the target batch; false means only an
+        // address-based build's store reach (every range its stores could touch) overlapped it.
+        bool exactStore;
     };
     std::optional<PendingWriteInfo> DescribePendingWrite(std::uint64_t address, std::size_t bytes) const;
     // Ends and submits the open batch without waiting.

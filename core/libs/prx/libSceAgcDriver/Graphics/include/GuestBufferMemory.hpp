@@ -333,6 +333,10 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryImports = 0;
     std::uint64_t heapRetryOwed = 0;
     std::uint64_t heapRetryRetakes = 0;
+    // dissolvedOverlap by cause.
+    std::uint64_t dissolvedPartialView = 0;
+    std::uint64_t dissolvedWriteOverRead = 0;
+    std::uint64_t dissolvedPartialSnapshot = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 

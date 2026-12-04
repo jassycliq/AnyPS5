@@ -3351,7 +3351,35 @@ std::size_t uploadCacheBudget() {
     return bytes;
 }
 
-constexpr std::size_t uploadCacheEntries = 256;
+std::size_t uploadCacheEntries() {
+    static const std::size_t entries = [] {
+        const char* value = std::getenv("APS5_UPLOAD_CACHE_ENTRIES");
+        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull;
+        return static_cast<std::size_t>(parsed != 0 ? parsed : 256ull);
+    }();
+    return entries;
+}
+
+enum class UploadOutcome : std::uint8_t { Prepared = 0, Written, Snapshot, Hit, NoEntry, Changed, Untracked, ChangedWhileCopied, Oversize, Inserted, Count };
+constexpr std::size_t UploadOutcomes = static_cast<std::size_t>(UploadOutcome::Count);
+
+struct UploadCounters {
+    std::array<std::atomic<std::uint64_t>, UploadOutcomes> regions{};
+    std::array<std::atomic<std::uint64_t>, UploadOutcomes> bytes{};
+    std::atomic<std::uint64_t> overEntries{0};
+    std::atomic<std::uint64_t> overBytes{0};
+};
+
+UploadCounters& UploadCounts() {
+    static UploadCounters counts;
+    return counts;
+}
+
+void countUpload(UploadOutcome outcome, std::uint64_t bytes) {
+    auto& counts = UploadCounts();
+    counts.regions[static_cast<std::size_t>(outcome)].fetch_add(1, std::memory_order_relaxed);
+    counts.bytes[static_cast<std::size_t>(outcome)].fetch_add(bytes, std::memory_order_relaxed);
+}
 
 UploadCopies& UploadCopyCache() {
     static UploadCopies copies;
@@ -3494,9 +3522,9 @@ std::shared_ptr<Buffer> refreshSparseUpload(const Context& context, const Upload
     return buffer;
 }
 
-void insertUploaded(const Context& context, std::uint64_t begin, const UploadCopies::Pieces& backed, std::size_t bytes, VkBufferUsageFlags usage, const std::shared_ptr<Buffer>& buffer, std::uint64_t generation, std::shared_ptr<const UploadCopies::Spans> sparseSpans = {}) {
+bool insertUploaded(const Context& context, std::uint64_t begin, const UploadCopies::Pieces& backed, std::size_t bytes, VkBufferUsageFlags usage, const std::shared_ptr<Buffer>& buffer, std::uint64_t generation, std::shared_ptr<const UploadCopies::Spans> sparseSpans = {}) {
     const auto budget = uploadCacheBudget();
-    if (budget == 0 || (!generation && !sparseSpans) || bytes > budget) return;
+    if (budget == 0 || (!generation && !sparseSpans) || bytes > budget) return false;
     auto& copies = UploadCopyCache();
     const UploadCopies::Key key{begin, bytes, usage};
     std::lock_guard lock(copies.mutex);
@@ -3506,7 +3534,8 @@ void insertUploaded(const Context& context, std::uint64_t begin, const UploadCop
         copies.bytes -= std::get<1>(found->first);
         copies.entries.erase(found);
     }
-    while (!copies.recency.empty() && (copies.bytes + bytes > budget || copies.entries.size() >= uploadCacheEntries)) {
+    while (!copies.recency.empty() && (copies.bytes + bytes > budget || copies.entries.size() >= uploadCacheEntries())) {
+        (copies.entries.size() >= uploadCacheEntries() ? UploadCounts().overEntries : UploadCounts().overBytes).fetch_add(1, std::memory_order_relaxed);
         const auto oldest = copies.entries.find(copies.recency.front());
         copies.bytes -= std::get<1>(oldest->first);
         copies.entries.erase(oldest);
@@ -3515,6 +3544,7 @@ void insertUploaded(const Context& context, std::uint64_t begin, const UploadCop
     copies.recency.push_back(key);
     copies.entries.emplace(key, UploadCopies::Entry{buffer, generation, backed, std::move(sparseSpans), std::prev(copies.recency.end())});
     copies.bytes += bytes;
+    return true;
 }
 
 void forgetUploaded(const Context& context, std::uint64_t begin, std::size_t bytes, VkBufferUsageFlags usage) {
@@ -6327,6 +6357,46 @@ bool GuestBufferMemory::WritesOverlap(std::uint64_t address, std::size_t bytes) 
     return std::any_of(writes.begin(), writes.end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; });
 }
 
+namespace {
+
+void reportUploadCache() {
+    static std::array<std::uint64_t, UploadOutcomes> regionsSeen{};
+    static std::array<std::uint64_t, UploadOutcomes> bytesSeen{};
+    static std::uint64_t overEntriesSeen = 0;
+    static std::uint64_t overBytesSeen = 0;
+    auto& counts = UploadCounts();
+    std::array<std::uint64_t, UploadOutcomes> regions{};
+    std::array<std::uint64_t, UploadOutcomes> bytes{};
+    for (std::size_t outcome = 0; outcome < UploadOutcomes; ++outcome) {
+        regions[outcome] = counts.regions[outcome].load(std::memory_order_relaxed) - regionsSeen[outcome];
+        bytes[outcome] = counts.bytes[outcome].load(std::memory_order_relaxed) - bytesSeen[outcome];
+        regionsSeen[outcome] += regions[outcome];
+        bytesSeen[outcome] += bytes[outcome];
+    }
+    const auto overEntries = counts.overEntries.load(std::memory_order_relaxed);
+    const auto overBytes = counts.overBytes.load(std::memory_order_relaxed);
+    std::size_t held = 0;
+    std::size_t heldBytes = 0;
+    {
+        auto& copies = UploadCopyCache();
+        std::lock_guard lock(copies.mutex);
+        held = copies.entries.size();
+        heldBytes = copies.bytes;
+    }
+    std::string text;
+    constexpr const char* names[UploadOutcomes] = {"prepared", "written", "snapshot", "hits", "no entry", "changed", "untracked", "changed while copied", "over the byte budget", "inserted"};
+    for (std::size_t outcome = 0; outcome < UploadOutcomes; ++outcome) {
+        char part[96];
+        std::snprintf(part, sizeof(part), "%s%s %llu/%.1f MiB", outcome == 0 ? "" : outcome == static_cast<std::size_t>(UploadOutcome::Untracked) ? "; after the copy: " : ", ", names[outcome], static_cast<unsigned long long>(regions[outcome]), static_cast<double>(bytes[outcome]) / 1048576.0);
+        text += part;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[upload-cache] 10 s, regions/MiB by outcome: %s; evicted over %zu entries %llu, over the byte budget %llu; held %zu entries, %.1f MiB\n", text.c_str(), uploadCacheEntries(), static_cast<unsigned long long>(overEntries - overEntriesSeen), static_cast<unsigned long long>(overBytes - overBytesSeen), held, static_cast<double>(heldBytes) / 1048576.0);
+    overEntriesSeen = overEntries;
+    overBytesSeen = overBytes;
+}
+
+}
+
 void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     auto& totals = AddressBuilds();
     auto& timing = ThreadAddressTiming();
@@ -6375,6 +6445,7 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
         const auto step = [&](std::size_t index) { return static_cast<double>(table.stepNs[index] - seen.stepNs[index]) / 1000.0 / tables; };
         AgcDriver::ProfilePrint_nid_no_patch("[bda-table] build steps (10 s, %llu tables), us per table: setup %.1f, gather %.1f, lookup %.1f, alloc %.1f, write %.1f, cache %.1f; first differing heap range: device address only %llu, inserted %llu, removed %llu, other bounds %llu, permissions %llu, past the shorter table %llu (range count changed %llu)\n", delta(table.timedTables, seen.timedTables), step(0), step(1), step(2), step(3), step(4), step(5), delta(table.heapDeviceOnly, seen.heapDeviceOnly), delta(table.heapInserted, seen.heapInserted), delta(table.heapRemoved, seen.heapRemoved), delta(table.heapBounds, seen.heapBounds), delta(table.heapPermissions, seen.heapPermissions), delta(table.heapTail, seen.heapTail), delta(table.heapCountChanged, seen.heapCountChanged));
     }
+    reportUploadCache();
     totals.tableSeen = table;
     totals.spaceSeen = space;
     totals.builds = 0;
@@ -8406,9 +8477,12 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     const auto allocated = region.bufferEnd != 0 ? region.bufferEnd - region.begin : bytes;
     const bool written = region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(bytes));
     const bool cacheable = region.buffer == nullptr && (region.hostBacked || region.writable) && !written;
+    if (profile && !cacheable) countUpload(region.buffer != nullptr ? UploadOutcome::Prepared : written ? UploadOutcome::Written : UploadOutcome::Snapshot, allocated);
     std::uint64_t uploadGeneration = 0;
     if (cacheable) {
-        if (auto cached = findUploaded(context, region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), usage, uploadGeneration)) {
+        if (auto cached = findUploaded(context, region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), usage, uploadGeneration); cached == nullptr) {
+            if (profile) countUpload(uploadGeneration != 0 ? UploadOutcome::Changed : UploadOutcome::NoEntry, allocated);
+        } else {
             bool unchanged = true;
             {
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::BufferUpload);
@@ -8421,6 +8495,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
                     unchanged = uploadUnchanged(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), uploadGeneration);
                 }
             }
+            if (profile) countUpload(unchanged ? UploadOutcome::Hit : UploadOutcome::Changed, allocated);
             if (unchanged) {
                 region.buffer = std::move(cached);
                 region.snapshot.clear();
@@ -8498,7 +8573,11 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     }
     if (sparseSpans) insertUploaded(context, region.begin, region.backed, allocated, usage, region.buffer, 0, std::move(sparseSpans));
     region.snapshot.clear();
-    if (uploadGeneration != 0 && uploadUnchanged(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), uploadGeneration)) insertUploaded(context, region.begin, region.backed, static_cast<std::size_t>(allocated), usage, region.buffer, uploadGeneration);
+    if (cacheable) {
+        const bool unchanged = uploadGeneration != 0 && uploadUnchanged(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), uploadGeneration);
+        const bool kept = unchanged && insertUploaded(context, region.begin, region.backed, static_cast<std::size_t>(allocated), usage, region.buffer, uploadGeneration);
+        if (profile) countUpload(kept ? UploadOutcome::Inserted : uploadGeneration == 0 ? UploadOutcome::Untracked : unchanged ? UploadOutcome::Oversize : UploadOutcome::ChangedWhileCopied, allocated);
+    }
     if (profile) readUs.fetch_add(microsecondsSince(readStart), std::memory_order_relaxed);
     if (profile) {
         static AgcDriver::Mutex reasonsMutex;

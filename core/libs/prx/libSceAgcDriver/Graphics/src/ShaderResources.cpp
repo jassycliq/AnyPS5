@@ -52,6 +52,7 @@
 #include "ImageTableAbi.hpp"
 #include <cstring>
 #include <limits>
+#include <iterator>
 #include <list>
 #include <map>
 #include <optional>
@@ -8446,6 +8447,271 @@ void ShaderResources::WatchSynchronousUse() {
     for (const auto& [begin, end] : reachable) WriteWatch::Report({"GPU address-store reach", nullptr, origin.kind, origin.program, -1, begin, end, origin.batch, StoreHistory::Path::GpuWriteNote, StoreHistory::Reach});
 }
 
+namespace {
+
+// Store-reach narrowing (APS5_NARROW_STORE_REACH): an address-based dispatch notes every writable
+// region its address table reaches as pending GPU writes, so a CPU read anywhere in those heaps
+// waits for it. Each program's checked uses report what they really stored (their written ranges
+// and resident store pages); once a program's span set stops growing for APS5_NARROW_STORE_SOAK
+// finished uses in a row, its later uses note only those spans (or nothing, for a program that
+// stored nothing in all of them). A finished use that stored outside its spans is a miss: the
+// program goes back to learning when the missed span lies in a mapping newer than its learned
+// ones (a remap, at most three times), and keeps full reach for good otherwise, as it does when a
+// check overflowed or did not run for a narrowed use. "shadow" learns and counts the same way but
+// still notes full reach.
+namespace StoreReach {
+
+enum class Mode { Off, Shadow, Live };
+
+Mode ModeSetting() {
+    static const Mode mode = [] {
+        const char* value = std::getenv("APS5_NARROW_STORE_REACH");
+        if (value == nullptr || *value == '\0' || std::string_view(value) == "0") return Mode::Off;
+        return std::string_view(value) == "shadow" ? Mode::Shadow : Mode::Live;
+    }();
+    return mode;
+}
+
+unsigned SpanShift() {
+    static const unsigned shift = [] {
+        const char* value = std::getenv("APS5_NARROW_STORE_SPAN_KIB");
+        const auto kib = value != nullptr ? std::strtoull(value, nullptr, 10) : 64ull;
+        return kib >= 4 ? static_cast<unsigned>(std::bit_width(kib) - 1) + 10u : 16u;
+    }();
+    return shift;
+}
+
+unsigned Soak() {
+    static const unsigned soak = [] {
+        const char* value = std::getenv("APS5_NARROW_STORE_SOAK");
+        const auto runs = value != nullptr ? std::strtoul(value, nullptr, 10) : 8ul;
+        return runs != 0 ? static_cast<unsigned>(runs) : 8u;
+    }();
+    return soak;
+}
+
+constexpr std::size_t MaxSpans = 4096;
+constexpr unsigned MaxRelearns = 3;
+constexpr unsigned MaxMissPrints = 32;
+
+struct Program {
+    std::vector<std::uint64_t> spans; // sorted span indices (address >> SpanShift)
+    unsigned quietRuns = 0;
+    unsigned relearns = 0;
+    bool narrowed = false;
+    bool demoted = false;
+    const char* demotedBy = nullptr;
+    std::uint64_t narrowedSerial = 0;
+    std::uint64_t fullSubmissions = 0; // in this report window
+};
+
+struct Window {
+    std::uint64_t narrowedSubmissions = 0;
+    std::uint64_t emptySubmissions = 0;
+    std::uint64_t fullNoProgram = 0;
+    std::uint64_t fullNoCompletion = 0;
+    std::uint64_t fullLearning = 0;
+    std::uint64_t fullDemoted = 0;
+    std::uint64_t reachBytes = 0;
+    std::uint64_t keptBytes = 0;
+    std::uint64_t verified = 0;
+    std::uint64_t unverified = 0;
+    std::uint64_t missesOutside = 0;
+    std::uint64_t missesOverflow = 0;
+    std::uint64_t relearned = 0;
+};
+
+struct State {
+    AgcDriver::Mutex mutex;
+    std::unordered_map<std::uint64_t, Program> programs;
+    Window window;
+    unsigned missPrints = 0;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+State& state() {
+    static auto* value = new State;
+    return *value;
+}
+
+bool contains(const Program& program, std::uint64_t span) {
+    return std::binary_search(program.spans.begin(), program.spans.end(), span);
+}
+
+void demote(Program& program, const char* why) {
+    program.demoted = true;
+    program.narrowed = false;
+    program.demotedBy = why;
+    program.spans.clear();
+    program.spans.shrink_to_fit();
+}
+
+std::uint64_t newestSerial(const Program& program) {
+    std::uint64_t newest = 0;
+    std::uint64_t lastEnd = 0;
+    for (const auto span : program.spans) {
+        const auto address = span << SpanShift();
+        if (address < lastEnd) continue;
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+        if (range == nullptr) continue;
+        newest = std::max(newest, range->backingSerial);
+        lastEnd = range->address + range->bytes;
+    }
+    return newest;
+}
+
+void printMiss(State& reach, std::uint64_t programAddress, std::uint64_t address, const char* outcome) {
+    if (reach.missPrints >= MaxMissPrints) return;
+    ++reach.missPrints;
+    std::fprintf(stderr, "[store-reach] miss: program 0x%llx stored at 0x%llx outside its %llu KiB spans: %s%s\n", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(address), static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), outcome, reach.missPrints == MaxMissPrints ? " (no more miss lines)" : "");
+}
+
+// One finished use of a program: what it stored, or nothing when its check overflowed or did not run.
+void Learn(std::uint64_t programAddress, const std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>& stores) {
+    auto& reach = state();
+    std::lock_guard lock(reach.mutex);
+    auto& program = reach.programs[programAddress];
+    if (program.demoted) return;
+    if (!stores) {
+        ++reach.window.unverified;
+        if (program.narrowed) {
+            ++reach.window.missesOverflow;
+            printMiss(reach, programAddress, 0, "its store check overflowed or did not run, full reach from now on");
+            demote(program, "unchecked use");
+        } else {
+            program.quietRuns = 0;
+        }
+        return;
+    }
+    ++reach.window.verified;
+    const auto shift = SpanShift();
+    std::vector<std::uint64_t> used;
+    for (const auto& [begin, end] : *stores) {
+        if (end <= begin) continue;
+        for (auto span = begin >> shift; span <= (end - 1) >> shift; ++span) {
+            used.push_back(span);
+            if (used.size() > MaxSpans * 4) break;
+        }
+    }
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+    if (program.narrowed) {
+        const auto missed = std::find_if(used.begin(), used.end(), [&](std::uint64_t span) { return !contains(program, span); });
+        if (missed == used.end()) return;
+        ++reach.window.missesOutside;
+        const auto address = *missed << shift;
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+        const bool remapped = range == nullptr || range->backingSerial > program.narrowedSerial;
+        if (remapped && program.relearns < MaxRelearns) {
+            ++program.relearns;
+            ++reach.window.relearned;
+            program.narrowed = false;
+            program.quietRuns = 0;
+            printMiss(reach, programAddress, address, "in a newer mapping, learning again");
+        } else {
+            printMiss(reach, programAddress, address, remapped ? "in a newer mapping after three re-learns, full reach from now on" : "mappings unchanged, full reach from now on");
+            demote(program, remapped ? "re-learn limit" : "store outside spans");
+            return;
+        }
+    }
+    std::vector<std::uint64_t> merged;
+    merged.reserve(program.spans.size() + used.size());
+    std::set_union(program.spans.begin(), program.spans.end(), used.begin(), used.end(), std::back_inserter(merged));
+    if (merged.size() > MaxSpans) {
+        ++reach.window.missesOverflow;
+        demote(program, "too many spans");
+        return;
+    }
+    program.quietRuns = merged.size() == program.spans.size() ? program.quietRuns + 1 : 0;
+    program.spans = std::move(merged);
+    if (!program.narrowed && program.quietRuns >= Soak()) {
+        program.narrowed = true;
+        program.narrowedSerial = newestSerial(program);
+    }
+}
+
+// The reach a use of programAddress notes. Ranges come back clipped to the program's spans when it
+// is narrowed (Live only; Shadow counts the same but returns the reach unchanged).
+void Narrow(std::uint64_t programAddress, bool completes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reachable) {
+    const auto mode = ModeSetting();
+    auto& reach = state();
+    std::lock_guard lock(reach.mutex);
+    std::uint64_t reachBytes = 0;
+    for (const auto& [begin, end] : reachable) reachBytes += end - begin;
+    reach.window.reachBytes += reachBytes;
+    Program* program = programAddress != 0 ? &reach.programs[programAddress] : nullptr;
+    const auto full = [&](std::uint64_t& counter) {
+        ++counter;
+        reach.window.keptBytes += reachBytes;
+        if (program != nullptr) ++program->fullSubmissions;
+    };
+    if (program == nullptr) full(reach.window.fullNoProgram);
+    else if (!completes) full(reach.window.fullNoCompletion);
+    else if (program->demoted) full(reach.window.fullDemoted);
+    else if (!program->narrowed) full(reach.window.fullLearning);
+    else {
+        ++(program->spans.empty() ? reach.window.emptySubmissions : reach.window.narrowedSubmissions);
+        const auto shift = SpanShift();
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+        for (std::size_t at = 0; at < program->spans.size();) {
+            auto last = at;
+            while (last + 1 < program->spans.size() && program->spans[last + 1] == program->spans[last] + 1) ++last;
+            const auto begin = program->spans[at] << shift;
+            const auto end = (program->spans[last] + 1) << shift;
+            for (const auto& [reachBegin, reachEnd] : reachable) {
+                const auto clippedBegin = std::max(begin, reachBegin);
+                const auto clippedEnd = std::min(end, reachEnd);
+                if (clippedBegin < clippedEnd) kept.emplace_back(clippedBegin, clippedEnd);
+            }
+            at = last + 1;
+        }
+        for (const auto& [begin, end] : kept) reach.window.keptBytes += end - begin;
+        if (mode == Mode::Live) reachable = std::move(kept);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - reach.lastReport < std::chrono::seconds(10)) return;
+    reach.lastReport = now;
+    std::size_t learning = 0, narrowed = 0, empty = 0, demoted = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> busiest; // full-reach submissions, program
+    for (auto& [address, entry] : reach.programs) {
+        if (entry.demoted) ++demoted;
+        else if (entry.narrowed) ++(entry.spans.empty() ? empty : narrowed);
+        else ++learning;
+        if (entry.fullSubmissions != 0) busiest.emplace_back(entry.fullSubmissions, address);
+        entry.fullSubmissions = 0;
+    }
+    std::sort(busiest.begin(), busiest.end(), std::greater<>());
+    const auto& w = reach.window;
+    const auto fullTotal = w.fullNoProgram + w.fullNoCompletion + w.fullLearning + w.fullDemoted;
+    std::fprintf(stderr, "[store-reach] %s, %llu KiB spans, soak %u: programs learning %zu, narrowed %zu, empty-store %zu, demoted %zu; submissions narrowed %llu, empty %llu, full reach %llu (no program %llu, no completion %llu, learning %llu, demoted %llu); reach noted %llu of %llu MiB%s; finished uses checked %llu, unchecked %llu; misses outside spans %llu, overflow or unchecked %llu; re-learns on remap %llu\n",
+        mode == Mode::Live ? "live" : "shadow", static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), Soak(), learning, narrowed, empty, demoted,
+        static_cast<unsigned long long>(w.narrowedSubmissions), static_cast<unsigned long long>(w.emptySubmissions), static_cast<unsigned long long>(fullTotal),
+        static_cast<unsigned long long>(w.fullNoProgram), static_cast<unsigned long long>(w.fullNoCompletion), static_cast<unsigned long long>(w.fullLearning), static_cast<unsigned long long>(w.fullDemoted),
+        static_cast<unsigned long long>(w.keptBytes >> 20u), static_cast<unsigned long long>(w.reachBytes >> 20u), mode == Mode::Live ? "" : " (would be; shadow notes all)",
+        static_cast<unsigned long long>(w.verified), static_cast<unsigned long long>(w.unverified), static_cast<unsigned long long>(w.missesOutside), static_cast<unsigned long long>(w.missesOverflow), static_cast<unsigned long long>(w.relearned));
+    if (!busiest.empty()) {
+        std::string line = "[store-reach] full-reach submissions by program (top 5):";
+        char item[128];
+        for (std::size_t at = 0; at < busiest.size() && at < 5; ++at) {
+            const auto& entry = reach.programs[busiest[at].second];
+            const char* stateName = entry.demoted ? entry.demotedBy : entry.narrowed ? "narrowed" : "learning";
+            std::snprintf(item, sizeof(item), " 0x%llx %llu (%s, %u/%u quiet)", static_cast<unsigned long long>(busiest[at].second), static_cast<unsigned long long>(busiest[at].first), stateName, entry.quietRuns, Soak());
+            line += item;
+        }
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+    reach.window = {};
+}
+
+} // namespace StoreReach
+
+} // namespace
+
+void ShaderResources::LearnStoreReach(std::uint64_t program) const {
+    if (StoreReach::ModeSetting() == StoreReach::Mode::Off || program == 0 || bda == nullptr || !usesBda || bdaReadOnly) return;
+    StoreReach::Learn(program, bda->TakeUseStores());
+}
+
 void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token) {
     std::optional<WriteWatch::OriginScope> watchScope;
     if (WriteWatch::Tracking()) watchScope.emplace(watchUse(recorder.OpenSerial(), program, token, nullptr));
@@ -8490,6 +8756,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
     if (usesBda && !bdaReadOnly) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
         guestMemory.AddressStores(reachable);
+        if (StoreReach::ModeSetting() != StoreReach::Mode::Off) StoreReach::Narrow(program, NeedsCompletion(), reachable);
         recorder.NotePendingReach(reachable);
         if (watchScope) {
             const auto origin = WriteWatch::CurrentOrigin();

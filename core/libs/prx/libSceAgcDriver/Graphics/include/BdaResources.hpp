@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -34,6 +35,9 @@ public:
     void CheckFault() const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeWrittenPages() const;
     std::vector<GuestBufferMemory::StorePage> TakeStorePages() const;
+    // What the last checked use stored (its written ranges and resident store pages), or nothing
+    // when that use was not checked (report-only, or no check ran since the last take).
+    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> TakeUseStores() const;
     void RecordStorePageGather(Recorder& recorder) const;
     static std::uint32_t StorePageSlots();
     void CheckUse(const BdaResources* record) const;
@@ -128,6 +132,8 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenPages;
+    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> useStores;
+    mutable bool useChecked = false;
 };
 
 }

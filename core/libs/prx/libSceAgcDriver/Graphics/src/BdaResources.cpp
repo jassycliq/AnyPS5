@@ -641,8 +641,14 @@ void BdaResources::CheckUse(const BdaResources* record) const {
 void BdaResources::checkFault(const BdaResources& record) const {
     if (record.faultChunk == nullptr) return;
     if (&record == this && loopGuardStamp) loopGuardStamp();
+    useChecked = false;
+    useStores.clear();
     record.collectStorePages();
-    if (!reportOnly) markWrittenPages(record);
+    if (!reportOnly) {
+        markWrittenPages(record);
+        for (const auto& page : record.storePages) useStores.emplace_back(page.address, page.address + ShaderRecompiler::BdaAbi::StorePageBytes);
+        useChecked = !record.pagesOverflowed;
+    }
     ShaderRecompiler::BdaAbi::Fault report{};
     std::memcpy(&report, record.faultBytes().data(), sizeof(report));
     if (report.state == ShaderRecompiler::BdaAbi::FaultState::Empty) {
@@ -774,6 +780,11 @@ void BdaResources::checkSrtGuard(const BdaResources& faults) const {
     throw std::runtime_error(message.str());
 }
 
+std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> BdaResources::TakeUseStores() const {
+    if (!std::exchange(useChecked, false)) return std::nullopt;
+    return std::exchange(useStores, {});
+}
+
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BdaResources::TakeWrittenPages() const {
     return std::exchange(writtenPages, {});
 }
@@ -795,6 +806,7 @@ void BdaResources::markWrittenPages(const BdaResources& record) const {
         }
         GuestMemory::MarkPossiblyWritten(begin, bytes);
         writtenPages.emplace_back(begin, end);
+        useStores.emplace_back(begin, end);
     }), "invalid BDA written-page record");
     for (std::uint32_t claim = 0; claim < count; ++claim) {
         const auto slot = words[Abi::WrittenListWord + claim];

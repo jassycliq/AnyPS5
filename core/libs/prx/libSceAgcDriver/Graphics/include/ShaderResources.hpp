@@ -307,6 +307,9 @@ public:
     void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0);
     void WatchSynchronousUse();
     void WriteBackBuffers();
+    // After CheckFaults or WriteBackBuffers of a dispatch of program: teaches the store-reach
+    // narrowing (APS5_NARROW_STORE_REACH) what that use stored.
+    void LearnStoreReach(std::uint64_t program) const;
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
     // Whether a written buffer was copied (its results reach guest memory by the CPU write-back).

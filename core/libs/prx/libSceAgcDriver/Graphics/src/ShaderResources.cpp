@@ -8458,7 +8458,9 @@ namespace {
 // program goes back to learning when the missed span lies in a mapping newer than its learned
 // ones (a remap, at most three times), and keeps full reach for good otherwise, as it does when a
 // check overflowed or did not run for a narrowed use. "shadow" learns and counts the same way but
-// still notes full reach.
+// still notes full reach. Draws are keyed by their stage programs (DrawStoreKey) and learn the
+// same way when they complete; other uses without a program keep full reach. Spans default to
+// 16 MiB (APS5_NARROW_STORE_SPAN_KIB), so allocations sliding inside a pool stay in one span.
 namespace StoreReach {
 
 enum class Mode { Off, Shadow, Live };
@@ -8475,8 +8477,8 @@ Mode ModeSetting() {
 unsigned SpanShift() {
     static const unsigned shift = [] {
         const char* value = std::getenv("APS5_NARROW_STORE_SPAN_KIB");
-        const auto kib = value != nullptr ? std::strtoull(value, nullptr, 10) : 64ull;
-        return kib >= 4 ? static_cast<unsigned>(std::bit_width(kib) - 1) + 10u : 16u;
+        const auto kib = value != nullptr ? std::strtoull(value, nullptr, 10) : 16384ull;
+        return kib >= 4 ? static_cast<unsigned>(std::min<std::uint64_t>(std::bit_width(kib) - 1, 30)) + 10u : 24u;
     }();
     return shift;
 }
@@ -8503,6 +8505,7 @@ struct Program {
     const char* demotedBy = nullptr;
     std::uint64_t narrowedSerial = 0;
     std::uint64_t fullSubmissions = 0; // in this report window
+    std::uint64_t firstStage = 0; // a draw key's first stage program, for the report
 };
 
 struct Window {
@@ -8563,7 +8566,9 @@ std::uint64_t newestSerial(const Program& program) {
 void printMiss(State& reach, std::uint64_t programAddress, std::uint64_t address, const char* outcome) {
     if (reach.missPrints >= MaxMissPrints) return;
     ++reach.missPrints;
-    std::fprintf(stderr, "[store-reach] miss: program 0x%llx stored at 0x%llx outside its %llu KiB spans: %s%s\n", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(address), static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), outcome, reach.missPrints == MaxMissPrints ? " (no more miss lines)" : "");
+    const auto& entry = reach.programs[programAddress];
+    if (entry.firstStage != 0) std::fprintf(stderr, "[store-reach] miss: draw with stage 0x%llx stored at 0x%llx outside its %llu KiB spans: %s%s\n", static_cast<unsigned long long>(entry.firstStage), static_cast<unsigned long long>(address), static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), outcome, reach.missPrints == MaxMissPrints ? " (no more miss lines)" : "");
+    else std::fprintf(stderr, "[store-reach] miss: program 0x%llx stored at 0x%llx outside its %llu KiB spans: %s%s\n", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(address), static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), outcome, reach.missPrints == MaxMissPrints ? " (no more miss lines)" : "");
 }
 
 // One finished use of a program: what it stored, or nothing when its check overflowed or did not run.
@@ -8632,7 +8637,7 @@ void Learn(std::uint64_t programAddress, const std::optional<std::vector<std::pa
 
 // The reach a use of programAddress notes. Ranges come back clipped to the program's spans when it
 // is narrowed (Live only; Shadow counts the same but returns the reach unchanged).
-void Narrow(std::uint64_t programAddress, bool completes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reachable) {
+void Narrow(std::uint64_t programAddress, std::uint64_t firstStage, bool completes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reachable) {
     const auto mode = ModeSetting();
     auto& reach = state();
     std::lock_guard lock(reach.mutex);
@@ -8640,6 +8645,7 @@ void Narrow(std::uint64_t programAddress, bool completes, std::vector<std::pair<
     for (const auto& [begin, end] : reachable) reachBytes += end - begin;
     reach.window.reachBytes += reachBytes;
     Program* program = programAddress != 0 ? &reach.programs[programAddress] : nullptr;
+    if (program != nullptr && firstStage != 0) program->firstStage = firstStage;
     const auto full = [&](std::uint64_t& counter) {
         ++counter;
         reach.window.keptBytes += reachBytes;
@@ -8695,7 +8701,8 @@ void Narrow(std::uint64_t programAddress, bool completes, std::vector<std::pair<
         for (std::size_t at = 0; at < busiest.size() && at < 5; ++at) {
             const auto& entry = reach.programs[busiest[at].second];
             const char* stateName = entry.demoted ? entry.demotedBy : entry.narrowed ? "narrowed" : "learning";
-            std::snprintf(item, sizeof(item), " 0x%llx %llu (%s, %u/%u quiet)", static_cast<unsigned long long>(busiest[at].second), static_cast<unsigned long long>(busiest[at].first), stateName, entry.quietRuns, Soak());
+            if (entry.firstStage != 0) std::snprintf(item, sizeof(item), " draw(0x%llx..) %llu (%s, %u/%u quiet)", static_cast<unsigned long long>(entry.firstStage), static_cast<unsigned long long>(busiest[at].first), stateName, entry.quietRuns, Soak());
+            else std::snprintf(item, sizeof(item), " 0x%llx %llu (%s, %u/%u quiet)", static_cast<unsigned long long>(busiest[at].second), static_cast<unsigned long long>(busiest[at].first), stateName, entry.quietRuns, Soak());
             line += item;
         }
         std::fprintf(stderr, "%s\n", line.c_str());
@@ -8703,16 +8710,40 @@ void Narrow(std::uint64_t programAddress, bool completes, std::vector<std::pair<
     reach.window = {};
 }
 
+void Abandon(std::uint64_t key) {
+    auto& reach = state();
+    std::lock_guard lock(reach.mutex);
+    auto& program = reach.programs[key];
+    if (program.demoted) return;
+    ++reach.window.unverified;
+    demote(program, "no completion");
+}
+
 } // namespace StoreReach
 
 } // namespace
+
+std::uint64_t ShaderResources::DrawStoreKey() const {
+    if (StoreReach::ModeSetting() == StoreReach::Mode::Off || stagePrograms.empty() || bda == nullptr || !usesBda || bdaReadOnly) return 0;
+    std::uint64_t key = 0x9e3779b97f4a7c15ull;
+    for (const auto stage : stagePrograms) {
+        key ^= stage + 0x9e3779b97f4a7c15ull + (key << 6u) + (key >> 2u);
+        key *= 0xff51afd7ed558ccdull;
+    }
+    return key | (std::uint64_t{1} << 63u);
+}
+
+void ShaderResources::AbandonStoreReach(std::uint64_t key) const {
+    if (StoreReach::ModeSetting() == StoreReach::Mode::Off || key == 0) return;
+    StoreReach::Abandon(key);
+}
 
 void ShaderResources::LearnStoreReach(std::uint64_t program) const {
     if (StoreReach::ModeSetting() == StoreReach::Mode::Off || program == 0 || bda == nullptr || !usesBda || bdaReadOnly) return;
     StoreReach::Learn(program, bda->TakeUseStores());
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token) {
+void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token, std::uint64_t storeKey) {
     std::optional<WriteWatch::OriginScope> watchScope;
     if (WriteWatch::Tracking()) watchScope.emplace(watchUse(recorder.OpenSerial(), program, token, nullptr));
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
@@ -8756,7 +8787,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
     if (usesBda && !bdaReadOnly) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
         guestMemory.AddressStores(reachable);
-        if (StoreReach::ModeSetting() != StoreReach::Mode::Off) StoreReach::Narrow(program, NeedsCompletion(), reachable);
+        if (StoreReach::ModeSetting() != StoreReach::Mode::Off) StoreReach::Narrow(program != 0 ? program : storeKey, program != 0 || stagePrograms.empty() ? 0 : stagePrograms.front(), NeedsCompletion(), reachable);
         recorder.NotePendingReach(reachable);
         if (watchScope) {
             const auto origin = WriteWatch::CurrentOrigin();

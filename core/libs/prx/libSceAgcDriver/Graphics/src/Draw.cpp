@@ -3120,8 +3120,11 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
     // finishes the recorder up to the open batch, which holds the kept resources and gets the
     // next serial), or waited for by the caller (any wait releases it at once).
     if (resources->HoldsLease()) CountLeaseOutcome(outcome.waited, outcome.waited ? 0 : recorder.Submissions() + 1, !resources->BdaReadOnly());
-    // Every use of a (possibly shared) resources object registers its GPU writes anew.
-    resources->MarkGpuWrites(recorder);
+    // Every use of a (possibly shared) resources object registers its GPU writes anew. A use that
+    // will complete is keyed for the store-reach narrowing, which learns it at the completion.
+    const auto storeKey = completion || (listed && resources->HasCopiedWrites()) ? resources->DrawStoreKey() : 0;
+    bool learns = false;
+    resources->MarkGpuWrites(recorder, 0, 0, storeKey);
     if (spaceKeep != nullptr) *spaceKeep = resources->ReleaseSpace();
     // The write-back (fault check, copied buffers) runs when the batch completed; a fault is
     // reported by the recorder ("deferred write-back failed") instead of thrown out of the draw.
@@ -3130,11 +3133,13 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
         // (one that fails must not keep indirect dispatches on the CPU), listed after the
         // registration (a throw there leaves nothing behind).
         auto writers = DrawCopiedWriters();
-        recorder.OnComplete([resources, writers] {
+        recorder.OnComplete([resources, writers, storeKey] {
             writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end());
             resources->WriteBackBuffers();
+            resources->LearnStoreReach(storeKey);
             PublishCopiedWriters(*writers);
         });
+        learns = true;
         recorder.OnDiscard([resources, writers] {
             writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end());
             PublishCopiedWriters(*writers);
@@ -3143,10 +3148,21 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
         PublishCopiedWriters(*writers);
         GuestMemory::BreakProofs();
     } else if (completion) {
-        if (use != nullptr) recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); });
-        else if (resources->Reusable()) recorder.OnComplete([resources] { resources->CheckFaults(); });
-        else recorder.OnComplete([resources] { resources->WriteBackBuffers(); });
+        if (use != nullptr) recorder.OnComplete([resources, use, storeKey] {
+            resources->CompleteDrawUse(*use);
+            resources->LearnStoreReach(storeKey);
+        });
+        else if (resources->Reusable()) recorder.OnComplete([resources, storeKey] {
+            resources->CheckFaults();
+            resources->LearnStoreReach(storeKey);
+        });
+        else recorder.OnComplete([resources, storeKey] {
+            resources->WriteBackBuffers();
+            resources->LearnStoreReach(storeKey);
+        });
+        learns = true;
     }
+    if (storeKey != 0 && !learns) resources->AbandonStoreReach(storeKey);
     InlineList<std::uint8_t, 8> storeFlags;
     for (std::size_t index = 0; index < residents.size(); ++index) storeFlags.EmplaceBack(0);
     auto storeNow = storeFlags.Span();

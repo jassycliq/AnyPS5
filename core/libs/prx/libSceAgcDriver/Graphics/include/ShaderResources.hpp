@@ -304,12 +304,19 @@ public:
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
-    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0);
+    // storeKey names the use for the store-reach narrowing when program is 0 (a draw's
+    // DrawStoreKey, given only when the draw registers a completion that learns it).
+    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0, std::uint64_t storeKey = 0);
     void WatchSynchronousUse();
     void WriteBackBuffers();
     // After CheckFaults or WriteBackBuffers of a dispatch of program: teaches the store-reach
     // narrowing (APS5_NARROW_STORE_REACH) what that use stored.
     void LearnStoreReach(std::uint64_t program) const;
+    // A draw's key for the store-reach narrowing: its stage programs folded into one value with
+    // the top bit set (never a program address), or 0 when it has none.
+    std::uint64_t DrawStoreKey() const;
+    // A keyed use that registered no completion after all: its key keeps full reach from now on.
+    void AbandonStoreReach(std::uint64_t key) const;
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
     // Whether a written buffer was copied (its results reach guest memory by the CPU write-back).

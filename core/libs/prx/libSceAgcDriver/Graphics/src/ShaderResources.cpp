@@ -2701,6 +2701,33 @@ double ShaderResources::phase(BuildPhase which) {
 
 namespace {
 
+// Under APS5_PROFILE_DRAW: the first 64 distinct buffer ranges of 64 MiB or more a build binds, with where they came
+// from and how far the registered allocation at their base reaches, to tell a wide descriptor from a merge of many.
+constexpr std::uint64_t WideTraceBytes = 64ull << 20u;
+constexpr std::size_t WideTraceLines = 64;
+
+bool firstWide(std::uint64_t base, std::uint64_t bytes, std::uint64_t program) {
+    static std::mutex mutex;
+    static std::set<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> seen;
+    std::lock_guard lock(mutex);
+    return seen.size() < WideTraceLines && seen.emplace(base, bytes, program).second;
+}
+
+void traceWideBindless(std::uint64_t base, std::uint64_t bytes, std::uint64_t program) {
+    if (bytes < WideTraceBytes || !BuildProfiled() || !firstWide(base, bytes, program)) return;
+    const auto mappedEnd = RegisteredReadableEnd(base);
+    AgcDriver::ProfilePrint_nid_no_patch("[wide-buffer] bindless read range 0x%llx+0x%llx (%.1f MiB) in program 0x%llx; registered readable memory from its base reaches 0x%llx (%.1f MiB)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), bytes / 1048576.0, static_cast<unsigned long long>(program), static_cast<unsigned long long>(mappedEnd), mappedEnd > base ? (mappedEnd - base) / 1048576.0 : 0.0);
+}
+
+void traceWideDescriptor(std::span<const std::uint32_t> words, std::uint64_t boundBytes, std::uint64_t program, std::uint32_t binding, std::uint32_t element, bool written, bool read, bool atomic, std::uint32_t readBound, std::uint32_t extent) {
+    if (boundBytes < WideTraceBytes || !BuildProfiled()) return;
+    const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
+    const auto base = descriptor.Base48();
+    if (!firstWide(base, boundBytes, program)) return;
+    const auto mappedEnd = RegisteredReadableEnd(base);
+    AgcDriver::ProfilePrint_nid_no_patch("[wide-buffer] V# 0x%llx+0x%llx (%.1f MiB bound) in program 0x%llx binding %u element %u: stride %u, records %u, declared 0x%llx, swizzle %d, add tid %d, format %u, out of bounds %u; written %d read %d atomic %d, read bound %u, extent %u; registered readable memory from its base reaches 0x%llx (%.1f MiB)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(boundBytes), boundBytes / 1048576.0, static_cast<unsigned long long>(program), binding, element, static_cast<unsigned>(descriptor.Stride()), descriptor.NumRecords(), static_cast<unsigned long long>(descriptor.GetSize()), descriptor.SwizzleEnabled() ? 1 : 0, descriptor.AddTid() ? 1 : 0, static_cast<unsigned>(descriptor.RawFormat()), static_cast<unsigned>(descriptor.OutOfBounds()), written ? 1 : 0, read ? 1 : 0, atomic ? 1 : 0, readBound, extent, static_cast<unsigned long long>(mappedEnd), mappedEnd > base ? (mappedEnd - base) / 1048576.0 : 0.0);
+}
+
 std::uint32_t IrStage(ShaderRecompiler::ShaderStage stage) {
     using Ir = ShaderRecompiler::IrShaderStage;
     switch (stage) {
@@ -2947,7 +2974,10 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             if (shader.programAddress != 0u) stageShaders.emplace_back(IrStage(shader.stage), shader.programAddress);
             if (shader.programAddress != 0u && std::find(stagePrograms.begin(), stagePrograms.end(), shader.programAddress) == stagePrograms.end()) stagePrograms.push_back(shader.programAddress);
             const VkShaderStageFlags flags = VulkanStage(shader.stage);
-            for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
+            for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) {
+                traceWideBindless(base, bytes, shader.programAddress);
+                guestMemory.AddReadable(base, static_cast<std::size_t>(bytes), true);
+            }
             std::uint64_t stageStorageBuffers = 0;
             std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0;
             Require(stageResources <= context.limits.maxPerStageResources, "shader descriptors exceed per-stage limits");
@@ -3027,6 +3057,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                         const std::uint32_t readBound = element < binding.bufferReadBound.size() ? binding.bufferReadBound[element] : 0u;
                         const auto index = addGuestBuffer(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4), target, indexAddress, indexBytes, written, atomic, read, extent, readBound, noteWritten);
                         allocations[index].program = shader.programAddress;
+                        traceWideDescriptor(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4), allocations[index].size, shader.programAddress, binding.binding, element, written, read, atomic, readBound, extent);
                         const bool classified = element < binding.bufferWritten.size() && element < binding.bufferRead.size() && element < binding.bufferAtomic.size();
                         allocations[index].writeOnly = classified && allocations[index].guest && allocations[index].written && binding.bufferWritten[element] && !read && !atomic;
                         const auto& push = shader.program->pushConstants;

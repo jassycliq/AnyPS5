@@ -438,7 +438,7 @@ public:
     // element the shader updates atomically (DescriptorBinding::bufferAtomic), staged in device
     // memory whatever its size (see AllowDeviceStaging).
     void AddWritable(std::uint64_t address, std::size_t bytes, bool atomic = false, bool swept = false);
-    void AddReadable(std::uint64_t address, std::size_t bytes);
+    void AddReadable(std::uint64_t address, std::size_t bytes, bool bindless = false);
     // Device-local staging of written and atomic elements inside host imports (see
     // GuestBufferMemory.cpp): allowed only for a build whose every use records its work and then
     // calls RecordCopyBacks (a dispatch or a recorded draw), since a staged region's results reach
@@ -598,6 +598,10 @@ public:
 
 private:
     enum class CopyIn : std::uint8_t { None, Import, Snapshot, Carried, CarriedBuffer, PassShadow };
+public:
+    // What added a region's widest part (see Region::widestBytes), for the profile's top copied regions.
+    enum class RegionOrigin : std::uint8_t { Other, Written, Read, Bindless, Copied, Snapshot };
+private:
     struct Region {
         std::uint64_t begin;
         std::uint64_t end;
@@ -659,6 +663,12 @@ private:
         std::shared_ptr<void> passShadow;
         CopyIn copyIn = CopyIn::None;
         std::shared_ptr<CopyBackTally> copyBackTally;
+        // How UploadPrepare built the region: the ranges merged into it and the widest of them (0
+        // bytes: the region itself), so a region far wider than its allocation shows its source.
+        RegionOrigin origin = RegionOrigin::Other;
+        std::uint32_t parts = 1;
+        std::uint64_t widestBegin = 0;
+        std::uint64_t widestBytes = 0;
     };
 
     // How [begin, end) lies against the space's base regions.
@@ -689,7 +699,9 @@ private:
     // The region of a descriptor-bound range (AddWritable/AddReadable), committed pages only. A
     // range inside a base region of the space adds nothing: the region serves it, as today's merge
     // of the two did.
-    void addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly);
+    void addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly, RegionOrigin origin);
+    // UploadPrepare merges `from` into `into`: counts its parts and keeps the widest one's range and origin.
+    static void noteMergedPart(Region& into, const Region& from);
     static bool servesView(const Region& region, std::uint64_t view);
     static bool sparseHeapCandidate(const Region& region);
     bool bindSparseMirror(Region& region, const GuestAllocations::Lease& lease);

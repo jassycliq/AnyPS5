@@ -438,14 +438,19 @@ struct ImportHeadroom {
     std::uint64_t windowsSinceFilled = 0;
 };
 
-// Hot reserve counts (APS5_HOT_IMPORT_RESERVE_MIB): remembered refusals promoted into the reserve, promoted runs
-// imported, and promoted runs the whole budget still refused. Cumulative; the [import-heat] hot reserve line diffs them.
+// Hot reserve counts (APS5_HOT_IMPORT_RESERVE_MIB): copies of refused runs counted as needs, runs whose needs reached
+// the gate (ready), ready runs promoted into the reserve, promoted runs imported, promoted runs the whole budget still
+// refused, and promotions held back because the run doesn't fit under the whole budget. Cumulative; the
+// [import-heat] hot reserve line diffs them.
 struct HotReserveCounts {
+    std::uint64_t needs = 0;
+    std::uint64_t ready = 0;
     std::uint64_t promoted = 0;
     std::uint64_t promotedBytes = 0;
     std::uint64_t admitted = 0;
     std::uint64_t admittedBytes = 0;
     std::uint64_t refusedAgain = 0;
+    std::uint64_t noRoom = 0;
 };
 
 struct HostImports {
@@ -539,9 +544,12 @@ struct HostImports {
     // behind the [import-heat] budget line.
     std::unordered_map<std::uint64_t, ImportUse> uses;
     ImportHeadroom headroom;
-    // Hot reserve: needs per remembered refusal (keyed like refusals), whether the import being made is a promoted run
-    // (then a run up to APS5_HOT_IMPORT_MAX_MIB may fill the whole budget), the budget before the reserve, and counts.
+    // Hot reserve: needs per remembered refusal (keyed like refusals) counted where a build copied the refused run,
+    // the runs whose needs reached the gate and wait for their next import, whether the import being made is a
+    // promoted run (then a run up to APS5_HOT_IMPORT_MAX_MIB may fill the whole budget), the budget before the
+    // reserve, and counts.
     std::map<std::pair<std::uint64_t, std::uint64_t>, ImportHeat::HotNeeds> hotNeeds;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> hotReady;
     bool hotAdmit = false;
     std::uint64_t fullBudget = 0;
     HotReserveCounts hot;
@@ -1965,24 +1973,51 @@ bool stillRefused(const HostImports& state, const ImportRefusal* refusal, std::u
     return refusal != nullptr && budget != 0 && budget <= refusal->budget && pinnedTotal(state) >= refusal->pinnedBytes;
 }
 
-// A build needs a run the budget refused and still refuses: counts the need (at most once per 100 ms) and, on the
-// APS5_HOT_IMPORT_NEEDS-th need within 60 s of a run no larger than APS5_HOT_IMPORT_MAX_MIB, forgets the refusal so
-// the caller imports the run against the whole budget, reserve included. Always on while a reserve is set, so it
-// doesn't depend on APS5_PROFILE_DRAW. Leaves `refusal` dangling when it returns true.
-bool promoteHot(HostImports& state, const ImportRefusal& refusal) {
-    if (hotReserveSetting() == 0 || refusal.bytes > hotRunMaxBytes()) return false;
-    const std::pair key{refusal.base, refusal.bytes};
+// A build copied a run the budget refused (copyRegion, under the imports mutex): counts the need (at most once per
+// 100 ms) and, on the APS5_HOT_IMPORT_NEEDS-th need within 60 s of a run no larger than APS5_HOT_IMPORT_MAX_MIB, marks
+// the run ready for promoteHot. Only copies count: runs the imports pass walks and refuses without a copy never do.
+void noteHotNeed(HostImports& state, std::pair<std::uint64_t, std::uint64_t> key) {
+    if (hotReserveSetting() == 0 || key.second > hotRunMaxBytes() || state.hotReady.count(key) != 0) return;
+    if (state.refusals.find(key) == state.refusals.end()) return;
     const auto now = GuestMemory::SteadyNanoseconds();
     auto found = state.hotNeeds.find(key);
     if (found == state.hotNeeds.end()) {
         if (state.hotNeeds.size() >= HotNeedsHeld) {
             for (auto it = state.hotNeeds.begin(); it != state.hotNeeds.end();) it = now - it->second.last > HotNeedSpanNs ? state.hotNeeds.erase(it) : std::next(it);
-            if (state.hotNeeds.size() >= HotNeedsHeld) return false;
+            if (state.hotNeeds.size() >= HotNeedsHeld) return;
         }
         found = state.hotNeeds.emplace(key, ImportHeat::HotNeeds{}).first;
     }
-    if (!found->second.Need(now, HotNeedGapNs, HotNeedSpanNs, hotImportNeeds())) return false;
+    const bool counted = found->second.count == 0 || now - found->second.last >= HotNeedGapNs;
+    if (counted) ++state.hot.needs;
+    if (!found->second.Need(now, HotNeedGapNs, HotNeedSpanNs, hotImportNeeds())) return;
     state.hotNeeds.erase(found);
+    if (state.hotReady.size() >= HotNeedsHeld) {
+        for (auto it = state.hotReady.begin(); it != state.hotReady.end();) it = state.refusals.count(*it) == 0 ? state.hotReady.erase(it) : std::next(it);
+        if (state.hotReady.size() >= HotNeedsHeld) return;
+    }
+    state.hotReady.insert(key);
+    ++state.hot.ready;
+}
+
+// The import path met a remembered refusal that still holds: when copies made the run ready (noteHotNeed) and it fits
+// under the whole budget beside what is pinned, forgets the refusal so the caller imports the run against the whole
+// budget, reserve included. A ready run that doesn't fit stays ready (counted as no room) and keeps its refusal, so a
+// full reserve isn't retried into. Leaves `refusal` dangling when it returns true.
+bool promoteHot(HostImports& state, const ImportRefusal& refusal) {
+    if (state.hotReady.empty()) return false;
+    const std::pair key{refusal.base, refusal.bytes};
+    const auto ready = state.hotReady.find(key);
+    if (ready == state.hotReady.end()) return false;
+    if (refusal.bytes > hotRunMaxBytes()) {
+        state.hotReady.erase(ready);
+        return false;
+    }
+    if (pinnedTotal(state) + refusal.bytes > state.fullBudget) {
+        ++state.hot.noRoom;
+        return false;
+    }
+    state.hotReady.erase(ready);
     ++state.hot.promoted;
     state.hot.promotedBytes += refusal.bytes;
     state.refusals.erase(key);
@@ -3662,6 +3697,10 @@ struct TopCopy {
     bool writable = false;
     bool addressable = false;
     bool aligned = false;
+    GuestBufferMemory::RegionOrigin origin = GuestBufferMemory::RegionOrigin::Other;
+    std::uint32_t parts = 1;
+    std::uint64_t widestBegin = 0;
+    std::uint64_t widestBytes = 0;
 };
 
 struct TopCopies {
@@ -3679,7 +3718,14 @@ TopCopies& TopCopyLog() {
     return log;
 }
 
-void noteTopCopy(std::uint64_t begin, std::uint64_t bytes, std::uint64_t bufferBytes, CopyKind kind, bool untracked, bool cacheable, bool sparse, bool hostBacked, bool writable, bool addressable, bool aligned) {
+struct TopCopySource {
+    GuestBufferMemory::RegionOrigin origin;
+    std::uint32_t parts;
+    std::uint64_t widestBegin;
+    std::uint64_t widestBytes;
+};
+
+void noteTopCopy(std::uint64_t begin, std::uint64_t bytes, std::uint64_t bufferBytes, CopyKind kind, bool untracked, bool cacheable, bool sparse, bool hostBacked, bool writable, bool addressable, bool aligned, const TopCopySource& source) {
     auto& log = TopCopyLog();
     std::lock_guard lock(log.mutex);
     const std::pair key{begin, bytes};
@@ -3702,6 +3748,10 @@ void noteTopCopy(std::uint64_t begin, std::uint64_t bytes, std::uint64_t bufferB
     entry.writable = writable;
     entry.addressable = addressable;
     entry.aligned = aligned;
+    entry.origin = source.origin;
+    entry.parts = source.parts;
+    entry.widestBegin = source.widestBegin;
+    entry.widestBytes = source.widestBytes;
 }
 
 void countUpload(UploadOutcome outcome, std::uint64_t bytes) {
@@ -6737,6 +6787,7 @@ struct ImportHeatSnapshot {
     std::uint64_t fullBudget = 0;
     std::uint64_t reserve = 0;
     std::size_t hotNeeds = 0;
+    std::size_t hotReady = 0;
 };
 
 // Uses of `entry` in the 60 s window that were not direct: an address space it belongs to, or a stamp inside a space
@@ -6802,6 +6853,7 @@ ImportHeatSnapshot snapshotImportHeat(HostImports& state, std::uint64_t recent, 
     out.fullBudget = state.fullBudget;
     out.reserve = ImportHeat::HotReserve(state.fullBudget, hotReserveSetting());
     out.hotNeeds = state.hotNeeds.size();
+    out.hotReady = state.hotReady.size();
     if (room.filled) {
         ++room.windowsSinceFilled;
         if (out.open >= GiantImportBytes || room.widest >= GiantImportBytes) ++room.windowsOpenSinceFilled;
@@ -6833,7 +6885,8 @@ void printImportHeat(ImportHeatSnapshot snapshot, ImportHeatCounts& counts) {
     static HotReserveCounts seen;
     const auto& hot = snapshot.hot;
     const auto normalLine = snapshot.fullBudget - snapshot.reserve;
-    AgcDriver::ProfilePrint_nid_no_patch("[import-heat] hot reserve: %.1f MiB (APS5_HOT_IMPORT_RESERVE_MIB; runs up to %llu MiB needed %llu+ times in 60 s, at most once per 100 ms); pinned %.1f MiB against the normal line %.1f MiB and the whole budget %.1f MiB, %.1f MiB of the reserve in use; 10 s: promoted %llu (%.1f MiB), imported %llu (%.1f MiB), refused again %llu; since start: promoted %llu, imported %llu (%.1f MiB), refused again %llu; needs tracked %zu\n", MiB(snapshot.reserve), static_cast<unsigned long long>(hotRunMaxBytes() >> 20u), static_cast<unsigned long long>(hotImportNeeds()), MiB(snapshot.pinned), MiB(normalLine), MiB(snapshot.fullBudget), MiB(snapshot.pinned > normalLine ? std::min(snapshot.pinned - normalLine, snapshot.reserve) : 0), static_cast<unsigned long long>(hot.promoted - seen.promoted), MiB(hot.promotedBytes - seen.promotedBytes), static_cast<unsigned long long>(hot.admitted - seen.admitted), MiB(hot.admittedBytes - seen.admittedBytes), static_cast<unsigned long long>(hot.refusedAgain - seen.refusedAgain), static_cast<unsigned long long>(hot.promoted), static_cast<unsigned long long>(hot.admitted), MiB(hot.admittedBytes), static_cast<unsigned long long>(hot.refusedAgain), snapshot.hotNeeds);
+    const auto delta = [&](std::uint64_t HotReserveCounts::*field) { return static_cast<unsigned long long>(hot.*field - seen.*field); };
+    AgcDriver::ProfilePrint_nid_no_patch("[import-heat] hot reserve: %.1f MiB (APS5_HOT_IMPORT_RESERVE_MIB; runs up to %llu MiB copied %llu+ times in 60 s, at most once per 100 ms); pinned %.1f MiB against the normal line %.1f MiB and the whole budget %.1f MiB, %.1f MiB of the reserve in use; 10 s: copy needs %llu, ready %llu, promoted %llu (%.1f MiB), imported %llu (%.1f MiB), refused again %llu, held back with no room %llu; since start: needs %llu, ready %llu, promoted %llu, imported %llu (%.1f MiB), refused again %llu, no room %llu; needs tracked %zu, ready now %zu\n", MiB(snapshot.reserve), static_cast<unsigned long long>(hotRunMaxBytes() >> 20u), static_cast<unsigned long long>(hotImportNeeds()), MiB(snapshot.pinned), MiB(normalLine), MiB(snapshot.fullBudget), MiB(snapshot.pinned > normalLine ? std::min(snapshot.pinned - normalLine, snapshot.reserve) : 0), delta(&HotReserveCounts::needs), delta(&HotReserveCounts::ready), delta(&HotReserveCounts::promoted), MiB(hot.promotedBytes - seen.promotedBytes), delta(&HotReserveCounts::admitted), MiB(hot.admittedBytes - seen.admittedBytes), delta(&HotReserveCounts::refusedAgain), delta(&HotReserveCounts::noRoom), static_cast<unsigned long long>(hot.needs), static_cast<unsigned long long>(hot.ready), static_cast<unsigned long long>(hot.promoted), static_cast<unsigned long long>(hot.admitted), MiB(hot.admittedBytes), static_cast<unsigned long long>(hot.refusedAgain), static_cast<unsigned long long>(hot.noRoom), snapshot.hotNeeds, snapshot.hotReady);
     seen = hot;
     counts.noDirectBytes = sizes.total;
     counts.spaceOnlyBytes = snapshot.spaceOnly;
@@ -6926,6 +6979,29 @@ void reportTopCopies() {
             const auto& range = *lease[index];
             std::snprintf(allocation, sizeof(allocation), "range 0x%llx+0x%llx (%s; cpu %s%s, gpu %s%s)", static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.bytes), end <= range.address + range.bytes ? "holds the region" : "the region runs past it", range.readable ? "r" : "-", range.writable ? "w" : "-", range.gpu ? "r" : "-", range.gpuWritable ? "w" : "-");
         }
+        // Registered allocations the region crosses: one wide range bound whole, or many it runs through.
+        std::size_t crossed = 0;
+        std::uint64_t registered = 0;
+        const auto firstCrossed = index != lease.size() ? index : static_cast<std::size_t>(std::upper_bound(lease.begin(), lease.end(), begin, [](std::uint64_t value, const auto& range) { return value < range->address; }) - lease.begin());
+        for (auto at = firstCrossed; at < lease.size() && lease[at]->address < end; ++at) {
+            ++crossed;
+            registered += std::min<std::uint64_t>(end, lease[at]->address + lease[at]->bytes) - std::max(begin, lease[at]->address);
+        }
+        constexpr const char* origins[] = {"other", "written V#", "read V#", "bindless read", "copied range", "snapshot"};
+        char walk[96] = "not looked at";
+#ifdef _WIN32
+        if (watched && entry.untracked != 0) {
+            // Read-only: why the arena would refuse the walk (pages compared when shared, or in a resident run).
+            constexpr std::size_t capacity = 4096;
+            std::vector<void*> pages(capacity);
+            std::size_t count = capacity;
+            GuestArena::GuestArenaComparedPages_nid_no_patch(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(size), pages.data(), &count);
+            std::uintptr_t residentStart = 0;
+            std::uintptr_t residentEnd = 0;
+            const bool resident = GuestArena::GuestArenaResidentSpan_nid_postfix(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(size), &residentStart, &residentEnd);
+            std::snprintf(walk, sizeof(walk), "%zu%s compared-when-shared 16 KiB pages, resident run %s", count, count == capacity ? "+" : "", resident ? "yes" : "no");
+        }
+#endif
         bool imported = false;
         bool refused = false;
         bool failedBlock = false;
@@ -6948,6 +7024,7 @@ void reportTopCopies() {
             gateRefused = overlaps(state.gateRefusals);
         }
         AgcDriver::ProfilePrint_nid_no_patch("[upload-cache] top copied #%zu: 0x%llx+0x%llx (%.0f KiB) %s, %llu copies, %.1f MiB; untracked after the copy %llu, not cacheable (written, snapshot or prepared) %llu; why untracked: %s; guest allocation: %s; now: import %s, remembered refusal %s, failed block %s, gate refusal %s, start %s to the host import alignment; sparse %d host-backed %d writable %d address-based %d\n", ++rank, static_cast<unsigned long long>(begin), static_cast<unsigned long long>(size), static_cast<double>(size) / 1024.0, kinds[static_cast<std::size_t>(entry.kind)], static_cast<unsigned long long>(entry.copies), static_cast<double>(entry.bytes) / 1048576.0, static_cast<unsigned long long>(entry.untracked), static_cast<unsigned long long>(entry.notCacheable), untrackedWhy, allocation, imported ? "overlaps" : "none", refused ? "overlaps" : "none", failedBlock ? "overlaps" : "none", gateRefused ? "overlaps" : "none", entry.aligned ? "aligned" : "not aligned", entry.sparse ? 1 : 0, entry.hostBacked ? 1 : 0, entry.writable ? 1 : 0, entry.addressable ? 1 : 0);
+        AgcDriver::ProfilePrint_nid_no_patch("[upload-cache] top copied #%zu source: %u ranges merged, widest 0x%llx+0x%llx (%.1f MiB, %s); crosses %zu registered allocations holding %.1f MiB of it; arena walk: %s\n", rank, static_cast<unsigned>(entry.parts), static_cast<unsigned long long>(entry.widestBegin), static_cast<unsigned long long>(entry.widestBytes), static_cast<double>(entry.widestBytes) / 1048576.0, origins[static_cast<std::size_t>(entry.origin)], crossed, static_cast<double>(registered) / 1048576.0, walk);
     }
 }
 
@@ -7563,6 +7640,7 @@ void GuestBufferMemory::validate(std::uint64_t address, std::size_t bytes) const
 void GuestBufferMemory::addCopiedRange(const CopiedRange& range) {
     validate(range.begin, range.end - range.begin);
     Region region{range.begin, range.end, range.writable, {}, nullptr};
+    region.origin = RegionOrigin::Copied;
     // Read-only ranges are read from live guest memory at Upload: the lease pins them and the guest
     // cannot write them, so that equals a snapshot taken now without the extra copy. Reserved heaps
     // are registered whole while the guest commits pages on demand: committed pages only.
@@ -7658,7 +7736,7 @@ bool mirrorOverlaps(const Regions& base, std::uint64_t begin, std::uint64_t end)
 
 }
 
-void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly) {
+void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly, RegionOrigin origin) {
     validate(address, bytes);
     const auto begin = address & ~std::uint64_t{3};
     const auto end = begin == address ? address + bytes : (address + bytes + 3) & ~std::uint64_t{3};
@@ -7690,6 +7768,7 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
     // `writable` here means the bytes come from live guest memory (not a snapshot), whether or not
     // the shader stores to them; what is written back is decided by Writes() alone.
     Region region{begin, end, true, {}, nullptr};
+    region.origin = origin;
     region.atomic = atomic;
     region.swept = swept;
     region.lastView = begin;
@@ -7776,15 +7855,15 @@ void GuestBufferMemory::AddWritable(std::uint64_t address, std::size_t bytes, bo
         Spaces().dissolvedOverlap.fetch_add(1, std::memory_order_relaxed);
         dissolveSpace(false);
     }
-    addDescriptorRegion(address, bytes, atomic, swept, false);
+    addDescriptorRegion(address, bytes, atomic, swept, false, RegionOrigin::Written);
     writes.emplace_back(address, address + bytes);
 }
 
-void GuestBufferMemory::AddReadable(std::uint64_t address, std::size_t bytes) {
+void GuestBufferMemory::AddReadable(std::uint64_t address, std::size_t bytes, bool bindless) {
     // Not in `writes`: no reference copy (copyRegion), no write-back, no pending-write note, no
     // direct-write mark, and UploadPrepare copies it without the device lock. A written descriptor
     // overlapping the range still covers it through its own Writes() entry.
-    addDescriptorRegion(address, bytes, false, false, true);
+    addDescriptorRegion(address, bytes, false, false, true, bindless ? RegionOrigin::Bindless : RegionOrigin::Read);
     reads.emplace_back(address, address + bytes);
 }
 
@@ -8037,6 +8116,7 @@ void GuestBufferMemory::AddSnapshot(const GuestMemorySnapshot& snapshot) {
         return;
     }
     regions.push_back({snapshot.address, end, false, {snapshot.bytes.begin(), snapshot.bytes.end()}, nullptr});
+    regions.back().origin = RegionOrigin::Snapshot;
     regionsSorted = false;
 }
 
@@ -8549,6 +8629,21 @@ void GuestBufferMemory::resolveOverlays() {
     regions.erase(regions.begin() + static_cast<std::ptrdiff_t>(kept), regions.end());
 }
 
+void GuestBufferMemory::noteMergedPart(Region& into, const Region& from) {
+    const auto widest = [](const Region& region) { return region.widestBytes != 0 ? std::pair{region.widestBegin, region.widestBytes} : std::pair{region.begin, region.end - region.begin}; };
+    const auto [intoBegin, intoBytes] = widest(into);
+    const auto [fromBegin, fromBytes] = widest(from);
+    into.parts += from.parts;
+    if (fromBytes > intoBytes) {
+        into.widestBegin = fromBegin;
+        into.widestBytes = fromBytes;
+        into.origin = from.origin;
+    } else {
+        into.widestBegin = intoBegin;
+        into.widestBytes = intoBytes;
+    }
+}
+
 void GuestBufferMemory::UploadPrepare(bool addressable) {
     Require(!prepared && !uploaded, "guest memory was already uploaded");
     prepared = true;
@@ -8597,6 +8692,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
                 previous.mirror = nullptr;
                 previous.hostBacked = true;
             }
+            noteMergedPart(previous, region);
             mergeBacked(previous, region);
             previous.lastView = std::max({previous.lastView, region.lastView, region.begin});
             if (region.end > previous.end) previous.direct = nullptr;
@@ -9104,7 +9200,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     bool inImport = false;
     bool importRefused = false;
     std::pair<std::uint64_t, std::uint64_t> refusedRun{};
-    if (profile && context.hostImportAlignment != 0) {
+    if ((profile || hotReserveSetting() != 0) && context.hostImportAlignment != 0) {
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
         inImport = peekImport(state, region.begin, region.end) != nullptr;
@@ -9116,9 +9212,11 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
                 if (importRefused) refusedRun = at->first;
             }
         }
+        // The hot reserve's needs: a build copying a refused run, never the imports pass walking it.
+        if (importRefused) noteHotNeed(state, refusedRun);
     }
     // Before the upload cache: a refused region the cache serves is still part of the refused working set.
-    if (importRefused) noteRefusedCopy(region.begin, region.end, refusedRun);
+    if (importRefused && profile) noteRefusedCopy(region.begin, region.end, refusedRun);
     const auto allocateStart = std::chrono::steady_clock::now();
     if (region.sparse && region.buffer == nullptr && (region.hostBacked || region.writable)) {
         const auto backedEnd = region.backed.empty() ? region.begin : region.backed.back().second;
@@ -9257,7 +9355,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         }
         const auto kind = !region.hostBacked && !region.writable ? CopyKind::Snapshot : inImport ? CopyKind::InImport : importRefused ? CopyKind::Refused : CopyKind::NoRefusal;
         const bool aligned = context.hostImportAlignment != 0 && region.begin % context.hostImportAlignment == 0;
-        noteTopCopy(region.begin, allocated, bufferBytes, kind, untrackedCopy, cacheable, region.sparse, region.hostBacked, region.writable, addressable, aligned);
+        noteTopCopy(region.begin, allocated, bufferBytes, kind, untrackedCopy, cacheable, region.sparse, region.hostBacked, region.writable, addressable, aligned, {region.origin, region.parts, region.widestBytes != 0 ? region.widestBegin : region.begin, region.widestBytes != 0 ? region.widestBytes : region.end - region.begin});
         if (++uploads % 1000 == 0) {
             AgcDriver::ProfilePrint_nid_no_patch("[buffers] %llu completed CPU-copy operations: logical spans %.0f MiB, buffer spans %.0f MiB, bytes read %.0f MiB; %llu snapshots (%.0f MiB), %llu misaligned in imports (%.0f MiB), %llu outside imports (%.0f MiB):", static_cast<unsigned long long>(uploads), logicalBytes / 1048576.0, (snapshotBytes + misalignedBytes + noImportBytes) / 1048576.0, readTotalBytes / 1048576.0, static_cast<unsigned long long>(snapshotOnly), snapshotBytes / 1048576.0, static_cast<unsigned long long>(misaligned), misalignedBytes / 1048576.0, static_cast<unsigned long long>(noImport), noImportBytes / 1048576.0);
             for (const auto& [granule, counts] : outside) AgcDriver::ProfilePrint_nid_no_patch(" 0x%llx0000000:%llu/%.0fMiB", static_cast<unsigned long long>(granule), static_cast<unsigned long long>(counts.first), counts.second / 1048576.0);

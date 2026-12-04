@@ -217,4 +217,32 @@ inline RunHeatTotals SumRuns(std::map<std::uint64_t, RunHeat>& runs, std::uint64
     return out;
 }
 
+// Hot reserve: the top `reserve` bytes of the host import budget take only refused runs builds keep needing. Normal
+// imports stop at budget - reserve; a promoted run may fill up to the whole budget. A single watermark, so whenever
+// pinned falls below the normal line the top reopens for the next promoted runs. Never more than a quarter of it.
+inline std::uint64_t HotReserve(std::uint64_t budget, std::uint64_t reserve) {
+    return std::min(reserve, budget / 4);
+}
+
+// Needs of one remembered refusal: at most one per `gap` ns, so the sub-ranges one build binds inside the same run
+// count once. A need more than `span` ns after the first starts the count again. Need returns true on the `gate`th
+// need inside `span` and restarts the count, so a run whose promotion failed needs `gate` more before the next try.
+struct HotNeeds {
+    std::uint64_t count = 0;
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+
+    bool Need(std::uint64_t now, std::uint64_t gap, std::uint64_t span, std::uint64_t gate) {
+        if (count != 0 && now - last < gap) return false;
+        if (count == 0 || now - first > span) {
+            count = 0;
+            first = now;
+        }
+        last = now;
+        if (++count < gate) return false;
+        count = 0;
+        return true;
+    }
+};
+
 }

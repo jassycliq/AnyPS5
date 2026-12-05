@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "BindlessImageAbi.hpp"
+#include "PipelineSpecialization.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <chrono>
@@ -159,6 +160,27 @@ std::unordered_set<std::uint32_t> heapHeaderPointers(std::span<const std::uint32
     return result;
 }
 
+// Pointers into the translator's own atomic lock table: the lock words that 64-bit and narrow
+// image atomics and qword atomics take and release around their update. The table's address comes
+// from two specialization constants; a pointer built from them reaches no guest memory, so a lock
+// taken or released through it is not a store through a guest address.
+std::unordered_set<std::uint32_t> atomicLockPointers(std::span<const std::uint32_t> words) {
+    std::unordered_set<std::uint32_t> derived;
+    std::unordered_set<std::uint32_t> result;
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationSpecId && ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(instruction[3])) derived.insert(instruction[1]);
+    });
+    if (derived.empty()) return result;
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        const bool carries = opcode == spv::OpUConvert || opcode == spv::OpShiftLeftLogical || opcode == spv::OpBitwiseOr || opcode == spv::OpIAdd || opcode == spv::OpConvertUToPtr;
+        if (!carries || instruction.size() < 4) return;
+        if (!std::any_of(instruction.begin() + 3, instruction.end(), [&](std::uint32_t operand) { return derived.contains(operand); })) return;
+        derived.insert(instruction[2]);
+        if (opcode == spv::OpConvertUToPtr) result.insert(instruction[2]);
+    });
+    return result;
+}
+
 bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
     static std::mutex mutex;
     static std::map<std::pair<std::uint64_t, std::uint64_t>, bool> known;
@@ -208,11 +230,12 @@ bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words) {
         if (instruction.size() > 2 && !definesNoPointerValue(opcode) && pointerTypes.contains(instruction[1])) pointers.insert(instruction[2]);
     });
     const auto heapHeader = heapHeaderPointers(words);
+    const auto lockTable = atomicLockPointers(words);
     bool stores = false;
     forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         const auto pointer = pointerOperandStored(opcode, instruction);
         const bool extendedWithPointer = opcode == spv::OpExtInst && std::any_of(instruction.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(5u, instruction.size())), instruction.end(), [&](std::uint32_t operand) { return pointers.contains(operand); });
-        stores = stores || extendedWithPointer || (pointer != 0 && pointers.contains(pointer) && !heapHeader.contains(pointer));
+        stores = stores || extendedWithPointer || (pointer != 0 && pointers.contains(pointer) && !heapHeader.contains(pointer) && !lockTable.contains(pointer));
     });
     return stores;
 }
@@ -248,6 +271,7 @@ std::string addressStoreSites(std::span<const std::uint32_t> words) {
         if (name == "note_bda_write") noteWrite = id;
     }
     const auto heapHeader = heapHeaderPointers(words);
+    const auto lockTable = atomicLockPointers(words);
     std::map<std::string, std::uint32_t> sites;
     std::uint32_t noteCalls = 0;
     std::uint32_t function = 0;
@@ -256,7 +280,7 @@ std::string addressStoreSites(std::span<const std::uint32_t> words) {
         if (opcode == spv::OpFunctionCall && instruction.size() > 3 && noteWrite != 0 && instruction[3] == noteWrite) ++noteCalls;
         const auto pointer = pointerOperandStored(opcode, instruction);
         const bool extended = opcode == spv::OpExtInst && std::any_of(instruction.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(5u, instruction.size())), instruction.end(), [&](std::uint32_t operand) { return pointers.contains(operand); });
-        if (!extended && (pointer == 0 || !pointers.contains(pointer) || heapHeader.contains(pointer))) return;
+        if (!extended && (pointer == 0 || !pointers.contains(pointer) || heapHeader.contains(pointer) || lockTable.contains(pointer))) return;
         const auto found = names.find(function);
         auto label = found != names.end() && !found->second.empty() ? found->second : "unnamed";
         if (extended) label += "(ext)";

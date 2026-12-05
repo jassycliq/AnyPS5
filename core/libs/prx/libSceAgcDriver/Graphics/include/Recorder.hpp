@@ -310,6 +310,16 @@ public:
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    // The writable heap mirrors an address-storing program may store into (GuestBufferMemory::
+    // addAddressStoreSpans): noted like any written range, but marked as stores into the mirror
+    // itself, so a mirror refresh can tell them from writes that reach guest memory some other way.
+    static constexpr std::int16_t MirrorSpanValue = -3;
+    void NotePendingMirrorSpans(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    // What a heap mirror refresh of [address, address + bytes) finds pending there: nothing; only
+    // mirror spans of batches already submitted; a mirror span of the open batch; or anything else
+    // (a written V#, a store reach, a label, a queued store or label).
+    enum class MirrorWrites { None, SubmittedSpans, OpenSpans, Other };
+    MirrorWrites MirrorWritesIn(std::uint64_t address, std::size_t bytes) const;
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     // Whether no unfinished batch writes the range any more: no open-batch overlap, and every

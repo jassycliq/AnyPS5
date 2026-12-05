@@ -8818,11 +8818,11 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
     if (StoreReach::ModeSetting() != StoreReach::Mode::Off && declared < writes.size()) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> spans(writes.begin() + static_cast<std::ptrdiff_t>(declared), writes.end());
         StoreReach::ClipMirrorSpans(program != 0 ? program : storeKey, NeedsCompletion(), spans);
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> noted(writes.begin(), writes.begin() + static_cast<std::ptrdiff_t>(declared));
-        noted.insert(noted.end(), spans.begin(), spans.end());
-        recorder.NotePendingWrites(noted);
+        recorder.NotePendingWrites(std::span(writes).first(declared));
+        recorder.NotePendingMirrorSpans(spans);
     } else {
-        recorder.NotePendingWrites(writes);
+        recorder.NotePendingWrites(std::span(writes).first(declared));
+        recorder.NotePendingMirrorSpans(std::span(writes).subspan(declared));
     }
     if (usesBda && !bdaReadOnly) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;

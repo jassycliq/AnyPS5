@@ -4529,6 +4529,10 @@ void Recorder::NotePendingReach(std::span<const std::pair<std::uint64_t, std::ui
     notePendingRanges(ranges, ReachValue);
 }
 
+void Recorder::NotePendingMirrorSpans(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    notePendingRanges(ranges, MirrorSpanValue);
+}
+
 void Recorder::notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value) {
     bool publish = false;
     for (const auto& [begin, end] : ranges) {
@@ -4628,6 +4632,29 @@ bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) co
     };
     if (open != nullptr && stores(*open)) return true;
     return std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return stores(*batch); });
+}
+
+Recorder::MirrorWrites Recorder::MirrorWritesIn(std::uint64_t address, std::size_t bytes) const {
+    if (bytes == 0) return MirrorWrites::None;
+    if (PendingLabelIn(address, bytes) || QueuedStoreOverlaps(address, bytes) || (QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes))) return MirrorWrites::Other;
+    if (published != nullptr && !SnapshotOverlaps(published.get(), address, bytes)) return MirrorWrites::None;
+    const auto end = address + bytes;
+    bool spans = false;
+    bool other = false;
+    const auto scan = [&](const Batch& batch) {
+        bool found = false;
+        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+            if (address >= batch.writes[index].second || batch.writes[index].first >= end) continue;
+            found = true;
+            if (batch.writeValues[index] != MirrorSpanValue) other = true;
+        }
+        return found;
+    };
+    const bool inOpen = open != nullptr && scan(*open);
+    for (const auto& batch : inFlight) spans = scan(*batch) || spans;
+    if (other) return MirrorWrites::Other;
+    if (inOpen) return MirrorWrites::OpenSpans;
+    return spans ? MirrorWrites::SubmittedSpans : MirrorWrites::None;
 }
 
 bool Recorder::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const {

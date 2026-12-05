@@ -3512,6 +3512,15 @@ struct ImageMirrors {
     std::uint64_t blocksCopied = 0;
     // Refreshes that had to wait for recorded work writing the range.
     std::uint64_t syncs = 0;
+    // APS5_REFRESH_SKIP_CLEAN, for flagged heap runs: refreshed without the sync (skips); kept for
+    // a mirror span of the open batch (open), for any other pending write (other), with no recorded
+    // write over the run (flagged by something else: none), or for changed or unwatched guest bytes
+    // (dirty). The write checks come first, so a run kept for them is not collected twice.
+    std::uint64_t cleanSkips = 0;
+    std::uint64_t cleanOpen = 0;
+    std::uint64_t cleanOther = 0;
+    std::uint64_t cleanNone = 0;
+    std::uint64_t cleanDirty = 0;
     std::uint64_t serials = 0;
     std::uint64_t version = 0;
     std::uint64_t pinnedSpace = 0;
@@ -4857,6 +4866,91 @@ void heapRunsOverlapping(const GuestBufferMemory::AddressSpace& space, std::uint
     }
 }
 
+bool refreshSkipClean() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_REFRESH_SKIP_CLEAN");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+// Whether every 64 KiB block of [begin, end) in each mirror keeps a write-watch generation
+// (an unwatched mirror, markUnwatched, has none and must keep its sync).
+bool mirrorBlocksWatched(std::span<ImageMirror* const> mirrors, std::uint64_t begin, std::uint64_t end) {
+    constexpr std::uint64_t block = 65536;
+    for (const auto* mirror : mirrors) {
+        const auto from = std::max(begin, mirror->base);
+        const auto to = std::min(end, mirror->base + mirror->bytes);
+        if (from >= to) continue;
+        const auto aligned = mirror->base / block * block;
+        const auto first = static_cast<std::size_t>((from - aligned) / block);
+        const auto last = static_cast<std::size_t>((to - 1 - aligned) / block);
+        if (last >= mirror->generations.size()) return false;
+        for (auto at = first; at <= last; ++at) {
+            if (mirror->generations[at] == 0) return false;
+        }
+    }
+    return true;
+}
+
+// A flagged heap run's refresh sync waits for recorded work writing the run, so its results reach
+// guest memory before the compare. When the run's guest bytes are unchanged since it was last
+// verified and the only work writing it is address-storing programs' stores into the mirror itself,
+// in batches already submitted, the sync brings nothing the mirror lacks: the stores are in the
+// mirror, the barrier that ends their pass or dispatch run orders them before any later GPU use
+// (a heap mirror is bound only for shader and transfer access, and both barriers reach shader and
+// transfer reads and writes), and the store-page gather that copies them to guest memory at completion marks those blocks
+// changed, so the next refresh that sees them changed takes the sync path again. A written V#,
+// a store reach (in-place import writes), a label, a queued store, a pending storage image, a
+// live unit shadow, a mirror span of the open batch, a changed block or an unwatched mirror keeps
+// the sync. Returns the generation the run was collected at when the refresh may skip it, else 0.
+std::uint64_t cleanMirrorRun(const GuestBufferMemory::AddressSpace& space, std::size_t index, std::span<ImageMirror* const> mirrors) {
+    const auto& run = space.heapRuns[index];
+    auto& state = Mirrors();
+    const auto since = space.verified[index].load(std::memory_order_relaxed);
+    if (since == 0 || mirrors.empty()) {
+        ++state.cleanDirty;
+        return 0;
+    }
+    // What is pending first (all of it is read under the GPU mutex, as the sync would be): a run
+    // kept for its writes goes on to the sync path without a collect of its own.
+    const auto* recorder = Recorder::Active();
+    const auto writes = recorder != nullptr ? recorder->MirrorWritesIn(run.begin, static_cast<std::size_t>(run.bytes)) : Recorder::MirrorWrites::None;
+    switch (writes) {
+    case Recorder::MirrorWrites::SubmittedSpans:
+        break;
+    case Recorder::MirrorWrites::OpenSpans:
+        ++state.cleanOpen;
+        return 0;
+    case Recorder::MirrorWrites::None:
+        ++state.cleanNone;
+        return 0;
+    case Recorder::MirrorWrites::Other:
+        ++state.cleanOther;
+        return 0;
+    }
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{run.begin, run.begin + run.bytes}}};
+    std::uint64_t unitSerial = 0;
+    const auto units = LiveUnitRanges(unitSerial);
+    const bool unitOverlap = units != nullptr && std::any_of(units->begin(), units->end(), [&](const auto& unit) { return unit.first < run.begin + run.bytes && run.begin < unit.second; });
+    if (unitOverlap || StorageTexture::AnyPendingOverlaps(range)) {
+        ++state.cleanOther;
+        return 0;
+    }
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(run.begin), static_cast<std::size_t>(run.bytes)) || !mirrorBlocksWatched(mirrors, run.begin, run.begin + run.bytes)) {
+        ++state.cleanDirty;
+        return 0;
+    }
+    const auto generation = GuestMemory::CollectWrites(run.begin, static_cast<std::size_t>(run.bytes));
+    if (generation == 0 || !GuestMemory::UnchangedSince(run.begin, static_cast<std::size_t>(run.bytes), since)) {
+        ++state.cleanDirty;
+        return 0;
+    }
+    ++state.cleanSkips;
+    ++state.refreshes;
+    return generation;
+}
+
 std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, HeapRefreshCaller caller) {
     std::vector<std::pair<std::size_t, std::uint64_t>> checked;
     const auto runs = space.heapRuns.size();
@@ -4899,6 +4993,14 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
     const auto perRun = [&](std::size_t index) {
         const auto& run = space.heapRuns[index];
         const auto mirrors = runMirrors(index);
+        if (refreshSkipClean()) {
+            if (const auto generation = cleanMirrorRun(space, index, mirrors); generation != 0) {
+                // Unchanged, so finishRun would append nothing: the run is checked at the generation
+                // collected before the decision, so any change after it shows at the next refresh.
+                checked.emplace_back(index, generation);
+                return;
+            }
+        }
         if (sample) {
             Require(GuestMemory::Accessible(reinterpret_cast<const void*>(run.begin), static_cast<std::size_t>(run.bytes)), "image mirror range became inaccessible");
             lap(HeapRefreshStep::Accessible);
@@ -5513,7 +5615,7 @@ void reportMirrors() {
         }
         heapBytes = state.heapBytes;
     }
-    AgcDriver::ProfilePrint_nid_no_patch("[buffers] image mirrors: %zu ranges (%.1f MiB, %zu writable, %zu heap %.1f MiB), %llu address-based builds served, %llu descriptor sub-ranges bound, %llu sparse heaps bound, %llu rebuilds, %llu refreshes: %llu blocks compared, %llu copied, %llu refresh syncs; heap refills %llu, unwatched heaps %llu, %llu heap mirrors evicted for budget, %llu heap mirrors released for imports (%.1f MiB)\n", count, bytes / 1048576.0, writable, heaps, heapBytes / 1048576.0, static_cast<unsigned long long>(state.builds), static_cast<unsigned long long>(state.subranges), static_cast<unsigned long long>(state.sparseBinds), static_cast<unsigned long long>(state.rebuilds), static_cast<unsigned long long>(state.refreshes), static_cast<unsigned long long>(state.blocksCompared), static_cast<unsigned long long>(state.blocksCopied), static_cast<unsigned long long>(state.syncs), static_cast<unsigned long long>(state.heapRefills), static_cast<unsigned long long>(state.heapUnwatched), static_cast<unsigned long long>(state.evictions), static_cast<unsigned long long>(state.heapImported), state.heapImportedBytes / 1048576.0);
+    AgcDriver::ProfilePrint_nid_no_patch("[buffers] image mirrors: %zu ranges (%.1f MiB, %zu writable, %zu heap %.1f MiB), %llu address-based builds served, %llu descriptor sub-ranges bound, %llu sparse heaps bound, %llu rebuilds, %llu refreshes: %llu blocks compared, %llu copied, %llu refresh syncs (unchanged heap runs refreshed without one %llu; kept for an open-batch mirror span %llu, other pending writes %llu, no recorded write %llu, changed or unwatched %llu); heap refills %llu, unwatched heaps %llu, %llu heap mirrors evicted for budget, %llu heap mirrors released for imports (%.1f MiB)\n", count, bytes / 1048576.0, writable, heaps, heapBytes / 1048576.0, static_cast<unsigned long long>(state.builds), static_cast<unsigned long long>(state.subranges), static_cast<unsigned long long>(state.sparseBinds), static_cast<unsigned long long>(state.rebuilds), static_cast<unsigned long long>(state.refreshes), static_cast<unsigned long long>(state.blocksCompared), static_cast<unsigned long long>(state.blocksCopied), static_cast<unsigned long long>(state.syncs), static_cast<unsigned long long>(state.cleanSkips), static_cast<unsigned long long>(state.cleanOpen), static_cast<unsigned long long>(state.cleanOther), static_cast<unsigned long long>(state.cleanNone), static_cast<unsigned long long>(state.cleanDirty), static_cast<unsigned long long>(state.heapRefills), static_cast<unsigned long long>(state.heapUnwatched), static_cast<unsigned long long>(state.evictions), static_cast<unsigned long long>(state.heapImported), state.heapImportedBytes / 1048576.0);
 #ifdef _WIN32
     auto& imports = Imports();
     std::lock_guard importsLock(imports.mutex);

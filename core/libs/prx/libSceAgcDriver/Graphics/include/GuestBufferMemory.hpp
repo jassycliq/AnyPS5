@@ -504,9 +504,12 @@ public:
     // build with no region outside it): its ranges, immutable while the space lives, and the
     // space's serial, by which BdaResources reuses the table buffer built for it without a
     // compare. Nothing when a region of this build is not in the space (AddressRanges then merges).
+    // `filled`: the ranges are a space table template with this build's own device addresses
+    // filled in (see CachedAddressTable); such a table equals another build's only by its serial.
     struct CachedTable {
         std::uint64_t serial;
         const std::vector<ShaderRecompiler::BdaAbi::Range>* ranges;
+        bool filled = false;
     };
     std::optional<CachedTable> CachedAddressTable() const;
     static std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>>> TrySnapshotAddressSpace() noexcept;
@@ -716,6 +719,10 @@ private:
     void addCopiedRange(const CopiedRange& range);
     // The BDA table entry of an uploaded region.
     static ShaderRecompiler::BdaAbi::Range addressRange(const Region& region);
+    // AddressRanges over the space with `own[i]` standing for regions[i] (its device address may be
+    // a template slot, see CachedAddressTable).
+    std::vector<ShaderRecompiler::BdaAbi::Range> spaceAddressRanges(std::span<const ShaderRecompiler::BdaAbi::Range> own) const;
+    std::vector<ShaderRecompiler::BdaAbi::Range> splitWrittenRanges(std::vector<ShaderRecompiler::BdaAbi::Range> result) const;
     static std::uint64_t servedEnd(const Region& region);
     static std::uint64_t inPlaceEnd(const Region& region);
     static bool addressWritable(const Region& region);
@@ -779,6 +786,7 @@ private:
     void ensureRetention();
     mutable std::uint64_t tableSerial = 0;
     mutable std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> tableRanges;
+    mutable bool tableFilled = false;
     // Import registry epoch when `direct` pointers were taken at acquire time; they are reused while
     // no import was destroyed since.
     std::uint64_t importsEpoch = 0;

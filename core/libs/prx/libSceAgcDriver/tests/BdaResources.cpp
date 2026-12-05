@@ -133,6 +133,12 @@ void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
             Require(b.bda->Table().range == a.bda->Table().range && b.bda->Table().range != 0, "a cached BDA descriptor lost its byte range: " + std::to_string(b.bda->Table().range) + " instead of " + std::to_string(a.bda->Table().range));
             Require(c.table != a.table, "a build with other snapshot bytes took another build's BDA table");
             Require(a.memory->CachedAddressTable()->serial == b.memory->CachedAddressTable()->serial && c.memory->CachedAddressTable()->serial != a.memory->CachedAddressTable()->serial, "cached BDA table serials do not follow the build's ranges");
+            // The snapshot's copy is a slotted region: builds of one shape share a template and differ
+            // only in its filled device addresses, and a repeat of a fill takes that fill's table.
+            Require(a.memory->CachedAddressTable()->filled && c.memory->CachedAddressTable()->filled, "a build with a copied region over the address space did not fill a BDA table template");
+            auto f = build(second, false, true, snapshotAddress);
+            Require(f.snapshot == c.snapshot && f.memory->CachedAddressTable()->serial == c.memory->CachedAddressTable()->serial && f.table == c.table, "a build repeating a filled BDA table's slot addresses did not take that table");
+            f.memory->WriteBack();
         }
         ClearSnapshotCopies(importing.device);
         ClearUploadCopies(importing.device);

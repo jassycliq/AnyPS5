@@ -247,10 +247,28 @@ struct GuestBufferMemory::AddressSpace {
     std::vector<ShaderRecompiler::BdaAbi::Range> ranges;
     std::shared_ptr<const std::vector<std::pair<std::uint64_t, std::uint64_t>>> directReads;
     mutable AgcDriver::Mutex tableMutex;
+    // A build table, or (with `slots`) a template: `ranges` with a slot word in place of each device
+    // address taken from a build's own buffer-backed region (see CachedAddressTable), and the last
+    // few fillings handed out, by the device addresses they were filled with.
+    struct TableSlot {
+        std::uint32_t entry;
+        std::uint32_t region;
+        std::uint64_t offset;
+    };
+    struct FilledTable {
+        std::vector<std::uint64_t> devices;
+        std::uint64_t serial;
+        std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> ranges;
+    };
     struct Table {
         std::uint64_t serial;
         std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> ranges;
         std::list<const std::vector<std::uint64_t>*>::iterator recent;
+        bool templated = false;
+        std::vector<TableSlot> slots;
+        std::vector<std::uint32_t> slotRegions;
+        std::vector<FilledTable> filled;
+        std::size_t nextFilled = 0;
     };
     mutable std::map<std::vector<std::uint64_t>, Table> tables;
     mutable std::list<const std::vector<std::uint64_t>*> tableRecency;
@@ -11640,25 +11658,34 @@ std::vector<AddressRange> MergeByBegin(const std::vector<AddressRange>& left, co
 
 }
 
+std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::spaceAddressRanges(std::span<const ShaderRecompiler::BdaAbi::Range> regionRanges) const {
+    Require(space != nullptr && regionRanges.size() == regions.size(), "space BDA ranges need one range per region");
+    std::vector<ShaderRecompiler::BdaAbi::Range> own;
+    std::vector<ShaderRecompiler::BdaAbi::Range> overlays;
+    own.reserve(regions.size());
+    for (std::size_t index = 0; index < regions.size(); ++index) (regions[index].overlay ? overlays : own).push_back(regionRanges[index]);
+    std::vector<ShaderRecompiler::BdaAbi::Range> uncovered;
+    uncovered.reserve(own.size());
+    AppendUncovered(own, space->ranges, uncovered);
+    auto result = MergeByBegin(space->ranges, uncovered);
+    if (!overlays.empty()) {
+        std::sort(overlays.begin(), overlays.end(), [](const auto& left, const auto& right) { return left.begin < right.begin; });
+        std::vector<ShaderRecompiler::BdaAbi::Range> cut;
+        cut.reserve(result.size() + overlays.size());
+        AppendUncovered(result, overlays, cut);
+        result = MergeByBegin(cut, overlays);
+    }
+    return splitWrittenRanges(std::move(result));
+}
+
 std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() const {
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     std::vector<ShaderRecompiler::BdaAbi::Range> result;
     if (space != nullptr) {
-        std::vector<ShaderRecompiler::BdaAbi::Range> own;
-        std::vector<ShaderRecompiler::BdaAbi::Range> overlays;
-        own.reserve(regions.size());
-        for (const auto& region : regions) (region.overlay ? overlays : own).push_back(addressRange(region));
-        std::vector<ShaderRecompiler::BdaAbi::Range> uncovered;
-        uncovered.reserve(own.size());
-        AppendUncovered(own, space->ranges, uncovered);
-        result = MergeByBegin(space->ranges, uncovered);
-        if (!overlays.empty()) {
-            std::sort(overlays.begin(), overlays.end(), [](const auto& left, const auto& right) { return left.begin < right.begin; });
-            std::vector<ShaderRecompiler::BdaAbi::Range> cut;
-            cut.reserve(result.size() + overlays.size());
-            AppendUncovered(result, overlays, cut);
-            result = MergeByBegin(cut, overlays);
-        }
+        std::vector<ShaderRecompiler::BdaAbi::Range> regionRanges;
+        regionRanges.reserve(regions.size());
+        for (const auto& region : regions) regionRanges.push_back(addressRange(region));
+        return spaceAddressRanges(regionRanges);
     } else if (regionsOverlap) {
         std::vector<ShaderRecompiler::BdaAbi::Range> live;
         std::vector<ShaderRecompiler::BdaAbi::Range> copies;
@@ -11674,6 +11701,13 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
         result.reserve(regions.size());
         for (const auto& region : regions) result.push_back(addressRange(region));
     }
+    return splitWrittenRanges(std::move(result));
+}
+
+// The ranges with each runtime write's span split out as writable (and, for a heap mirror stored
+// through addresses, masked or spilled per resident block). Device addresses only move by offsets
+// within their range, so a template slot (see CachedAddressTable) carries through.
+std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::splitWrittenRanges(std::vector<ShaderRecompiler::BdaAbi::Range> result) const {
     if (writes.empty()) return result;
     auto sortedWrites = writes;
     std::sort(sortedWrites.begin(), sortedWrites.end());
@@ -11744,11 +11778,34 @@ std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderR
     }
 }
 
+namespace {
+
+// Template slots (CachedAddressTable): a slotted region's device address is replaced by the top bit,
+// the region's index and the offset into it, which the range arithmetic carries unchanged (every
+// derived entry adds its offset from the range's begin). Real device addresses stay below the top bit.
+constexpr std::uint64_t TableSlotBit = 1ull << 63u;
+constexpr unsigned TableSlotIndexShift = 40u;
+constexpr std::uint64_t TableSlotOffsetMask = (1ull << TableSlotIndexShift) - 1u;
+constexpr std::uint64_t TableSlotIndexLimit = 1ull << (63u - TableSlotIndexShift);
+constexpr std::uint64_t TableSlotKeyWord = ~std::uint64_t{1};
+constexpr std::size_t FilledTablesKept = 8;
+
+}
+
+// The BDA table of a build over the cached space, kept per space by everything that shapes it: the
+// written ranges, the build's own regions and the resident bytes of written resident mirrors.
+// Regions backed by a buffer of their own (ranges copied per build, snapshots, V# copies) get a new
+// device address with each build, so a key holding those addresses matched nothing and every such
+// build gathered, hashed and wrote a table of ~1,200 ranges anew. Their addresses are left out of
+// the key instead: the space keeps one template per shape, with a slot where each such region's
+// address goes, and a build copies the template and fills its slots. A filled table is the same
+// table AddressRanges builds (APS5_VERIFY_BDA_TABLES checks every one); builds that fill the same
+// addresses share one serial, so BdaResources serves them one table buffer.
 std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTable() const {
     if (space == nullptr) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
-    if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
+    if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get(), tableFilled};
     const auto& spaceRanges = space->ranges;
     const bool inWritable = regions.empty() && std::all_of(writes.begin(), writes.end(), [&](const auto& written) {
         auto at = std::partition_point(spaceRanges.begin(), spaceRanges.end(), [&](const auto& range) { return range.end <= written.first; });
@@ -11761,33 +11818,99 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
     std::vector<ShaderRecompiler::BdaAbi::Range> own;
     own.reserve(regions.size());
     for (const auto& region : regions) own.push_back(addressRange(region));
-    auto key = AddressTableKey(writes, own);
+    std::vector<std::size_t> slotted;
+    bool slottable = regions.size() < TableSlotIndexLimit;
+    for (std::size_t index = 0; index < regions.size() && slottable; ++index) {
+        const auto& region = regions[index];
+        if ((own[index].deviceAddress & TableSlotBit) != 0u) slottable = false;
+        if (region.direct != nullptr || region.mirror != nullptr) continue;
+        if (own[index].end - own[index].begin > TableSlotOffsetMask) slottable = false;
+        slotted.push_back(index);
+    }
+    if (!slottable) slotted.clear();
+    auto shape = own;
+    for (const auto index : slotted) shape[index].deviceAddress = TableSlotKeyWord;
+    auto key = AddressTableKey(writes, shape);
     for (auto at = writes.begin() + static_cast<std::ptrdiff_t>(addressStores ? declaredWrites : writes.size()); at != writes.end(); ++at) {
         const auto* region = owner(at->first, at->second);
         if (region != nullptr && region->mirror != nullptr && region->mirror->resident != nullptr) key.insert(key.end(), {at->first, region->mirror->resident->BoundBytes()});
     }
+    if (!slotted.empty()) {
+        key.push_back(TableSlotKeyWord);
+        for (const auto index : slotted) key.push_back((static_cast<std::uint64_t>(index) << 1u) | (regions[index].overlay ? 1u : 0u));
+    }
     static const bool verify = std::getenv("APS5_VERIFY_BDA_TABLES") != nullptr;
     std::lock_guard lock(space->tableMutex);
-    const auto found = space->tables.find(key);
+    auto found = space->tables.find(key);
     if (found != space->tables.end()) {
         space->tableRecency.splice(space->tableRecency.end(), space->tableRecency, found->second.recent);
-        tableSerial = found->second.serial;
-        tableRanges = found->second.ranges;
-        if (verify) {
-            const auto built = AddressRanges();
-            Require(built.size() == tableRanges->size() && (built.empty() || std::memcmp(built.data(), tableRanges->data(), built.size() * sizeof(built.front())) == 0), "a cached BDA table differs from the ranges of the build that found it");
-        }
     } else {
-        tableRanges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(AddressRanges());
-        tableSerial = Spaces().serials.fetch_add(1, std::memory_order_relaxed) + 1;
+        AddressSpace::Table table{};
+        if (slotted.empty()) {
+            table.ranges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(AddressRanges());
+            table.serial = Spaces().serials.fetch_add(1, std::memory_order_relaxed) + 1;
+        } else {
+            auto slots = own;
+            for (const auto index : slotted) slots[index].deviceAddress = TableSlotBit | (static_cast<std::uint64_t>(index) << TableSlotIndexShift);
+            auto ranges = spaceAddressRanges(slots);
+            for (std::size_t entry = 0; entry < ranges.size(); ++entry) {
+                const auto device = ranges[entry].deviceAddress;
+                if ((device & TableSlotBit) == 0u) continue;
+                const auto index = (device & ~TableSlotBit) >> TableSlotIndexShift;
+                Require(index < regions.size() && std::binary_search(slotted.begin(), slotted.end(), static_cast<std::size_t>(index)), "a BDA table template slot names no slotted region");
+                table.slots.push_back({static_cast<std::uint32_t>(entry), static_cast<std::uint32_t>(index), device & TableSlotOffsetMask});
+            }
+            Require(std::all_of(spaceRanges.begin(), spaceRanges.end(), [](const auto& range) { return (range.deviceAddress & TableSlotBit) == 0u; }), "a space range's device address holds the BDA template slot bit");
+            // Slotted regions the space covers whole leave no slot: the ranges are then this shape's
+            // table for any of their addresses. Otherwise fillings are told apart by the addresses
+            // of the regions that kept a slot only.
+            for (const auto& slot : table.slots) table.slotRegions.push_back(slot.region);
+            std::sort(table.slotRegions.begin(), table.slotRegions.end());
+            table.slotRegions.erase(std::unique(table.slotRegions.begin(), table.slotRegions.end()), table.slotRegions.end());
+            table.templated = !table.slots.empty();
+            if (!table.templated) table.serial = Spaces().serials.fetch_add(1, std::memory_order_relaxed) + 1;
+            table.ranges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(ranges));
+        }
         if (space->tables.size() >= 64u) {
             space->tables.erase(*space->tableRecency.front());
             space->tableRecency.pop_front();
         }
-        const auto inserted = space->tables.emplace(std::move(key), AddressSpace::Table{tableSerial, tableRanges, {}}).first;
-        inserted->second.recent = space->tableRecency.insert(space->tableRecency.end(), &inserted->first);
+        found = space->tables.emplace(std::move(key), std::move(table)).first;
+        found->second.recent = space->tableRecency.insert(space->tableRecency.end(), &found->first);
     }
-    return CachedTable{tableSerial, tableRanges.get()};
+    auto& table = found->second;
+    if (!table.templated) {
+        tableSerial = table.serial;
+        tableRanges = table.ranges;
+        tableFilled = false;
+    } else {
+        std::vector<std::uint64_t> devices;
+        devices.reserve(table.slotRegions.size());
+        for (const auto index : table.slotRegions) devices.push_back(own[index].deviceAddress);
+        const auto same = std::find_if(table.filled.begin(), table.filled.end(), [&](const auto& filled) { return filled.devices == devices; });
+        if (same != table.filled.end()) {
+            tableSerial = same->serial;
+            tableRanges = same->ranges;
+        } else {
+            auto ranges = *table.ranges;
+            for (const auto& slot : table.slots) ranges[slot.entry].deviceAddress = own[slot.region].deviceAddress + slot.offset;
+            tableSerial = Spaces().serials.fetch_add(1, std::memory_order_relaxed) + 1;
+            tableRanges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(ranges));
+            AddressSpace::FilledTable filled{std::move(devices), tableSerial, tableRanges};
+            if (table.filled.size() < FilledTablesKept) {
+                table.filled.push_back(std::move(filled));
+            } else {
+                table.filled[table.nextFilled] = std::move(filled);
+                table.nextFilled = (table.nextFilled + 1) % FilledTablesKept;
+            }
+        }
+        tableFilled = true;
+    }
+    if (verify) {
+        const auto built = AddressRanges();
+        Require(built.size() == tableRanges->size() && (built.empty() || std::memcmp(built.data(), tableRanges->data(), built.size() * sizeof(built.front())) == 0), "a cached BDA table differs from the ranges of the build that found it");
+    }
+    return CachedTable{tableSerial, tableRanges.get(), tableFilled};
 }
 
 bool GuestBufferMemory::HasCopiedWrites() const {

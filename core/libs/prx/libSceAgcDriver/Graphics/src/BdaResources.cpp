@@ -488,7 +488,11 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     timer.Mark(TableStep::Gather);
     auto& cache = Tables();
     std::uint64_t hash = 0;
-    if (tableCacheEnabled()) {
+    // A filled table keeps one serial per set of slot addresses while that set stays among the
+    // recent fills, so the serial lookup above finds its repeats; hashing ~1k ranges to look for
+    // an older fill would cost more than the write it saves.
+    const bool filledTable = cached.has_value() && cached->filled;
+    if (tableCacheEnabled() && !filledTable) {
         std::lock_guard lock(cache.mutex);
         // Another device's tables are not this one's (their buffers are dead or foreign).
         if (cache.device != context.device) {
@@ -549,7 +553,9 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             cache.entries.clear();
             cache.device = context.device;
         }
-        auto cachedRanges = filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built);
+        // A filled table's entry is found by its serial alone (its hash stays 0 and no hash lookup
+        // compares its ranges), so it keeps no copy of them.
+        auto cachedRanges = filledTable ? std::vector<ShaderRecompiler::BdaAbi::Range>{} : filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built);
         cache.entries.push_front({hash, std::move(cachedRanges), table, {}});
         if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
         while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();

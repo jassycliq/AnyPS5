@@ -49,6 +49,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <stdexcept>
 #include <vector>
 #include <atomic>
@@ -2945,6 +2946,52 @@ namespace {
 bool& GpuOrderedFlush();
 bool& GpuOrderedSkipped();
 std::atomic<std::uint64_t> orderedFlushSkips{0};
+
+// FlushPending's GPU waits (APS5_PROFILE_DRAW), by reason: the open-batch syncs and the finishes up
+// to an earlier writer, their time, how many ran nested under another hold of the GPU mutex (a draw's
+// or a dispatch's: those cannot drop the mutex for the wait), and why the GPU-ordered store did not
+// apply instead.
+enum class FlushOrderedMiss : std::uint8_t { Off, NoRecorder, InCompletion, OtherDevice, NoHostImport, LiveShadowed, PendingLease, Count };
+constexpr const char* FlushOrderedMissNames[] = {"ordered flush off", "no recorder", "in completion", "other device", "no host import", "live shadowed ranges", "pending lease writer"};
+struct FlushSyncReason {
+    const char* reason = nullptr;
+    std::uint64_t syncs = 0;
+    std::uint64_t finishes = 0;
+    std::uint64_t nested = 0;
+    double ms = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(FlushOrderedMiss::Count)> missed{};
+};
+struct FlushSyncStats {
+    std::mutex mutex;
+    std::array<FlushSyncReason, 12> reasons{};
+    FlushSyncReason other;
+};
+FlushSyncStats& FlushSyncs() {
+    static auto* stats = new FlushSyncStats();
+    return *stats;
+}
+bool flushSyncsProfiled() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+void noteFlushSync(const char* reason, bool sync, bool nested, double ms, FlushOrderedMiss miss) {
+    auto& stats = FlushSyncs();
+    std::lock_guard lock(stats.mutex);
+    auto* entry = &stats.other;
+    // By text: the same reason can come from literals in different translation units.
+    const std::string_view name = reason != nullptr ? reason : "unnamed";
+    for (auto& slot : stats.reasons) {
+        if (slot.reason == nullptr || std::string_view(slot.reason) == name) {
+            if (slot.reason == nullptr) slot.reason = reason != nullptr ? reason : "unnamed";
+            entry = &slot;
+            break;
+        }
+    }
+    ++(sync ? entry->syncs : entry->finishes);
+    if (nested) ++entry->nested;
+    entry->ms += ms;
+    ++entry->missed[static_cast<std::size_t>(miss)];
+}
 std::atomic<std::uint64_t> orderedRefreshSkips{0};
 std::atomic<bool> flushFailureForTest{false};
 std::atomic<int> flushFailureFiredForTest{0};
@@ -6053,13 +6100,36 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
                 recorder->Reap();
                 waitRanges();
                 const auto writer = pendingWriter(*recorder);
+                const bool profiled = flushSyncsProfiled();
+                // Classified before the wait: the sync or finish retires the shadowed ranges and lease
+                // writers it would otherwise be blamed on. Nested means held by an outer draw or
+                // dispatch, not by this flush's own drawn-image hold, taken only when none was held.
+                auto miss = FlushOrderedMiss::PendingLease;
+                bool nested = false;
+                if (profiled) {
+                    nested = !drawnHold.owns_lock() && GuestMemory::GpuMutex().DepthOnThisThread() > 1;
+                    if (!GpuOrderedFlush()) miss = FlushOrderedMiss::Off;
+                    else if (orderedRecorder == nullptr) miss = FlushOrderedMiss::NoRecorder;
+                    else if (Recorder::InCompletion()) miss = FlushOrderedMiss::InCompletion;
+                    else if (!std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device(); })) miss = FlushOrderedMiss::OtherDevice;
+                    else if (!std::all_of(flush.begin(), flush.end(), [](const std::shared_ptr<StorageTexture>& texture) { return HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr; })) miss = FlushOrderedMiss::NoHostImport;
+                    else if (scope != PublishScope::None && !LiveShadowedRanges(address, bytes, scope).empty()) miss = FlushOrderedMiss::LiveShadowed;
+                }
+                const auto waitStart = profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto noteWait = [&](bool sync) {
+                    if (!profiled) return;
+                    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
+                    noteFlushSync(reason, sync, nested, ms, miss);
+                };
                 if (writer == recorder->OpenSerial()) {
                     Recorder::CountSync(openWrites(*recorder) ? 1 : 3);
                     recorder->Sync();
+                    noteWait(true);
                     break;
                 }
                 if (writer == 0) break;
                 recorder->FinishUpTo(writer);
+                noteWait(false);
             }
         } catch (...) {
             for (const auto& texture : flush) texture->reconcilePending();
@@ -7441,6 +7511,35 @@ std::uint64_t StorageTexture::OwnRefreshWork() {
 
 void StorageTexture::NoteRefreshWork() {
     HostThreadSlot<std::uint64_t, OwnRefreshWorkSlot>::Set(OwnRefreshWork() + 1);
+}
+
+void StorageTexture::ReportFlushSyncs() {
+    if (!flushSyncsProfiled()) return;
+    auto& stats = FlushSyncs();
+    std::lock_guard lock(stats.mutex);
+    char line[2048];
+    int n = std::snprintf(line, sizeof(line), "[flush] FlushPending GPU waits (cumulative; reason: open-batch syncs + finishes, ms, nested under a draw or dispatch hold; why not GPU-ordered):");
+    const auto room = [&] { return n > 0 && static_cast<std::size_t>(n) < sizeof(line) - 160; };
+    bool any = false;
+    const auto print = [&](const FlushSyncReason& entry, const char* name) {
+        if (entry.syncs + entry.finishes == 0 || !room()) return;
+        any = true;
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s: %llu+%llu %.0fms nested %llu [", name, static_cast<unsigned long long>(entry.syncs), static_cast<unsigned long long>(entry.finishes), entry.ms, static_cast<unsigned long long>(entry.nested));
+        bool first = true;
+        for (std::size_t i = 0; i < entry.missed.size() && room(); ++i) {
+            if (entry.missed[i] == 0) continue;
+            n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s%s %llu", first ? "" : ", ", FlushOrderedMissNames[i], static_cast<unsigned long long>(entry.missed[i]));
+            first = false;
+        }
+        if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "];");
+    };
+    for (const auto& entry : stats.reasons) {
+        if (entry.reason == nullptr && entry.syncs + entry.finishes == 0) continue;
+        print(entry, entry.reason != nullptr ? entry.reason : "unnamed");
+    }
+    print(stats.other, "other reasons");
+    if (!any) return;
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", line);
 }
 
 StorageTexture::OrderedSkipCounts StorageTexture::TakeOrderedSkipCounts() {

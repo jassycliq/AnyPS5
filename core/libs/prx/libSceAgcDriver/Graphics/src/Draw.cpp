@@ -892,6 +892,12 @@ struct DrawProfile {
     std::uint64_t indirectRewritten = 0;
     std::uint64_t indirectEmpty = 0;
     double indirectReadUs = 0;
+    // CPU record reads whose lease finish ran under the draw's hold with writing leases pending, and
+    // the unlocked lease finishes run before taking the hold (APS5_INDIRECT_LEASE_PREWAIT).
+    std::uint64_t indirectLeaseLocked = 0;
+    double indirectLeaseLockedUs = 0;
+    std::uint64_t indirectLeasePrewaits = 0;
+    double indirectLeasePrewaitUs = 0;
     // Draw packets that drew nothing, by DrawSkip, and their time.
     std::array<std::uint64_t, static_cast<std::size_t>(DrawSkip::Count)> skips{};
     std::array<double, static_cast<std::size_t>(DrawSkip::Count)> skipUs{};
@@ -1029,6 +1035,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
             if (profile.indirect[i] != 0) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", IndirectDrawPathNames[i], static_cast<unsigned long long>(profile.indirect[i]));
         }
         if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "), empty skipped before their stages %llu, argument reads %.1f ms", static_cast<unsigned long long>(profile.indirectEmpty), profile.indirectReadUs / 1000.0);
+        if (room() && (profile.indirectLeaseLocked != 0 || profile.indirectLeasePrewaits != 0)) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), ", lease finishes under the draw's hold %llu (%.1f ms), unlocked before it %llu (%.1f ms)", static_cast<unsigned long long>(profile.indirectLeaseLocked), profile.indirectLeaseLockedUs / 1000.0, static_cast<unsigned long long>(profile.indirectLeasePrewaits), profile.indirectLeasePrewaitUs / 1000.0);
     }
     if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; skipped packets:");
     for (std::size_t i = 0; i < profile.skips.size() && room(); ++i) {
@@ -1553,6 +1560,10 @@ void CountEmptyIndirectDraw(double readMs) {
 struct IndirectRecordReads {
     std::mutex mutex;
     std::unordered_map<std::uint64_t, bool> onCpu;
+    // Whether a CPU record read of the variant has found writing leases pending. Sticky: once the
+    // driver finishes them before the draw's hold, the read finds none, which says nothing about
+    // the next draw. Cleared when the variant's draws move to the GPU-side indirect path.
+    std::unordered_map<std::uint64_t, bool> leaseWait;
 };
 
 IndirectRecordReads& RecordReads() {
@@ -1560,11 +1571,44 @@ IndirectRecordReads& RecordReads() {
     return *reads;
 }
 
-void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu) {
+void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu, bool gpuPath) {
     if (variant == 0) return;
     auto& reads = RecordReads();
     std::lock_guard lock(reads.mutex);
     reads.onCpu[variant] = onCpu;
+    // Only the GPU-side path reads no records on the CPU, so it alone ends the early finish.
+    if (gpuPath) reads.leaseWait.erase(variant);
+}
+
+void NoteIndirectLeaseWait(std::uint64_t variant, bool waited, double ms) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (profile && waited) {
+        auto& stats = Profile();
+        std::lock_guard lock(stats.mutex);
+        ++stats.indirectLeaseLocked;
+        stats.indirectLeaseLockedUs += ms * 1000.0;
+    }
+    if (variant == 0 || !waited) return;
+    auto& reads = RecordReads();
+    std::lock_guard lock(reads.mutex);
+    reads.leaseWait[variant] = true;
+}
+
+bool IndirectLeaseWaitLikely(std::uint64_t variant) {
+    if (variant == 0) return false;
+    auto& reads = RecordReads();
+    std::lock_guard lock(reads.mutex);
+    const auto found = reads.leaseWait.find(variant);
+    return found != reads.leaseWait.end() && found->second;
+}
+
+void CountIndirectLeasePrewait(double ms) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    auto& stats = Profile();
+    std::lock_guard lock(stats.mutex);
+    ++stats.indirectLeasePrewaits;
+    stats.indirectLeasePrewaitUs += ms * 1000.0;
 }
 
 bool IndirectRecordsReadOnCpu(std::uint64_t variant) {
@@ -4956,13 +5000,18 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
         if (!shaders.empty() && shaders.front().program != nullptr) {
             const bool writerPending = indirect.path == IndirectDrawPath::PendingImage || indirect.path == IndirectDrawPath::PendingLabelOrCopy;
-            NoteIndirectRecordsRead(shaders.front().program->variantId, indirect.path != IndirectDrawPath::Gpu && !writerPending);
+            NoteIndirectRecordsRead(shaders.front().program->variantId, indirect.path != IndirectDrawPath::Gpu && !writerPending, indirect.path == IndirectDrawPath::Gpu);
         }
         if (indirect.path != IndirectDrawPath::Gpu) {
             // The reads wait for the producing batch through the flush hook, as the driver's
             // resolve did for every indirect dispatch before its GPU path.
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            // Under the draw's hold (see IndirectLeaseWaitLikely: the driver finishes them unlocked
+            // before taking it for a variant that waited here last time).
+            const bool leasesPending = LeaseWritesMayBePending();
+            const auto leaseStart = leasesPending ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             FinishLeaseWrites();
+            NoteIndirectLeaseWait(!shaders.empty() && shaders.front().program != nullptr ? shaders.front().program->variantId : 0, leasesPending, leasesPending ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - leaseStart).count() : 0.0);
             const auto count = std::min(args->countIndirect ? Pm4::ReadDrawCount(*args) : args->count, args->count);
             records.reserve(count);
             for (std::uint32_t record = 0; record < count; ++record) records.push_back(Pm4::ReadDrawArguments(*args, record));

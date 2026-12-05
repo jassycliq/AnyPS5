@@ -503,6 +503,8 @@ public:
         std::uint64_t refreshes;
     };
     static OrderedSkipCounts TakeOrderedSkipCounts();
+    // APS5_PROFILE_DRAW: prints FlushPending's GPU waits by reason (cumulative).
+    static void ReportFlushSyncs();
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
     static bool OrderedFlushArmedForTest();

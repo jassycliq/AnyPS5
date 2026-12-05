@@ -424,6 +424,28 @@ void FinishLeaseWritesBeforeRead() {
     else Graphics::FinishLeaseWrites();
 }
 
+// APS5_INDIRECT_LEASE_PREWAIT=1: an indirect draw whose variant finished writing leases under the
+// draw's hold last time (its CPU record read in prepareDraw) finishes them before taking the hold,
+// with the GPU mutex free during the wait (APS5_UNLOCKED_SITE_SYNC). The read under the hold then
+// waits only for leases noted since.
+bool indirectLeasePrewait() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_INDIRECT_LEASE_PREWAIT");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+void prewaitIndirectLeases(const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages) {
+    if (!indirectLeasePrewait() || !Graphics::Recorder::UnlockedSiteSync()) return;
+    if (!drawParameters.indirect || drawParameters.indirect->capturedRecords || stages.empty() || stages.front().program == nullptr) return;
+    if (GuestMemory::GpuMutex().HeldByThisThread() || !Graphics::LeaseWritesMayBePending()) return;
+    if (!Graphics::IndirectLeaseWaitLikely(stages.front().program->variantId)) return;
+    const auto start = std::chrono::steady_clock::now();
+    FinishLeaseWritesBeforeRead();
+    Graphics::CountIndirectLeasePrewait(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+}
+
 struct CpuIndirectProgramsStorage {};
 
 struct CpuIndirectProgram {
@@ -1746,6 +1768,7 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
     const auto* tracePtr = trace.token != 0 ? &trace : nullptr;
     const bool earlyTestsModule = localDevice != nullptr && graphics.pixelEarlyZ && Graphics::PartialSampleMask(graphics) && Graphics::DepthStencilTests(graphics) && Graphics::SampleMaskAfterEarlyTests(localDevice->graphicsContext(), graphics, stages);
     if (localDevice != nullptr && !earlyTestsModule) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages);
+    prewaitIndirectLeases(drawParameters, stages);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     if (auto current = device.Load(); current != nullptr && current != localDevice) localDevice = std::move(current);

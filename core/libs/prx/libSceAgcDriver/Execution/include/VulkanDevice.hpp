@@ -101,6 +101,7 @@ public:
     bool HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
     enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
     ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);
+    bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
     enum class PrewarmOutcome { Built, Present, Unavailable };
     PrewarmOutcome PrewarmComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, std::function<void()> boost = {});
@@ -189,6 +190,8 @@ public:
     // `reapFirst` retires finished batches before the checks; a caller recording a group of labels
     // under one lock passes it for the first label only.
     int WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst = true);
+    void ReapAfterEarlyLabel(std::uint32_t queue);
+    void DropEarlyLabelReap();
     bool AfterRecordedWork(std::function<void()> action, bool reapFirst);
     // Pending-label table lookup and open-batch overlap test for WAIT_REG_MEM (see Recorder).
     std::optional<Graphics::Recorder::LabelHit> PendingLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, Graphics::Recorder::LabelRefusal* refusal = nullptr) const;
@@ -417,6 +420,7 @@ public:
     static void NoteRecipe(RecipeEvent event, RecipeKind kind);
     enum class DrawRecipePrecheck : std::size_t { NoRecipe, Device };
     static void NoteDrawRecipeMiss(DrawRecipePrecheck miss);
+    static std::uint64_t WindowSelectDispatches();
     using DrawTraceContext = Graphics::DrawTraceContext;
     static std::uint64_t DrawRecipeHits();
     // `recipe`, when given, receives the DrawRecipe a recorded, cacheable, reusable, direct draw

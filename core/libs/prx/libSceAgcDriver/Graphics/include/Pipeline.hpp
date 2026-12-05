@@ -12,6 +12,11 @@ struct VertexInputLayout;
 class CommandState;
 
 void LogPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline, std::span<const CompiledShader> shaders = {});
+[[nodiscard]] bool PipelineBuildStartLogging();
+[[nodiscard]] std::string PipelineBuildStartLine(std::uint64_t thread, std::string_view kind, std::span<const CompiledShader> shaders);
+[[nodiscard]] std::string ComputePipelineBuildStartLine(std::uint64_t thread, const ShaderRecompiler::RecompileResult& shader);
+void LogPipelineBuildStart(std::string_view kind, std::span<const CompiledShader> shaders);
+void LogComputePipelineBuildStart(const ShaderRecompiler::RecompileResult& shader);
 
 // The attachments of one render pass instance. Work recorded with it references the handle until
 // the batch completes, so a recorded draw keeps the object (Recorder::Keep) like its pipeline.
@@ -180,6 +185,7 @@ void ValidateMeshLimits(const Context& context, const ShaderRecompiler::MeshConf
 void ValidateLineWidth(const Context& context, float width);
 void ValidateProvokingVertex(const Context& context, const State& state, std::span<const CompiledShader> shaders = {});
 bool BarycentricPatches(const State& state, std::span<const CompiledShader> shaders);
+bool ReadsFrontFacing(std::span<const CompiledShader> shaders);
 bool LastVertexPatches(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast, bool tessellation, bool primitiveListRestart, bool indexed);
 bool ValidateSampleLocations(const Context& context, const State& state);
 

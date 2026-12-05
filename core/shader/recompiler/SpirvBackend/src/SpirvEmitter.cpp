@@ -302,6 +302,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.laneIdOnce = SwitchedOn(std::getenv("APS5_SPIRV_LANE_ID_ONCE"));
     state.uniformBindlessProbes = SwitchedOn(std::getenv("APS5_SPIRV_UNIFORM_BINDLESS_PROBES"));
     state.mergeImageModes = SwitchedOn(std::getenv("APS5_SPIRV_MERGE_IMAGE_MODES"));
+    state.windowSelectsRequested = target.windowSelects;
     if (target.largePixelFunctionLdsBuffer && program.Resources().stage == IrShaderStage::Pixel && state.requirements.functionLds && state.requirements.functionLdsDwords > target.pixelFunctionStorageDwords) {
         state.pixelFunctionLdsBuffer = true;
         state.requirements.subgroupLocalInvocationId = true;
@@ -343,6 +344,14 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.spannedAnySubgroup = state.spannedWave && target.spannedAnySubgroup;
     state.spannedShuffleThroughMemory = state.spannedWave && target.spannedShuffleThroughMemory;
     state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
+    const auto workgroupThreads = workgroup != nullptr ? [&] {
+        const auto size = WorkgroupLocalSize(state, *workgroup);
+        return size[0] * size[1] * size[2];
+    }() : 0u;
+    const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
+    state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane && !faults &&
+        program.Resources().stage == IrShaderStage::Compute && program.WaveSize() == 32u &&
+        target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
     if (state.spannedWave) {
         state.requirements.subgroupLocalInvocationId = true;
         state.requirements.subgroupBallot = true;
@@ -361,13 +370,12 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     if (target.loopGuardLimit != 0u) state.loopGuardLimit = target.loopGuardLimit;
     // Stopped invocations would leave the wave LDS barriers incomplete.
-    state.bdaStopsInvocations = state.waveLdsScope == 0 && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
+    state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.narrowReadFirstLaneExchange && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
     state.meshWindowBuffer = target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u && state.laneCount * MeshWindowInvocations(state) * program.Metadata().vectorWindowSize <= MeshWindowSlotDwords;
     if (target.meshInlineFunctions && program.Resources().stage == IrShaderStage::Mesh) state.module.InlineFunctions();
     state.splitState = program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute;
     if (state.splitState && state.loopGuardLimit == 0) state.loopGuardLimit = SplitLoopGuardLimit;
     const bool waveOperations = state.laneCount != 1u || state.requirements.subgroupBallot || state.requirements.subgroupShuffle;
-    const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
     state.bdaFaultMasksWrites = state.bdaStopsInvocations && faults && (waveOperations || state.spannedWave) && program.Resources().stage != IrShaderStage::Pixel;
     EmitModuleHeader(state, bindings);
     EmitProgram(state);
@@ -393,9 +401,12 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
                 if (info != nullptr) info->keptPastUnreachable = *exits;
             }
         }
+    } else if (state.usedNarrowReadFirstLaneExchange) {
+        if (auto reason = SpannedBarrierInDivergentFlow(words)) throw NarrowReadFirstLaneUnsupported(*reason);
     }
     if (info != nullptr) {
         info->fullSubgroups = state.spannedWave;
+        info->windowSelects = state.vectorWindowSelects;
         info->functionLdsBuffer = state.pixelFunctionLdsBuffer;
         info->meshWindowBuffer = state.meshWindowBuffer;
         info->splitStateLanes = state.splitState ? state.laneCount * MeshWindowInvocations(state) : 0u;

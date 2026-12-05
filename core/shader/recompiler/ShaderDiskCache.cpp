@@ -165,7 +165,7 @@ static_assert(fieldCount<ResourceBlock>() == 5, "ResourceBlock changed: update t
 static_assert(fieldCount<SrtRead>() == 2, "SrtRead changed: update the plan encoder");
 static_assert(fieldCount<UniformFill>() == 5, "UniformFill changed: update the plan encoder");
 static_assert(fieldCount<UniformFillPlan>() == 2, "UniformFillPlan changed: update the plan encoder");
-static_assert(FormatVersion == 103 && OldestForeignFormatVersion == 100, "FormatVersion changed: raise OldestForeignFormatVersion unless the new format lays out the entry header, the cache keys and the artifact's leading runtime ABI version and SPIR-V as the formats from OldestForeignFormatVersion do, and give DecodeResult the result layout of each format it reads");
+static_assert(FormatVersion == 104 && OldestForeignFormatVersion == 100, "FormatVersion changed: raise OldestForeignFormatVersion unless the new format lays out the entry header, the cache keys and the artifact's leading runtime ABI version and SPIR-V as the formats from OldestForeignFormatVersion do, and give DecodeResult the result layout of each format it reads");
 
 constexpr std::uint32_t ImageTablesSlimFormat = 102;
 constexpr std::uint32_t MeshSmoothOffsetFormat = 103;
@@ -600,6 +600,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.instanceOffsetConflict);
     writer.Value(result.hostSubgroupSize);
     writer.Value(result.fullSubgroups);
+    writer.Value(result.windowSelects);
     writer.Value(result.functionLdsBuffer);
     writer.Value(result.meshWindowBuffer);
     writer.Value(result.dispatchThreadLimit);
@@ -676,6 +677,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result, std::uint32_
     reader.Value(result.instanceOffsetConflict);
     reader.Value(result.hostSubgroupSize);
     reader.Value(result.fullSubgroups);
+    reader.Value(result.windowSelects);
     reader.Value(result.functionLdsBuffer);
     reader.Value(result.meshWindowBuffer);
     reader.Value(result.dispatchThreadLimit);

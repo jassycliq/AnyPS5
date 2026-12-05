@@ -20,7 +20,7 @@ struct NanSpeculationConfig;
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 103;
+inline constexpr std::uint32_t FormatVersion = 104;
 inline constexpr std::uint32_t OldestForeignFormatVersion = 100;
 
 [[nodiscard]] constexpr bool ReadableForeignFormat(std::uint32_t format) {

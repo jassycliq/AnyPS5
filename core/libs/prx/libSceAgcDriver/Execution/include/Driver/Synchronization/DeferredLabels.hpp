@@ -7,6 +7,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace AgcDriver::GuestMemory {
+enum class GpuLockSite : std::uint8_t;
+}
+
 namespace AgcDriver::DriverDetail {
 
 inline constexpr std::chrono::microseconds ReapInterval{250};
@@ -25,6 +29,13 @@ struct DeferredLabels {
 };
 
 DeferredLabels& deferredLabels();
+
+// APS5_LABEL_READBACK_PREWAIT=1: called first thing in an outermost GPU mutex hold that is about to
+// record labels (this thread's queued ones, or one of its own when `writing`), before the device is
+// read. Finishes, with the mutex released, the address-based batches whose leases the labels'
+// readback-before-label store would otherwise wait for under the hold, then counts the rest of the
+// hold under `site` again.
+void PrewaitLabelReadback(GuestMemory::GpuLockSite site, bool writing);
 
 bool DeferLabels();
 

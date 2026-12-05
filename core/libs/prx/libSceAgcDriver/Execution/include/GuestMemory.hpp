@@ -298,6 +298,9 @@ std::uint32_t GpuLockThreadTag();
 // the line shows who holds the mutex, not only who waits for it.
 enum class GpuLockSite : std::uint8_t { Other = 0, Dispatch, Indirect, Draw, Hook, Wait, Label, Flush, Present, Fill, Copy, End, Try, IndirectArgs, ColdIndirect, LeaseRead, DrawRecords, Count };
 void TagGpuLockSite(GpuLockSite site);
+// The calling thread's current outermost hold is counted under `site` from its start: for a hold
+// that was released and retaken around a wait (tagged Wait) and then carries on with its own work.
+void RetagGpuHold(GpuLockSite site);
 // A GPU wait (a fence or timeline wait that found its work unfinished) made while the calling
 // thread holds GpuMutex: counted on the thread's [lock] line as 'locked GPU waits' (APS5_PROFILE_DRAW).
 void NoteLockedGpuWait(double ms);

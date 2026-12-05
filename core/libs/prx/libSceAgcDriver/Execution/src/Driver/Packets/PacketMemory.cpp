@@ -74,6 +74,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
             ++DrainEpochCounts().interrupts;
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
             std::lock_guard gpuLock(GuestMemory::GpuMutex());
+            PrewaitLabelReadback(GuestMemory::GpuLockSite::Label, label.has_value());
             const auto localDevice = device.Load();
             recordDeferredLabels(localDevice.get(), submission.queue);
             bool workOpen = Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
@@ -133,6 +134,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
             } else {
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
                 std::lock_guard gpuLock(GuestMemory::GpuMutex());
+                PrewaitLabelReadback(GuestMemory::GpuLockSite::Label, true);
                 const auto localDevice = device.Load();
 
                 recordDeferredLabels(localDevice.get(), submission.queue);
@@ -183,6 +185,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
 
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
                 std::lock_guard gpuLock(GuestMemory::GpuMutex());
+                PrewaitLabelReadback(GuestMemory::GpuLockSite::Label, true);
                 const auto localDevice = device.Load();
 
                 Graphics::StorageTexture::FlushPending(store->address, bytes.size(), nullptr, "packet store", Graphics::PublishScope::PartialUnits);
@@ -480,6 +483,7 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
     constexpr std::size_t gpuStoreLimit = 65536;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    PrewaitLabelReadback(GuestMemory::GpuLockSite::Label, bytes.size() <= gpuStoreLimit);
     const auto localDevice = device.Load();
     Graphics::StorageTexture::FlushPending(address, bytes.size(), nullptr, "packet store", Graphics::PublishScope::PartialUnits);
     recordDeferredLabels(localDevice.get(), queue);
@@ -562,6 +566,7 @@ bool Driver::enqueueLabelPacket(std::span<const std::uint32_t> packet, std::uint
 void Driver::commitLabel(std::uint32_t queue, std::uint64_t address, std::span<const std::byte> bytes, std::optional<std::uint32_t> interrupt) {
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    PrewaitLabelReadback(GuestMemory::GpuLockSite::Label, !bytes.empty());
     const auto localDevice = device.Load();
     recordDeferredLabels(localDevice.get(), queue);
     bool workOpen = Graphics::Recorder::RecordedWorkSinceSubmit() != 0;

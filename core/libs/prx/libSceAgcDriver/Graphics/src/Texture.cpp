@@ -2992,6 +2992,11 @@ void noteFlushSync(const char* reason, bool sync, bool nested, double ms, FlushO
     entry->ms += ms;
     ++entry->missed[static_cast<std::size_t>(miss)];
 }
+// PrewaitReadbackBeforeLabel (APS5_PROFILE_DRAW): label groups checked, those that found an
+// address-based batch over a readback range and finished it with the mutex free, and that time.
+std::atomic<std::uint64_t> labelPrewaitChecks{0};
+std::atomic<std::uint64_t> labelPrewaitFinishes{0};
+std::atomic<std::uint64_t> labelPrewaitUs{0};
 std::atomic<std::uint64_t> orderedRefreshSkips{0};
 std::atomic<bool> flushFailureForTest{false};
 std::atomic<int> flushFailureFiredForTest{0};
@@ -6622,6 +6627,74 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
 }
 #endif
 
+bool StorageTexture::LabelReadbackPrewait() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_LABEL_READBACK_PREWAIT");
+        return value != nullptr && value[0] == '1' && std::getenv("APS5_NO_LABEL_READBACK_STORE") == nullptr && std::getenv("APS5_NO_FLUSH_GPU_ORDERED") == nullptr;
+    }();
+    return enabled;
+}
+
+bool StorageTexture::PrewaitReadbackBeforeLabel(VkDevice device) {
+    if (!LabelReadbackPrewait() || !Recorder::UnlockedSiteSync() || GuestMemory::GpuMutex().DepthOnThisThread() != 1 || Recorder::InCompletion()) return false;
+    // The 64 KiB blocks StoreReadbackBeforeLabel's GPU-ordered skip checks for leases: those of the
+    // small or linear pending results it stores (read-trapped ones left to their trap) and of the
+    // occasionally written ones. Read only: nothing is trapped, marked flushing or cleared here.
+    constexpr std::uint64_t block = 65536;
+    constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> blocks;
+    const auto collect = [&] {
+        blocks.clear();
+        {
+            auto& pending = Pending();
+            std::lock_guard lock(pending.mutex);
+            for (const auto* texture : pending.textures) {
+                if (texture->guestBytes == 0) continue;
+                const bool small = texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes;
+                if (small ? texture->readTrapped.load(std::memory_order_acquire) : (texture->guestBytes > OccasionalStoreBytes || (device != VK_NULL_HANDLE && texture->context.device != device) || !texture->writtenOccasionally.load(std::memory_order_relaxed))) continue;
+                const auto address = texture->descriptor.baseAddress;
+                const auto end = texture->guestBytes > top - address ? top : address + texture->guestBytes;
+                blocks.emplace_back(address / block * block, end > top - block ? end : (end + block - 1) / block * block);
+            }
+        }
+        std::sort(blocks.begin(), blocks.end());
+        std::size_t kept = 0;
+        for (const auto& span : blocks) {
+            if (kept != 0 && span.first <= blocks[kept - 1].second) blocks[kept - 1].second = std::max(blocks[kept - 1].second, span.second);
+            else blocks[kept++] = span;
+        }
+        blocks.resize(kept);
+        return !blocks.empty();
+    };
+    if (!collect()) return false;
+    const bool profiled = flushSyncsProfiled();
+    if (profiled) labelPrewaitChecks.fetch_add(1, std::memory_order_relaxed);
+    const auto start = std::chrono::steady_clock::now();
+    bool finished = false;
+    // The second pass collects again: results and leases may have been added while the mutex was
+    // free. Whatever is still pending after it is waited for by the label's own store, as before.
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass != 0 && !collect()) break;
+        auto* recorder = Recorder::Active();
+        if (recorder == nullptr || Recorder::InCompletion()) break;
+        std::uint64_t writer = 0;
+        for (const auto& [first, last] : blocks) {
+            writer = std::max(writer, recorder->PendingLeaseSerial(first, static_cast<std::size_t>(last - first)));
+            if (writer == recorder->OpenSerial()) break;
+        }
+        if (writer == 0) break;
+        finished = true;
+        // The open batch is submitted first when it is the target. False: the recorder was torn
+        // down while the mutex was free (its completions all ran).
+        if (!recorder->FinishUpToUnlockedIfOutermost(writer)) break;
+    }
+    if (finished && profiled) {
+        labelPrewaitFinishes.fetch_add(1, std::memory_order_relaxed);
+        labelPrewaitUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+    }
+    return finished;
+}
+
 void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device) {
     static const bool disabled = std::getenv("APS5_NO_LABEL_READBACK_STORE") != nullptr;
     if (disabled) return;
@@ -7538,6 +7611,11 @@ void StorageTexture::ReportFlushSyncs() {
         print(entry, entry.reason != nullptr ? entry.reason : "unnamed");
     }
     print(stats.other, "other reasons");
+    const auto checks = labelPrewaitChecks.load(std::memory_order_relaxed);
+    if (checks != 0 && room()) {
+        any = true;
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " readback before label finished early %llu of %llu label groups (%.1f ms, mutex free);", static_cast<unsigned long long>(labelPrewaitFinishes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(checks), static_cast<double>(labelPrewaitUs.load(std::memory_order_relaxed)) / 1000.0);
+    }
     if (!any) return;
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", line);
 }

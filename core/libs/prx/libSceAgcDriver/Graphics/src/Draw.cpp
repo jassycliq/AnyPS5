@@ -896,6 +896,10 @@ struct DrawProfile {
     // the unlocked lease finishes run before taking the hold (APS5_INDIRECT_LEASE_PREWAIT).
     std::uint64_t indirectLeaseLocked = 0;
     double indirectLeaseLockedUs = 0;
+    // Of those: the variant was not marked yet (no early finish was tried), or it was and leases
+    // were noted again after the early finish.
+    std::uint64_t indirectLeaseLockedUnmarked = 0;
+    std::uint64_t indirectLeaseLockedAfterPrewait = 0;
     std::uint64_t indirectLeasePrewaits = 0;
     double indirectLeasePrewaitUs = 0;
     // Draw packets that drew nothing, by DrawSkip, and their time.
@@ -1035,7 +1039,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
             if (profile.indirect[i] != 0) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", IndirectDrawPathNames[i], static_cast<unsigned long long>(profile.indirect[i]));
         }
         if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "), empty skipped before their stages %llu, argument reads %.1f ms", static_cast<unsigned long long>(profile.indirectEmpty), profile.indirectReadUs / 1000.0);
-        if (room() && (profile.indirectLeaseLocked != 0 || profile.indirectLeasePrewaits != 0)) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), ", lease finishes under the draw's hold %llu (%.1f ms), unlocked before it %llu (%.1f ms)", static_cast<unsigned long long>(profile.indirectLeaseLocked), profile.indirectLeaseLockedUs / 1000.0, static_cast<unsigned long long>(profile.indirectLeasePrewaits), profile.indirectLeasePrewaitUs / 1000.0);
+        if (room() && (profile.indirectLeaseLocked != 0 || profile.indirectLeasePrewaits != 0)) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), ", lease finishes under the draw's hold %llu (%.1f ms; variant not yet marked %llu, leases noted after the early finish %llu), unlocked early %llu (%.1f ms)", static_cast<unsigned long long>(profile.indirectLeaseLocked), profile.indirectLeaseLockedUs / 1000.0, static_cast<unsigned long long>(profile.indirectLeaseLockedUnmarked), static_cast<unsigned long long>(profile.indirectLeaseLockedAfterPrewait), static_cast<unsigned long long>(profile.indirectLeasePrewaits), profile.indirectLeasePrewaitUs / 1000.0);
     }
     if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; skipped packets:");
     for (std::size_t i = 0; i < profile.skips.size() && room(); ++i) {
@@ -1582,16 +1586,21 @@ void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu, bool gpuPath) {
 
 void NoteIndirectLeaseWait(std::uint64_t variant, bool waited, double ms) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-    if (profile && waited) {
-        auto& stats = Profile();
-        std::lock_guard lock(stats.mutex);
-        ++stats.indirectLeaseLocked;
-        stats.indirectLeaseLockedUs += ms * 1000.0;
+    if (!waited) return;
+    bool marked = false;
+    if (variant != 0) {
+        auto& reads = RecordReads();
+        std::lock_guard lock(reads.mutex);
+        auto& entry = reads.leaseWait[variant];
+        marked = entry;
+        entry = true;
     }
-    if (variant == 0 || !waited) return;
-    auto& reads = RecordReads();
-    std::lock_guard lock(reads.mutex);
-    reads.leaseWait[variant] = true;
+    if (!profile) return;
+    auto& stats = Profile();
+    std::lock_guard lock(stats.mutex);
+    ++stats.indirectLeaseLocked;
+    stats.indirectLeaseLockedUs += ms * 1000.0;
+    ++(marked ? stats.indirectLeaseLockedAfterPrewait : stats.indirectLeaseLockedUnmarked);
 }
 
 bool IndirectLeaseWaitLikely(std::uint64_t variant) {

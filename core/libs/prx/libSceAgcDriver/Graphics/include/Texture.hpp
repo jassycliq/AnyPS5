@@ -375,6 +375,12 @@ public:
     static constexpr std::uint64_t OccasionalWriteFlips = 8;
     static std::size_t StoreSmallPending(const char* reason);
     static void StoreReadbackBeforeLabel(const char* reason, VkDevice device = VK_NULL_HANDLE);
+    // APS5_LABEL_READBACK_PREWAIT=1 (needs APS5_UNLOCKED_SITE_SYNC): before a hold records its queued
+    // labels, finishes the address-based batches whose leases StoreReadbackBeforeLabel would wait for
+    // under that hold, with the GPU mutex released for the wait. Only from the thread's outermost
+    // acquisition; the caller re-reads anything it took under the mutex. True when it waited.
+    static bool LabelReadbackPrewait();
+    static bool PrewaitReadbackBeforeLabel(VkDevice device = VK_NULL_HANDLE);
     static std::size_t StoreDrawnLinear(const char* reason);
     static void NoteFlip();
     static std::uint64_t FlipSerial();

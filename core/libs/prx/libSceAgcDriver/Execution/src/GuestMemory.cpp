@@ -4141,6 +4141,11 @@ void TagGpuLockSite(GpuLockSite site) {
     LockStats().nextSite = site;
 }
 
+void RetagGpuHold(GpuLockSite site) {
+    if (!GpuHoldProfiled() || GpuMutex().DepthOnThisThread() == 0) return;
+    LockStats().holdSite = static_cast<std::size_t>(site);
+}
+
 void MarkPresenterThread() {
     LockStats().holderColumn = PresenterColumn;
 }

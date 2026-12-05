@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
@@ -19,6 +20,11 @@ DeferredLabels& deferredLabels() {
         HostThreadSlot<DeferredLabels*, Slot>::Set(deferred);
     }
     return *deferred;
+}
+
+void PrewaitLabelReadback(GuestMemory::GpuLockSite site, bool writing) {
+    if (!Graphics::StorageTexture::LabelReadbackPrewait() || (!writing && deferredLabels().labels.empty())) return;
+    if (Graphics::StorageTexture::PrewaitReadbackBeforeLabel()) GuestMemory::RetagGpuHold(site);
 }
 
 bool DeferLabels() {
@@ -174,6 +180,7 @@ void Driver::recordQueuedLabelsBeforeRead(std::uint32_t queue) {
     if (deferredLabels().labels.empty()) return;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    PrewaitLabelReadback(GuestMemory::GpuLockSite::Label, false);
     const auto localDevice = device.Load();
     recordDeferredLabels(localDevice.get(), queue);
 }
@@ -196,6 +203,7 @@ bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const
         ++triesFailed[TryCapture];
         return false;
     }
+    PrewaitLabelReadback(GuestMemory::GpuLockSite::Label, false);
     const auto localDevice = device.Load();
     recordDeferredLabels(localDevice.get(), queue);
     ++captureTryRecords;
@@ -265,6 +273,7 @@ void Driver::recordQueuedLabelsByTry(std::uint32_t queue, std::atomic<std::uint6
         ++triesFailed[TryPollRecord];
         return;
     }
+    PrewaitLabelReadback(GuestMemory::GpuLockSite::Label, false);
     const auto localDevice = device.Load();
     recordDeferredLabels(localDevice.get(), queue);
     ++counter;
@@ -275,6 +284,7 @@ void Driver::recordQueuedLabelsFromHook() {
     auto& driver = Get();
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    PrewaitLabelReadback(GuestMemory::GpuLockSite::Label, false);
     const auto localDevice = driver.device.Load();
     driver.recordDeferredLabels(localDevice.get(), GuestMemory::GpuLockThreadTag());
     ++hookLabelRecords;

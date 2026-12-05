@@ -316,6 +316,29 @@ bool unlockedPacketSync() {
     return enabled;
 }
 
+// APS5_UNLOCKED_SITE_SYNC=1: finishing the lease batches before a CPU read of indirect arguments
+// (Recorder::FinishUpToUnlockedIfOutermost) waits without the GpuMutex when the caller's
+// acquisition is the outermost one on this thread; the callers check the recorder again after it.
+bool unlockedSiteSync() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_UNLOCKED_SITE_SYNC");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+// APS5_UNLOCKED_RESOURCE_SYNC=1: the targeted wait for a copied writer's or a completion label's
+// batch before a resource is read (CompletePendingCpuWrites) goes through SyncThrough's unlocked
+// wait, while no pass or dispatch run of the open batch is open. Its callers are in the middle of
+// gathering a draw's resources, which another thread can then change: a switch of its own.
+bool unlockedResourceSync() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_UNLOCKED_RESOURCE_SYNC");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 // APS5_HOOK_FULL_SYNC=1: the flush hook's recorded-store wait is a full Sync() under the GpuMutex
 // (every batch in flight) as before, instead of SyncThrough's targeted, unlocked wait (H1).
 bool HookFullSync() {
@@ -373,6 +396,14 @@ struct HoldCounters {
     std::uint64_t packetLockedOff = 0;
     std::uint64_t packetLockedNested = 0;
     std::uint64_t packetLockedOther = 0;
+    // FinishUpToUnlockedIfOutermost (APS5_UNLOCKED_SITE_SYNC): as the end-of-packet counters.
+    std::uint64_t siteUnlockedWaits = 0;
+    double siteUnlockedWaitMs = 0;
+    double siteRelockMs = 0;
+    std::uint64_t siteTornDown = 0;
+    std::uint64_t siteSignaled = 0;
+    std::uint64_t siteLockedOff = 0;
+    std::uint64_t siteLockedNested = 0;
 };
 HoldCounters holdCounters;
 
@@ -5646,6 +5677,91 @@ bool Recorder::SyncUnlockedIfOutermost() {
     return true;
 }
 
+bool Recorder::UnlockedSiteSync() {
+    return unlockedSiteSync();
+}
+
+bool Recorder::UnlockedResourceSync() {
+    return unlockedResourceSync();
+}
+
+bool Recorder::FinishUpToUnlockedIfOutermost(std::uint64_t serial) {
+    auto& h = holdCounters;
+    const bool profile = DrawProfiled();
+    if (!unlockedSiteSync() || HookLockedWait() || completionDepth() != 0 || GuestMemory::GpuMutex().DepthOnThisThread() != 1 || timeline == VK_NULL_HANDLE || validationFailure != nullptr) {
+        if (profile) ++(unlockedSiteSync() ? h.siteLockedNested : h.siteLockedOff);
+        FinishUpTo(serial);
+        return true;
+    }
+    if (open != nullptr && serial >= OpenSerial()) Submit();
+    if (inFlight.empty() || inFlight.front()->serial > serial) return true;
+    const auto targetSerial = std::min(serial, inFlight.back()->serial);
+    if (!unsignaled(targetSerial)) {
+        // Every batch up to the target is done: the completions run at once.
+        if (profile) ++h.siteSignaled;
+        FinishUpTo(targetSerial);
+        return true;
+    }
+    // As SyncUnlockedIfOutermost: everything the wait needs is copied out, since the recorder may be
+    // torn down while the mutex is free.
+    const void* site = std::exchange(announcedSite, nullptr);
+    announcedSource = 4;
+    const auto myId = id;
+    const auto device = context.device;
+    const auto semaphore = timeline;
+    const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
+    const RestoreSyncSite restoreSite{BeginSyncSite(0, site != nullptr ? site : __builtin_return_address(0))};
+    const auto start = std::chrono::steady_clock::now();
+    auto waited = start;
+    auto& mutex = GuestMemory::GpuMutex();
+    VkResult result = VK_SUCCESS;
+    {
+        const UnlockedWaiter waiter{myId};
+        mutex.unlock();
+        result = WaitTimeline(device, semaphore, waitSemaphores, targetSerial);
+        waited = std::chrono::steady_clock::now();
+    }
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+    mutex.lock();
+    const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
+    if (profile) {
+        syncWaitedMs[0] += ms;
+        CountThreadSync(0, ms);
+        CountSiteWait(ms);
+        ++h.siteUnlockedWaits;
+        h.siteUnlockedWaitMs += ms;
+        h.siteRelockMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited).count();
+    }
+    if (!RecorderAlive(myId)) {
+        ++h.siteTornDown;
+        Check(result, "vkWaitSemaphoresKHR recorder");
+        return false;
+    }
+    Check(result, "vkWaitSemaphoresKHR recorder");
+    if (validationFailure != nullptr) DrainValidationFailure();
+    // The batches up to the target, finished from the front (another thread may have finished some
+    // meanwhile); their fences are signaled. Later batches stay in flight.
+    std::exception_ptr failure;
+    bool draining = validationFailure != nullptr;
+    while (!inFlight.empty() && (draining || inFlight.front()->serial <= targetSerial)) {
+        auto batch = std::move(inFlight.front());
+        inFlight.pop_front();
+        try {
+            finish(std::move(batch), true, 0, false, !draining);
+        } catch (...) {
+            if (validationFailure == nullptr) throw;
+            if (!failure) failure = std::current_exception();
+            draining = true;
+        }
+    }
+    if (!failure) failure = validationFailure;
+    if (failure) {
+        if (validationFailure == nullptr) validationFailure = failure;
+        DrainValidationFailure();
+    }
+    return true;
+}
+
 void Recorder::FlushDeferredReleases() {
     holdKept.clear();
     ReleaseDeferredKeeps();
@@ -6054,6 +6170,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                     const auto& h = holdCounters;
                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] %llu syncs waited %.1f s for the GPU in total (sources, count/wait: idle %llu/%.1fs, pending write %llu/%.1fs, recorded store %llu/%.1fs, address-based %llu/%.1fs, other %llu/%.1fs); hook %llu calls, %llu locked; %llu targeted syncs left %llu batches in flight; snapshot %llu rebuilds %.0f ms, %llu notes covered; %llu unlocked timeline waits %.1f s; %llu submissions, %zu label entries, %llu completion labels pending; fence waits by thread (count/wait):%s; top sync sites (source@caller syncs/batches/wait):%s; under holds (cumulative): %llu completions ran %.0f ms (kept objects released %.0f ms), pending-write syncs from completions: %llu skipped, %llu waited %.0f ms; %llu reaps (%llu with work) retired %llu batches in %.0f ms; hook waits unlocked %llu / %.0f ms GPU (pending write %llu / %.0f ms, recorded store %llu / %.0f ms) + %.0f ms relock (%llu found the recorder torn down), locked %llu; deferred releases: on the release thread %llu batches (%llu objects) in %.0f ms, inline %llu batches (%llu objects) in %.0f ms (%llu batches over the queue bound of %zu), queue max %llu batches, %llu pending\n",static_cast<unsigned long long>(waits), waitedMs / 1000, static_cast<unsigned long long>(syncCounts[0]), syncWaitedMs[0] / 1000, static_cast<unsigned long long>(syncCounts[1]), syncWaitedMs[1] / 1000, static_cast<unsigned long long>(syncCounts[2]), syncWaitedMs[2] / 1000, static_cast<unsigned long long>(syncCounts[3]), syncWaitedMs[3] / 1000, static_cast<unsigned long long>(syncCounts[4]), syncWaitedMs[4] / 1000, static_cast<unsigned long long>(hookCalls.load()), static_cast<unsigned long long>(hookLocks.load()), static_cast<unsigned long long>(targetedSyncs.load()), static_cast<unsigned long long>(batchesLeftInFlight.load()), static_cast<unsigned long long>(snapshotRebuilds), snapshotRebuildMs, static_cast<unsigned long long>(snapshotCovered), static_cast<unsigned long long>(unlockedWaits.load()), unlockedWaitedUs.load() / 1e6, static_cast<unsigned long long>(recorder.submissions), recorder.PendingLabels(), static_cast<unsigned long long>(completionLabels.load()), ThreadSyncReport().c_str(), SyncSiteReport().c_str(), static_cast<unsigned long long>(h.completions), h.completionMs, h.keptReleaseMs, static_cast<unsigned long long>(h.completionSyncsSkipped), static_cast<unsigned long long>(h.completionSyncsWaited), h.completionSyncWaitMs, static_cast<unsigned long long>(h.reaps), static_cast<unsigned long long>(h.reapsWithWork), static_cast<unsigned long long>(h.reapBatches), h.reapMs, static_cast<unsigned long long>(h.hookUnlockedWaits), h.hookUnlockedWaitMs, static_cast<unsigned long long>(h.hookUnlockedWaitsBySource[1]), h.hookUnlockedWaitMsBySource[1], static_cast<unsigned long long>(h.hookUnlockedWaitsBySource[2]), h.hookUnlockedWaitMsBySource[2], h.hookRelockMs, static_cast<unsigned long long>(h.hookUnlockedTornDown), static_cast<unsigned long long>(h.hookLockedWaits), static_cast<unsigned long long>(threadReleases.load()), static_cast<unsigned long long>(threadObjects.load()), threadReleaseUs.load() / 1000.0, static_cast<unsigned long long>(inlineReleases.load()), static_cast<unsigned long long>(inlineObjects.load()), inlineReleaseUs.load() / 1000.0, static_cast<unsigned long long>(inlineOverBound.load()), ReleaseQueueBound(), static_cast<unsigned long long>(releaseQueueMax.load()), static_cast<unsigned long long>(deferredPending.load()));
                     if (unlockedPacketSync() || h.packetUnlockedWaits != 0 || h.packetLockedOff + h.packetLockedNested + h.packetLockedOther != 0) AgcDriver::ProfilePrint_nid_no_patch("[unlocked-sync] end-of-packet syncs (cumulative): %llu waited for the GPU without the mutex %.0f ms + %.0f ms relock (%llu found the recorder torn down), %llu found every batch signaled after the submit; locked: %llu with the switch off, %llu nested or in a completion, %llu other (no timeline, validation failure)\n", static_cast<unsigned long long>(h.packetUnlockedWaits), h.packetUnlockedWaitMs, h.packetRelockMs, static_cast<unsigned long long>(h.packetTornDown), static_cast<unsigned long long>(h.packetSignaled), static_cast<unsigned long long>(h.packetLockedOff), static_cast<unsigned long long>(h.packetLockedNested), static_cast<unsigned long long>(h.packetLockedOther));
+                    if (unlockedSiteSync() || h.siteUnlockedWaits != 0) AgcDriver::ProfilePrint_nid_no_patch("[unlocked-sync] lease finishes before a CPU read (cumulative): %llu waited for the GPU without the mutex %.0f ms + %.0f ms relock (%llu found the recorder torn down), %llu found every batch signaled; locked: %llu with the switch off, %llu nested or in a completion\n", static_cast<unsigned long long>(h.siteUnlockedWaits), h.siteUnlockedWaitMs, h.siteRelockMs, static_cast<unsigned long long>(h.siteTornDown), static_cast<unsigned long long>(h.siteSignaled), static_cast<unsigned long long>(h.siteLockedOff), static_cast<unsigned long long>(h.siteLockedNested));
                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] completion label stores: %llu run, %llu skipped (no CPU write-back overlapped them); %llu counted pending at a write-back; %llu write-backs over a tracked label; %llu write-back completions pending\n", static_cast<unsigned long long>(completionStoresRun.load()), static_cast<unsigned long long>(completionStoresSkipped.load()), static_cast<unsigned long long>(completionLabelsCountedLate.load()), static_cast<unsigned long long>(writeBacksOverLabels.load()), static_cast<unsigned long long>(writeBackCompletions.load()));
                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] submits %llu, vkQueueSubmit mean %.1f us, max %.1f us; command buffers freed at batch release %llu, fences kept for reuse %llu\n", static_cast<unsigned long long>(submitCount), submitCount != 0 ? submitUs / static_cast<double>(submitCount) : 0.0, submitMaxUs, static_cast<unsigned long long>(commandBuffersFreed.load()), static_cast<unsigned long long>(fencesKept.load()));
                     const auto reads = Recorder::ReadCounts();

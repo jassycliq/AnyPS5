@@ -4217,7 +4217,12 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::ColdIndirect);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
-        Graphics::FinishLeaseWork();
+        if (Graphics::Recorder::UnlockedSiteSync()) {
+            // The wait may run without the GpuMutex (APS5_UNLOCKED_SITE_SYNC): the recorder is checked again.
+            if (!Graphics::FinishLeaseWorkUnlockedIfOutermost() || state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
+        } else {
+            Graphics::FinishLeaseWork();
+        }
         state->recorder->FlushKeyStoresOverlapping(arguments, bytes);
         state->recorder->FlushStoresOverlapping(arguments, bytes);
     }
@@ -4226,7 +4231,13 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::ColdIndirect);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
-        if (Graphics::LeaseWorkPending()) Graphics::FinishLeaseWork();
+        if (Graphics::LeaseWorkPending()) {
+            if (Graphics::Recorder::UnlockedSiteSync()) {
+                if (!Graphics::FinishLeaseWorkUnlockedIfOutermost() || state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
+            } else {
+                Graphics::FinishLeaseWork();
+            }
+        }
         const bool shadowed = Graphics::AnyShadowedOverlaps(arguments, bytes) && Graphics::PublishShadow(arguments, bytes, Graphics::PublishScope::Whole, Graphics::PublishReason::Hook) != 0;
         bool published = false;
         const bool stored = Graphics::StorageTexture::FlushPending(arguments, bytes, nullptr, "cold indirect dispatch arguments", Graphics::PublishScope::Whole, &published);

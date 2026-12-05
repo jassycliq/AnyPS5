@@ -4763,7 +4763,10 @@ bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std
     };
     if ((context.copiedWriters != nullptr && overlaps(*context.copiedWriters)) || overlaps(*drawWriters) || (labels && recorder->CompletionLabelIn(address, bytes))) {
         Recorder::CountSync(4);
-        recorder->SyncThrough(address, bytes);
+        // APS5_UNLOCKED_RESOURCE_SYNC: the wait without the GpuMutex when this thread's acquisition
+        // is the outermost one and no pass or dispatch run of the open batch is open; the recorder
+        // is not touched after it (callers read Recorder::Active() again).
+        recorder->SyncThrough(address, bytes, Recorder::UnlockedResourceSync() && recorder->OpenWorkBarriered());
         return true;
     }
     return false;

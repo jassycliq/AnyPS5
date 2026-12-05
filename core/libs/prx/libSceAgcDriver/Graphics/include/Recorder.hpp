@@ -456,6 +456,14 @@ public:
     // Returns false when the recorder was torn down while the mutex was free: the caller must not
     // touch it again (every completion ran in its teardown).
     bool SyncUnlockedIfOutermost();
+    // APS5_UNLOCKED_SITE_SYNC=1: FinishUpTo with the GPU wait made WITHOUT the GpuMutex when the
+    // caller's acquisition is the outermost one on this thread (as SyncUnlockedIfOutermost); the
+    // open batch is submitted first when it is the target. Returns false when the recorder was torn
+    // down while the mutex was free (the caller must not touch it again).
+    bool FinishUpToUnlockedIfOutermost(std::uint64_t serial);
+    static bool UnlockedSiteSync();
+    // APS5_UNLOCKED_RESOURCE_SYNC=1 (CompletePendingCpuWrites' wait, see Recorder.cpp).
+    static bool UnlockedResourceSync();
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 8> rules);

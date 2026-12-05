@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -419,7 +420,8 @@ void FinishLeaseWritesBeforeRead() {
     if (!Graphics::LeaseWritesMayBePending()) return;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::LeaseRead);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
-    Graphics::FinishLeaseWrites();
+    if (Graphics::Recorder::UnlockedSiteSync()) static_cast<void>(Graphics::FinishLeaseWritesUnlockedIfOutermost());
+    else Graphics::FinishLeaseWrites();
 }
 
 struct CpuIndirectProgramsStorage {};

@@ -330,7 +330,7 @@ public:
     // ring no longer reaches back that far, so it must assume an overlap). `mirrorSpans` false
     // skips the notes of NotePendingMirrorSpans (stores into a heap mirror itself).
     enum class RecentNotes { None, Hit, Lost };
-    static constexpr std::size_t RecentNoteRing = 4096;
+    static constexpr std::size_t RecentNoteRing = 16384;
     std::uint64_t RecentNoteCount() const;
     RecentNotes RecentNotesSince(std::uint64_t since, std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool mirrorSpans) const;
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;

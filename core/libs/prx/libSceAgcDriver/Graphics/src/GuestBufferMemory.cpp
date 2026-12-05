@@ -198,8 +198,11 @@ struct SpaceRefreshMemo {
         std::vector<std::size_t> recheck;
         std::vector<std::size_t> revisit;
         std::vector<std::uint8_t> revisitFlagged;
+        // Changes with every arming and every prune: a prune applies only to the list it revisited.
+        std::uint64_t serial = 0;
     };
     std::array<HeapArm, 4> heap{};
+    std::uint64_t nextHeapSerial = 0;
     std::size_t nextHeap = 0;
     struct MirrorArm {
         bool armed = false;
@@ -3619,6 +3622,9 @@ struct ImageMirrors {
     std::uint64_t spaceRevisitBumped = 0;
     std::uint64_t spaceRevisitRuns = 0;
     std::uint64_t spaceRevisitArmsEmpty = 0;
+    std::uint64_t spaceRevisitKept = 0;
+    std::uint64_t spaceRevisitPruned = 0;
+    std::uint64_t spaceRevisitPruneStale = 0;
     std::uint64_t cleanOther = 0;
     std::uint64_t cleanNone = 0;
     std::uint64_t cleanDirty = 0;
@@ -4567,6 +4573,18 @@ bool spaceRefreshMemo() {
     return enabled;
 }
 
+// APS5_REVISIT_PRUNE=1: a quiet hit's revisit drops from the armed memo the unflagged runs it found
+// unchanged since their verification, as the next full refresh would drop them from the watch's
+// recheck list. Any later write over them bumps the subscription (the next hit misses the memo), and
+// any store noted over the heap spans after the mark fails the quiet check.
+bool revisitPrune() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_REVISIT_PRUNE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 enum class SpaceMemoMiss : std::uint8_t { NotArmed = 0, Epoch, Context, Recorder, Watch, Notes, Lost, Labels, Images, Units, Count };
 constexpr const char* SpaceMemoMissNames[static_cast<std::size_t>(SpaceMemoMiss::Count)] = {"not armed", "epoch", "unwatch/mapping/forget", "recorder", "write subscription", "noted write", "ring lost", "own queued label", "storage image", "unit shadow"};
 enum class SpaceMemoUnarmed : std::uint8_t { NoEpoch = 0, NotWatched, NotSettled, BumpsLost, Count };
@@ -4592,6 +4610,8 @@ struct HeapRefreshOutcome {
 struct HeapRevisit {
     std::vector<std::size_t> runs;
     std::vector<std::uint8_t> flagged;
+    std::size_t slot = 0;
+    std::uint64_t serial = 0;
 };
 
 SpaceMark takeSpaceMark() {
@@ -5399,7 +5419,7 @@ std::uint64_t cleanMirrorRun(const GuestBufferMemory::AddressSpace& space, std::
 // `outcome` (optional): what the refresh left for a later hit of the same epoch (see
 // spaceRefreshMemo and armHeapRuns). `revisit` (optional): a quiet hit's refresh of only those runs,
 // as a full refresh visits them (no sweep, no bump scan: the memo stands for both).
-std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, HeapRefreshCaller caller, HeapRefreshOutcome* outcome = nullptr, const HeapRevisit* revisit = nullptr) {
+std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, HeapRefreshCaller caller, HeapRefreshOutcome* outcome = nullptr, const HeapRevisit* revisit = nullptr, std::vector<std::size_t>* keptSlots = nullptr) {
     std::vector<std::pair<std::size_t, std::uint64_t>> checked;
     std::vector<std::size_t> flaggedRuns;
     std::uint64_t syncsFound = 0;
@@ -5566,12 +5586,16 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
             if (sample) at = Clock::now();
             ++call.visited;
             if (gate && revisit->flagged[slot] == 0) {
+                const auto changedBefore = changedRuns.size();
                 if (mode == HeapRunMode::Verify) verifyRun(index);
                 else batchedRun(index);
+                // Changed since its verification (or unwatched): the next quiet hit looks again.
+                if (keptSlots != nullptr && changedRuns.size() != changedBefore) keptSlots->push_back(slot);
                 continue;
             }
             ++call.flagged;
             perRun(index);
+            if (keptSlots != nullptr) keptSlots->push_back(slot);
         }
         call.skipped += runs - std::min<std::size_t>(runs, call.visited);
         account();
@@ -5824,6 +5848,8 @@ std::optional<HeapRevisit> heapRunsQuiet(const GuestBufferMemory::AddressSpace& 
                 arm->mark = now;
                 revisit.runs = arm->revisit;
                 revisit.flagged = arm->revisitFlagged;
+                revisit.slot = static_cast<std::size_t>(arm - memo.heap.begin());
+                revisit.serial = arm->serial;
             }
         }
     }
@@ -5860,6 +5886,7 @@ void armHeapRuns(const GuestBufferMemory::AddressSpace& space, const SpaceMark& 
                 arm->recheck = std::move(outcome.recheck);
                 arm->revisit = std::move(outcome.revisit);
                 arm->revisitFlagged = std::move(outcome.revisitFlagged);
+                arm->serial = ++memo.nextHeapSerial;
             }
         }
     }
@@ -5878,13 +5905,54 @@ void armHeapRuns(const GuestBufferMemory::AddressSpace& space, const SpaceMark& 
     if (outcome.recheckUnwatched + outcome.recheckChanged + outcome.flagged + outcome.bumped == 0) ++state.spaceRevisitArmsEmpty;
 }
 
+// After a quiet hit's revisit (APS5_REVISIT_PRUNE): the armed memo keeps only the runs the revisit
+// left work on (`kept`, slots of the revisited list: flagged runs, and runs changed since their
+// verification or unwatched). Skipped when the memo was armed or pruned again meanwhile.
+void pruneHeapRevisit(const GuestBufferMemory::AddressSpace& space, const HeapRevisit& revisit, const std::vector<std::size_t>& kept) {
+    if (kept.size() == revisit.runs.size()) {
+        auto& state = Mirrors();
+        std::lock_guard lock(state.mutex);
+        state.spaceRevisitKept += kept.size();
+        return;
+    }
+    auto& memo = space.refreshMemo;
+    bool pruned = false;
+    {
+        std::lock_guard lock(memo.mutex);
+        auto& arm = memo.heap[revisit.slot];
+        if (arm.armed && arm.serial == revisit.serial && arm.revisit.size() == revisit.runs.size()) {
+            std::vector<std::size_t> runs;
+            std::vector<std::uint8_t> flagged;
+            runs.reserve(kept.size());
+            flagged.reserve(kept.size());
+            for (const auto slot : kept) {
+                runs.push_back(arm.revisit[slot]);
+                flagged.push_back(arm.revisitFlagged[slot]);
+            }
+            arm.revisit = std::move(runs);
+            arm.revisitFlagged = std::move(flagged);
+            arm.serial = ++memo.nextHeapSerial;
+            pruned = true;
+        }
+    }
+    auto& state = Mirrors();
+    std::lock_guard lock(state.mutex);
+    state.spaceRevisitKept += kept.size();
+    if (pruned) state.spaceRevisitPruned += revisit.runs.size() - kept.size();
+    else ++state.spaceRevisitPruneStale;
+}
+
 // A space hit's heap refresh: through the memo when APS5_SPACE_REFRESH_MEMO is on (a quiet hit
 // revisits only the runs the memo names; any other refreshes in full and arms the memo again).
 std::vector<std::pair<std::size_t, std::uint64_t>> refreshSpaceHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, HeapRefreshCaller caller) {
     if (!spaceRefreshMemo()) return refreshHeapRuns(space, blocks, caller);
     if (const auto revisit = heapRunsQuiet(space); revisit.has_value()) {
         if (revisit->runs.empty()) return {};
-        return refreshHeapRuns(space, blocks, caller, nullptr, &*revisit);
+        if (!revisitPrune()) return refreshHeapRuns(space, blocks, caller, nullptr, &*revisit);
+        std::vector<std::size_t> kept;
+        auto checked = refreshHeapRuns(space, blocks, caller, nullptr, &*revisit, &kept);
+        pruneHeapRevisit(space, *revisit, kept);
+        return checked;
     }
     const auto mark = takeSpaceMark();
     HeapRefreshOutcome outcome;
@@ -6262,6 +6330,7 @@ void reportMirrors() {
         const auto mirrorMissed = names(state.spaceMirrorMissed, SpaceMemoMissNames, static_cast<std::size_t>(SpaceMemoMiss::Count));
         const auto u = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space refresh memo (cumulative): heap refresh skipped on %llu hits (%llu runs revisited), refreshed on %llu (%s); armed after %llu refreshes (%llu with nothing to revisit), not armed after %llu (%s); armed memos revisit: recheck %llu unwatched + %llu changed, %llu flagged (%llu syncs found work), %llu bumped meanwhile\n", u(state.spaceMemoServed), u(state.spaceRevisitRuns), u(std::accumulate(state.spaceMemoMissed.begin(), state.spaceMemoMissed.end(), std::uint64_t{0})), missed.empty() ? "none" : missed.c_str(), u(state.spaceMemoArmed), u(state.spaceRevisitArmsEmpty), u(std::accumulate(state.spaceMemoUnarmed.begin(), state.spaceMemoUnarmed.end(), std::uint64_t{0})), unarmed.c_str(), u(state.spaceRevisitRecheckUnwatched), u(state.spaceRevisitRecheckChanged), u(state.spaceRevisitFlagged), u(state.spaceRevisitSyncsFound), u(state.spaceRevisitBumped));
+        if (revisitPrune()) AgcDriver::ProfilePrint_nid_no_patch("[buffers] space revisit prune (cumulative): quiet-hit revisits kept %llu runs with work (flagged, changed or unwatched), pruned %llu found unchanged; %llu prunes skipped (memo re-armed meanwhile)\n", u(state.spaceRevisitKept), u(state.spaceRevisitPruned), u(state.spaceRevisitPruneStale));
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space mirror memo (cumulative): writable mirror ranges %llu served by the space check, %llu checked one by one; hits %llu quiet, missed (%s); armed after %llu hits, %llu left a prepared range pending\n", u(state.spaceMemoMirrorsServed), u(state.spaceMemoMirrorsChecked), u(state.spaceMirrorServedHits), mirrorMissed.c_str(), u(state.spaceMirrorArmed), u(state.spaceMirrorLeftPending));
     }
     if (unlockedRefreshSync() || state.cleanOpenSkipped != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] refresh waits (cumulative): %llu open-batch mirror spans skipped outside a pass or run; %llu residual refresh syncs waited unlocked %.0f ms, %llu still pending after two and synced locked\n", static_cast<unsigned long long>(state.cleanOpenSkipped), static_cast<unsigned long long>(state.unlockedSyncs), state.unlockedSyncMs, static_cast<unsigned long long>(state.lockedSyncs));

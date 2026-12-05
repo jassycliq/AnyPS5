@@ -8522,6 +8522,8 @@ struct Window {
     std::uint64_t missesOutside = 0;
     std::uint64_t missesOverflow = 0;
     std::uint64_t relearned = 0;
+    std::uint64_t mirrorBytes = 0; // writable heap mirror spans an address-storing use would note whole
+    std::uint64_t mirrorKept = 0;
 };
 
 struct State {
@@ -8569,6 +8571,25 @@ void printMiss(State& reach, std::uint64_t programAddress, std::uint64_t address
     const auto& entry = reach.programs[programAddress];
     if (entry.firstStage != 0) std::fprintf(stderr, "[store-reach] miss: draw with stage 0x%llx stored at 0x%llx outside its %llu KiB spans: %s%s\n", static_cast<unsigned long long>(entry.firstStage), static_cast<unsigned long long>(address), static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), outcome, reach.missPrints == MaxMissPrints ? " (no more miss lines)" : "");
     else std::fprintf(stderr, "[store-reach] miss: program 0x%llx stored at 0x%llx outside its %llu KiB spans: %s%s\n", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(address), static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), outcome, reach.missPrints == MaxMissPrints ? " (no more miss lines)" : "");
+}
+
+// ranges clipped to a narrowed program's spans.
+std::vector<std::pair<std::uint64_t, std::uint64_t>> clipToSpans(const Program& program, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    const auto shift = SpanShift();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+    for (std::size_t at = 0; at < program.spans.size();) {
+        auto last = at;
+        while (last + 1 < program.spans.size() && program.spans[last + 1] == program.spans[last] + 1) ++last;
+        const auto begin = program.spans[at] << shift;
+        const auto end = (program.spans[last] + 1) << shift;
+        for (const auto& [rangeBegin, rangeEnd] : ranges) {
+            const auto clippedBegin = std::max(begin, rangeBegin);
+            const auto clippedEnd = std::min(end, rangeEnd);
+            if (clippedBegin < clippedEnd) kept.emplace_back(clippedBegin, clippedEnd);
+        }
+        at = last + 1;
+    }
+    return kept;
 }
 
 // One finished use of a program: what it stored, or nothing when its check overflowed or did not run.
@@ -8657,20 +8678,7 @@ void Narrow(std::uint64_t programAddress, std::uint64_t firstStage, bool complet
     else if (!program->narrowed) full(reach.window.fullLearning);
     else {
         ++(program->spans.empty() ? reach.window.emptySubmissions : reach.window.narrowedSubmissions);
-        const auto shift = SpanShift();
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
-        for (std::size_t at = 0; at < program->spans.size();) {
-            auto last = at;
-            while (last + 1 < program->spans.size() && program->spans[last + 1] == program->spans[last] + 1) ++last;
-            const auto begin = program->spans[at] << shift;
-            const auto end = (program->spans[last] + 1) << shift;
-            for (const auto& [reachBegin, reachEnd] : reachable) {
-                const auto clippedBegin = std::max(begin, reachBegin);
-                const auto clippedEnd = std::min(end, reachEnd);
-                if (clippedBegin < clippedEnd) kept.emplace_back(clippedBegin, clippedEnd);
-            }
-            at = last + 1;
-        }
+        auto kept = clipToSpans(*program, reachable);
         for (const auto& [begin, end] : kept) reach.window.keptBytes += end - begin;
         if (mode == Mode::Live) reachable = std::move(kept);
     }
@@ -8689,11 +8697,12 @@ void Narrow(std::uint64_t programAddress, std::uint64_t firstStage, bool complet
     std::sort(busiest.begin(), busiest.end(), std::greater<>());
     const auto& w = reach.window;
     const auto fullTotal = w.fullNoProgram + w.fullNoCompletion + w.fullLearning + w.fullDemoted;
-    std::fprintf(stderr, "[store-reach] %s, %llu KiB spans, soak %u: programs learning %zu, narrowed %zu, empty-store %zu, demoted %zu; submissions narrowed %llu, empty %llu, full reach %llu (no program %llu, no completion %llu, learning %llu, demoted %llu); reach noted %llu of %llu MiB%s; finished uses checked %llu, unchecked %llu; misses outside spans %llu, overflow or unchecked %llu; re-learns on remap %llu\n",
+    std::fprintf(stderr, "[store-reach] %s, %llu KiB spans, soak %u: programs learning %zu, narrowed %zu, empty-store %zu, demoted %zu; submissions narrowed %llu, empty %llu, full reach %llu (no program %llu, no completion %llu, learning %llu, demoted %llu); reach noted %llu of %llu MiB%s; heap mirror spans noted %llu of %llu MiB; finished uses checked %llu, unchecked %llu; misses outside spans %llu, overflow or unchecked %llu; re-learns on remap %llu\n",
         mode == Mode::Live ? "live" : "shadow", static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), Soak(), learning, narrowed, empty, demoted,
         static_cast<unsigned long long>(w.narrowedSubmissions), static_cast<unsigned long long>(w.emptySubmissions), static_cast<unsigned long long>(fullTotal),
         static_cast<unsigned long long>(w.fullNoProgram), static_cast<unsigned long long>(w.fullNoCompletion), static_cast<unsigned long long>(w.fullLearning), static_cast<unsigned long long>(w.fullDemoted),
         static_cast<unsigned long long>(w.keptBytes >> 20u), static_cast<unsigned long long>(w.reachBytes >> 20u), mode == Mode::Live ? "" : " (would be; shadow notes all)",
+        static_cast<unsigned long long>(w.mirrorKept >> 20u), static_cast<unsigned long long>(w.mirrorBytes >> 20u),
         static_cast<unsigned long long>(w.verified), static_cast<unsigned long long>(w.unverified), static_cast<unsigned long long>(w.missesOutside), static_cast<unsigned long long>(w.missesOverflow), static_cast<unsigned long long>(w.relearned));
     if (!busiest.empty()) {
         std::string line = "[store-reach] full-reach submissions by program (top 5):";
@@ -8708,6 +8717,26 @@ void Narrow(std::uint64_t programAddress, std::uint64_t firstStage, bool complet
         std::fprintf(stderr, "%s\n", line.c_str());
     }
     reach.window = {};
+}
+
+// The writable heap mirror spans a use of programAddress notes as written. A narrowed program's
+// stores were learned from the same store pages that gather its mirror stores back, so its spans
+// bound these too; anything else keeps the whole mirrors. Counted in the report's own line; Shadow
+// counts and returns the spans unchanged.
+void ClipMirrorSpans(std::uint64_t programAddress, bool completes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans) {
+    auto& reach = state();
+    std::lock_guard lock(reach.mutex);
+    std::uint64_t bytes = 0;
+    for (const auto& [begin, end] : spans) bytes += end - begin;
+    reach.window.mirrorBytes += bytes;
+    const auto found = programAddress != 0 ? reach.programs.find(programAddress) : reach.programs.end();
+    if (found == reach.programs.end() || !completes || found->second.demoted || !found->second.narrowed) {
+        reach.window.mirrorKept += bytes;
+        return;
+    }
+    auto kept = clipToSpans(found->second, spans);
+    for (const auto& [begin, end] : kept) reach.window.mirrorKept += end - begin;
+    if (ModeSetting() == Mode::Live) spans = std::move(kept);
 }
 
 void Abandon(std::uint64_t key) {
@@ -8783,7 +8812,17 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
     if (bda) bda->RecordStorePageGather(recorder);
     // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
-    recorder.NotePendingWrites(guestMemory.Writes());
+    const auto& writes = guestMemory.Writes();
+    const auto declared = guestMemory.DeclaredWriteCount();
+    if (StoreReach::ModeSetting() != StoreReach::Mode::Off && declared < writes.size()) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans(writes.begin() + static_cast<std::ptrdiff_t>(declared), writes.end());
+        StoreReach::ClipMirrorSpans(program != 0 ? program : storeKey, NeedsCompletion(), spans);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> noted(writes.begin(), writes.begin() + static_cast<std::ptrdiff_t>(declared));
+        noted.insert(noted.end(), spans.begin(), spans.end());
+        recorder.NotePendingWrites(noted);
+    } else {
+        recorder.NotePendingWrites(writes);
+    }
     if (usesBda && !bdaReadOnly) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
         guestMemory.AddressStores(reachable);

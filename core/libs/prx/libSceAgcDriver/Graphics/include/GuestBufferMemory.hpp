@@ -510,6 +510,9 @@ public:
     bool CopiedWritesOverlap(std::uint64_t address, std::size_t bytes) const;
     // Guest ranges the shader may write through descriptors, as [begin, end).
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& Writes() const { return writes; }
+    // How many of Writes() the bindings declared; the rest are the writable heap mirrors an
+    // address-storing program may store into, each noted whole (addAddressStoreSpans).
+    std::size_t DeclaredWriteCount() const { return addressStores ? declaredWrites : writes.size(); }
     // Whether any written range lives in a copied buffer, so a write-back must run once the GPU is done.
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by

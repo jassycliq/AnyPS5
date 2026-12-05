@@ -8048,6 +8048,78 @@ const char* GuestRangeCover(std::uint64_t begin, std::uint64_t end) {
     return "neither";
 }
 
+// APS5_PROFILE_DRAW trace: the guest range behind a range a space copies per build, and every
+// record that kept it from an import and from a mirror. Looked up as it prints, so a record may be
+// newer than the build that copied the range; a stuck range keeps the same answer.
+std::string GuestBufferMemory::CopiedRangeWhy(std::uint64_t begin, std::uint64_t end) const {
+    std::string text;
+    char part[256];
+    const GuestAllocations::Range* guest = nullptr;
+    if (space != nullptr) {
+        const auto index = leasedIndexContaining(space->lease, begin);
+        if (index != space->lease.size()) guest = space->lease[index].get();
+    }
+    if (guest == nullptr) {
+        text = "guest range: none holds the start";
+    } else {
+        std::snprintf(part, sizeof(part), "guest range 0x%llx+0x%llx (cpu %s%s, gpu %s%s, %s, allocation 0x%llx+0x%llx)", static_cast<unsigned long long>(guest->address), static_cast<unsigned long long>(guest->bytes), guest->readable ? "r" : "-", guest->writable ? "w" : "-", guest->gpu ? "r" : "-", guest->gpuWritable ? "w" : "-", guest->releasable ? "releasable, so mirrored as a heap" : "not releasable, so mirrored as an image", static_cast<unsigned long long>(guest->allocationAddress), static_cast<unsigned long long>(guest->allocationBytes));
+        text = part;
+    }
+    const auto bytes = static_cast<std::size_t>(end - begin);
+    constexpr std::uint64_t page = 65536;
+    std::snprintf(part, sizeof(part), "; start %s, size %s to 64 KiB", begin % page == 0 ? "aligned" : "not aligned", (end - begin) % page == 0 ? "aligned" : "not aligned");
+    text += part;
+    // Import records that overlap the range.
+    {
+        auto& state = Imports();
+        std::unique_lock lock(state.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            text += "; import records: busy";
+        } else {
+            const auto overlaps = [&](std::uint64_t first, std::uint64_t size) { return first < end && begin < first + size; };
+            std::string records;
+            const auto note = [&](const char* name, std::uint64_t first, std::uint64_t size) {
+                std::snprintf(part, sizeof(part), "%s%s 0x%llx+0x%llx", records.empty() ? "" : ", ", name, static_cast<unsigned long long>(first), static_cast<unsigned long long>(size));
+                records += part;
+            };
+            for (const auto& [base, failure] : state.failed) if (overlaps(failure.base, failure.bytes)) note("failed import", failure.base, failure.bytes);
+            for (const auto& [base, failure] : state.failedJoins) if (overlaps(failure.base, failure.bytes)) note("failed join", failure.base, failure.bytes);
+            for (const auto& [key, failure] : state.failedBlocks) if (overlaps(key.first, key.second)) note("failed block", key.first, key.second);
+            for (const auto& [key, refusal] : state.refusals) if (overlaps(key.first, key.second)) note("budget refusal", key.first, key.second);
+            for (const auto& [key, refusal] : state.evictingRefusals) if (overlaps(key.first, key.second)) note("evicting refusal", key.first, key.second);
+            for (const auto& [key, refusal] : state.gateRefusals) if (overlaps(key.first, key.second)) note("gate refusal", key.first, key.second);
+            if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0 && end - begin > limit) note("over APS5 import size limit", begin, end - begin);
+            text += "; import records: ";
+            text += records.empty() ? "none" : records;
+        }
+    }
+    // The checks acquireMirror makes, in its order.
+    const char* mirror = "no refusal now";
+    bool failed = false;
+    bool busy = false;
+    {
+        auto& state = Mirrors();
+        std::unique_lock lock(state.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) busy = true;
+        else failed = state.failed.contains(begin);
+    }
+    const bool heap = guest != nullptr && guest->releasable;
+    const bool hostWritable = guest != nullptr && guest->HostWritable();
+    const auto* pointer = reinterpret_cast<const void*>(begin);
+    if (!mirrorsEnabled()) mirror = "mirrors off (APS5_NO_LEASE_MIRROR)";
+    else if (WasEvicted(begin)) mirror = "evicted for the mirror budget";
+    else if (busy) mirror = "busy";
+    else if (failed) mirror = "mirror buffer creation failed";
+    else if (heap && !GuestMemory::Accessible(pointer, bytes, false)) mirror = sparseMirrorsEnabled() ? "pages not all readable (sparse heap)" : "pages not all readable, sparse mirrors off";
+    else if (heap && !GuestMemory::Watched(begin, bytes)) mirror = GuestMemory::WriteWatched() ? "heap not fully write-watched" : "write watch off";
+    else if (!heap && !GuestMemory::Accessible(pointer, bytes, hostWritable)) mirror = hostWritable ? "image pages not host-writable" : "image pages not readable";
+    text += "; mirror: ";
+    text += mirror;
+    std::snprintf(part, sizeof(part), "; host pages readable %d writable %d, write-watched %d", GuestMemory::Accessible(pointer, bytes, false) ? 1 : 0, GuestMemory::Accessible(pointer, bytes, true) ? 1 : 0, GuestMemory::Watched(begin, bytes) ? 1 : 0);
+    text += part;
+    return text;
+}
+
 void GuestBufferMemory::TraceSpaceBlockers() const {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (!profile || space == nullptr) return;
@@ -8057,6 +8129,8 @@ void GuestBufferMemory::TraceSpaceBlockers() const {
     static std::uint64_t lastSpace = 0;
     static std::size_t spacesPrinted = 0;
     static std::set<std::tuple<std::uint64_t, std::uint64_t, std::string_view>> seenRegions;
+    static std::set<std::pair<std::uint64_t, std::uint64_t>> seenCopied;
+    constexpr std::size_t CopiedPerWindow = 8;
     constexpr std::size_t SpacesPerWindow = 4;
     constexpr std::size_t RegionsPerWindow = 6;
     const auto regionKind = [](const Region& region) -> std::string_view {
@@ -8100,6 +8174,7 @@ void GuestBufferMemory::TraceSpaceBlockers() const {
         reasons = Reasons{};
         reasons.since = now;
         seenRegions.clear();
+        seenCopied.clear();
         spacesPrinted = 0;
     }
     if (space->serial != lastSpace && spacesPrinted < SpacesPerWindow) {
@@ -8119,6 +8194,12 @@ void GuestBufferMemory::TraceSpaceBlockers() const {
             text += line;
         }
         std::fprintf(stderr, "[space-blocker] space %llu: copied per build %zu ranges %.2f MiB (%zu now a live import), sparse mirrors %zu, base regions %zu, held lease %zu;%s\n", static_cast<unsigned long long>(space->serial), space->copied.size(), copiedBytes / 1048576.0, coveredNow, space->sparseMirrors.size(), space->base.size(), lease.size(), text.c_str());
+        // Why each copied range is neither imported nor mirrored, once per range per window.
+        for (const auto& range : space->copied) {
+            if (seenCopied.size() >= CopiedPerWindow) break;
+            if (!seenCopied.insert({range.begin, range.end}).second) continue;
+            std::fprintf(stderr, "[space-blocker] copied 0x%llx+0x%llx: %s\n", static_cast<unsigned long long>(range.begin), static_cast<unsigned long long>(range.end - range.begin), CopiedRangeWhy(range.begin, range.end).c_str());
+        }
     }
     for (const auto& region : regions) {
         if (seenRegions.size() >= RegionsPerWindow) break;

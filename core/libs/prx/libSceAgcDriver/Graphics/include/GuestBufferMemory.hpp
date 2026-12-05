@@ -574,6 +574,9 @@ public:
     // a few of each per 10 s window), and every 10 s how many such builds left the space for which
     // first reason.
     void TraceSpaceBlockers() const;
+    // For that trace: the guest range behind a range the space copies per build, and the import and
+    // mirror records that keep it from being served in place.
+    std::string CopiedRangeWhy(std::uint64_t begin, std::uint64_t end) const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
     bool SpaceHeld() const;

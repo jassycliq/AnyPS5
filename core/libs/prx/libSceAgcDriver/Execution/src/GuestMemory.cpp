@@ -3602,6 +3602,23 @@ bool DriverStoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t ge
     return tracker.driverStoredOver(address, address + bytes, generation);
 }
 
+void DriverStoredOverEach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<const std::uint64_t> generations, std::span<std::uint8_t> stored) {
+    require(ranges.size() == generations.size() && ranges.size() == stored.size(), "driver store query sizes differ");
+    if (ranges.empty()) return;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto [begin, end] = ranges[index];
+        const auto generation = generations[index];
+        if (!tracker.watched || generation == 0 || end <= begin || !tracker.covers(begin, static_cast<std::size_t>(end - begin))) {
+            stored[index] = 1;
+            continue;
+        }
+        stored[index] = tracker.newestUnstampedStamp(begin, end) > generation || tracker.driverStoredOver(begin, end, generation) ? 1 : 0;
+    }
+}
+
 bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
     if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();

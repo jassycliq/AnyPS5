@@ -149,6 +149,10 @@ void ChangedComparedPages(std::uint64_t address, std::size_t bytes, std::vector<
 void SetComparedDecisionHookForTest(void (*hook)());
 bool StoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool DriverStoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+// DriverStoredOver for many ranges under one tracker lock: stored[i] is 1 when the driver stored into
+// ranges[i] after generations[i] (a TrackerGeneration value), by a stamped store or by an unstamped one
+// in the range's slot, and 1 whenever nothing is known (no write watch, generation 0, outside it).
+void DriverStoredOverEach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<const std::uint64_t> generations, std::span<std::uint8_t> stored);
 bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // Collect epoch: within one epoch a range already collected is not walked again, CollectWrites
 // returns the current generation instead. A guest write landing between two collects of the same

@@ -262,6 +262,11 @@ void CheckDriverStoredOver() {
     std::array<std::uint8_t, 64> unwatched{};
     const auto outside = reinterpret_cast<std::uint64_t>(unwatched.data());
     if (!Watched(outside, unwatched.size())) Require(DriverStoredOver(outside, unwatched.size(), TrackerGeneration()), "a range outside the write watch reads as not stored over by the driver");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 4> ranges{{{base + 0x100, base + 0x108}, {base + 0x200, base + 0x208}, {base + 0x100, base + 0x108}, {base + 0x200, base + 0x208}}};
+    const std::array<std::uint64_t, 4> generations{synced, synced, stamped, 0};
+    std::array<std::uint8_t, 4> each{};
+    DriverStoredOverEach(ranges, generations, each);
+    Require(each[0] == 1 && each[1] == 0 && each[2] == 0 && each[3] == 1, "DriverStoredOverEach differs from DriverStoredOver");
 }
 
 void CheckStoredOverUsesPageEvidence() {

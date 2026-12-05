@@ -3,8 +3,10 @@
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <string>
 #include <mutex>
 #include <tuple>
 #include <unordered_map>
@@ -215,6 +217,59 @@ bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words) {
     return stores;
 }
 
+namespace {
+
+// Where a shader that counts as storing through addresses (SpirvStoresThroughAddresses) does so:
+// its pointer stores by enclosing function name, and its calls of the written-page note. For a
+// store-capable shader whose fault buffer only holds the report (so it records no stores).
+std::string addressStoreSites(std::span<const std::uint32_t> words) {
+    std::unordered_map<std::uint32_t, std::string> names;
+    std::unordered_set<std::uint32_t> pointerTypes;
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (opcode == spv::OpName && instruction.size() > 2) {
+            std::string name;
+            for (std::size_t at = 2; at < instruction.size(); ++at) {
+                for (unsigned shift = 0; shift < 32u; shift += 8u) {
+                    const auto character = static_cast<char>((instruction[at] >> shift) & 0xffu);
+                    if (character == '\0') break;
+                    name.push_back(character);
+                }
+            }
+            names[instruction[1]] = name;
+        }
+        if ((opcode == spv::OpTypePointer || opcode == spv::OpTypeUntypedPointerKHR) && instruction.size() > 2 && instruction[2] == spv::StorageClassPhysicalStorageBuffer) pointerTypes.insert(instruction[1]);
+    });
+    std::unordered_set<std::uint32_t> pointers;
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (instruction.size() > 2 && !definesNoPointerValue(opcode) && pointerTypes.contains(instruction[1])) pointers.insert(instruction[2]);
+    });
+    std::uint32_t noteWrite = 0;
+    for (const auto& [id, name] : names) {
+        if (name == "note_bda_write") noteWrite = id;
+    }
+    const auto heapHeader = heapHeaderPointers(words);
+    std::map<std::string, std::uint32_t> sites;
+    std::uint32_t noteCalls = 0;
+    std::uint32_t function = 0;
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (opcode == spv::OpFunction && instruction.size() > 2) function = instruction[2];
+        if (opcode == spv::OpFunctionCall && instruction.size() > 3 && noteWrite != 0 && instruction[3] == noteWrite) ++noteCalls;
+        const auto pointer = pointerOperandStored(opcode, instruction);
+        const bool extended = opcode == spv::OpExtInst && std::any_of(instruction.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(5u, instruction.size())), instruction.end(), [&](std::uint32_t operand) { return pointers.contains(operand); });
+        if (!extended && (pointer == 0 || !pointers.contains(pointer) || heapHeader.contains(pointer))) return;
+        const auto found = names.find(function);
+        auto label = found != names.end() && !found->second.empty() ? found->second : "unnamed";
+        if (extended) label += "(ext)";
+        else if (opcode != spv::OpStore) label += "(op " + std::to_string(opcode) + ")";
+        ++sites[label];
+    });
+    std::string text = "note_bda_write calls " + std::to_string(noteCalls) + "; stores by function:";
+    for (const auto& [label, count] : sites) text += " " + label + " " + std::to_string(count);
+    return text;
+}
+
+} // namespace
+
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding) {
     constexpr std::uint32_t reportWords = sizeof(ShaderRecompiler::BdaAbi::Fault) / sizeof(std::uint32_t);
     if (words.size() < 5 || words[0] != spv::MagicNumber) return false;
@@ -281,7 +336,26 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         Require(shader.program->bdaAbiVersion == (faults == 0 ? 0u : ShaderRecompiler::BdaAbi::Version), "incompatible BDA ABI version");
         // Rect-list validation needs a fault buffer, but never accesses guest addresses.
         usesBda = usesBda || tables != 0;
-        if (tables != 0 && storesThroughAddressesCached(shader.program->spirv)) bdaReadOnly = false;
+        if (tables != 0 && storesThroughAddressesCached(shader.program->spirv)) {
+            bdaReadOnly = false;
+            // Store-reach narrowing learns only from shaders whose fault buffer records their stores;
+            // name once where a store-capable one that records none stores.
+            static const bool narrowing = std::getenv("APS5_NARROW_STORE_REACH") != nullptr;
+            if (narrowing && faults != 0) {
+                static std::mutex printedMutex;
+                static std::unordered_set<std::uint64_t> printed;
+                const auto hash = shader.program->spirv.ContentHash();
+                bool reportOnly = true;
+                for (const auto& binding : shader.program->bindings) {
+                    if (binding.role == ShaderRecompiler::DescriptorRole::FaultBuffer) reportOnly = reportOnly && faultReportOnlyCached(shader.program->spirv, binding.descriptorSet, binding.binding);
+                }
+                std::unique_lock lock(printedMutex);
+                if (reportOnly && printed.size() < 64 && printed.insert(hash.low ^ hash.high).second) {
+                    lock.unlock();
+                    std::fprintf(stderr, "[store-reach] stage 0x%llx can store through addresses but records no stores: %s\n", static_cast<unsigned long long>(shader.programAddress), addressStoreSites(shader.program->spirv.Words()).c_str());
+                }
+            }
+        }
         usesFaultBuffer = usesFaultBuffer || faults != 0;
         const bool tableFaultsOnly = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
         Require(!tableFaultsOnly || !shader.program->imageTablesSlim, "an image table map binding met a result built without table bindings, whose table faults were trimmed");

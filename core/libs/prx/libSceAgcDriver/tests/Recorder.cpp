@@ -1583,6 +1583,29 @@ void pendingWriteSnapshotTests(const Device& device, Recorder& recorder) {
         recorder.Sync();
     }
     Require(Recorder::PendingWriteSnapshot()->empty(), "snapshot ownership tests left pending writes");
+    {
+        // The recent-notes ring a space hit's memo reads (GuestBufferMemory, APS5_SPACE_REFRESH_MEMO).
+        using Spans = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+        const auto since = recorder.RecentNoteCount();
+        recorder.NotePendingWrite(0x300000, 16);
+        Require(recorder.RecentNoteCount() == since + 1, "a noted write did not enter the recent-notes ring");
+        Require(recorder.RecentNotesSince(since, Spans{{0x100000, 0x100100}, {0x300008, 0x300100}}, false) == Recorder::RecentNotes::Hit, "the ring missed a write over a span");
+        Require(recorder.RecentNotesSince(since, Spans{{0x100000, 0x100100}, {0x300010, 0x300100}}, false) == Recorder::RecentNotes::None, "the ring reported a write beside the spans");
+        Require(recorder.RecentNotesSince(since + 1, Spans{{0x300000, 0x300010}}, false) == Recorder::RecentNotes::None, "the ring reported a write before its mark");
+        const auto spans = recorder.RecentNoteCount();
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> mirror{{{0x500000, 0x500100}}};
+        recorder.NotePendingMirrorSpans(mirror);
+        Require(recorder.RecentNotesSince(spans, Spans{{0x500000, 0x500100}}, false) == Recorder::RecentNotes::None, "the ring counted a mirror span where spans were excluded");
+        Require(recorder.RecentNotesSince(spans, Spans{{0x500000, 0x500100}}, true) == Recorder::RecentNotes::Hit, "the ring dropped a mirror span");
+        // No pass or dispatch run is open here: the heap memo may then leave the span out
+        // (heapRunsQuiet checks mirror spans only while the open batch's work is unbarriered).
+        Require(recorder.OpenWorkBarriered(), "the open batch read as unbarriered with no pass or dispatch run open");
+        const auto lost = recorder.RecentNoteCount();
+        for (std::size_t note = 0; note <= Recorder::RecentNoteRing; ++note) recorder.NotePendingWrite(0x600000, 16);
+        Require(recorder.RecentNotesSince(lost, Spans{{0x700000, 0x700010}}, false) == Recorder::RecentNotes::Lost, "the ring answered for notes it no longer holds");
+        Require(recorder.RecentNotesSince(recorder.RecentNoteCount() - 1, Spans{{0x700000, 0x700010}}, false) == Recorder::RecentNotes::None, "the ring lost a recent mark");
+        recorder.Sync();
+    }
     std::cout << "Pending write snapshot differential, lifetime, completion and ownership tests passed\n";
 }
 

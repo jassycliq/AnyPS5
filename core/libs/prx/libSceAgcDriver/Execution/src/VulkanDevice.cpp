@@ -7837,7 +7837,9 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
     if (SyncEachDispatch() || (resources->HoldsLease() && Graphics::SyncLeaseWork())) {
         Graphics::Recorder::CountSync(3);
         const auto syncStart = std::chrono::steady_clock::now();
-        recorder.Sync();
+        // The wait may run without the GpuMutex (APS5_UNLOCKED_PACKET_SYNC): the code below uses
+        // only this call's own objects; a recorder torn down meanwhile ends the dispatch here.
+        if (!recorder.SyncUnlockedIfOutermost()) return outcome;
         timer.phase(PhaseSync);
         if (resources->HoldsLease()) Graphics::CountLeaseOutcome(true, 0, !resources->BdaReadOnly());
         if (profile) {

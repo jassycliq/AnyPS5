@@ -3818,7 +3818,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         // touches a leased allocation before they landed.
         Recorder::CountSync(3);
         const auto ownBefore = timer.profile ? Recorder::ThreadWaitedMs() : 0.0;
-        recorder->Sync();
+        // The draw's last use of the recorder: its GPU wait may run without the GpuMutex.
+        static_cast<void>(recorder->SyncUnlockedIfOutermost());
         if (timer.profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
         timer.phase(PhaseSync);
     }
@@ -5487,7 +5488,8 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
             // touches a leased allocation before they landed.
             Recorder::CountSync(3);
             const auto ownBefore = profile ? Recorder::ThreadWaitedMs() : 0.0;
-            recorder->Sync();
+            // The draw's last use of the recorder: its GPU wait may run without the GpuMutex.
+            static_cast<void>(recorder->SyncUnlockedIfOutermost());
             if (profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
             timer.phase(PhaseSync);
         }

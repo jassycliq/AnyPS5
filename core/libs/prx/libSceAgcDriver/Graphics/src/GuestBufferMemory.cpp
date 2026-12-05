@@ -130,9 +130,8 @@ struct ImageMirror {
     std::atomic<std::uint64_t> refills{0};
     std::uint64_t refillsTried = 0;
     // A writable heap range the write watch could not walk, served by comparison instead
-    // (APS5_COMPARE_UNWATCHED_HEAP_MIB); `heapTries` counts the builds that went straight to it.
+    // (APS5_COMPARE_UNWATCHED_HEAP_MIB).
     bool compared = false;
-    std::uint64_t heapTries = 0;
     // The last compare a space hit made of this writable mirror (APS5_MIRROR_EPOCH_MEMO): the calling
     // thread's collect epoch, the tracker generation read before its preparation, and the range.
     // Written and read under the device lock, the epoch last.
@@ -167,6 +166,39 @@ struct HeapRunWatch {
     std::vector<std::size_t> recheck;
 };
 
+// APS5_SPACE_REFRESH_MEMO: what a space hit's refresh rests on, taken before it ran (see
+// takeSpaceMark), and the space's memo of the last refresh that left its heap runs, and the last
+// check that left its writable mirrors, with nothing to do.
+struct SpaceMark {
+    std::uint64_t epoch = 0;
+    std::uint64_t since = 0;
+    std::uint64_t unwatch = 0;
+    std::uint64_t mapping = 0;
+    std::uint64_t forget = 0;
+    const Recorder* recorder = nullptr;
+    std::uint64_t notes = 0;
+    std::uint64_t imageVersion = 0;
+    std::uint64_t unitSerial = 0;
+};
+
+struct SpaceRefreshMemo {
+    AgcDriver::Mutex mutex;
+    bool spansBuilt = false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> heapSpans;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> mirrorSpans;
+    // One per queue worker that hits the space (collect epochs are per thread), reused oldest first.
+    struct HeapArm {
+        bool armed = false;
+        SpaceMark mark;
+        const GuestMemory::WriteSubscription* subscription = nullptr;
+        std::uint64_t baseline = 0;
+    };
+    std::array<HeapArm, 4> heap{};
+    std::size_t nextHeap = 0;
+    bool mirrorsArmed = false;
+    SpaceMark mirrors;
+};
+
 struct GuestBufferMemory::AddressSpace {
     std::uint64_t generation = 0;
     std::uint64_t importsEpoch = 0;
@@ -191,6 +223,7 @@ struct GuestBufferMemory::AddressSpace {
     mutable std::atomic<std::uint64_t> refreshedEpoch{0};
     mutable std::atomic<std::uint64_t> refreshedProof{0};
     mutable HeapRunWatch heapWatch;
+    mutable SpaceRefreshMemo refreshMemo;
     std::vector<CopiedRange> copied;
     // The BDA table entries of `base`, in its order.
     std::vector<ShaderRecompiler::BdaAbi::Range> ranges;
@@ -3517,10 +3550,7 @@ struct ImageMirrors {
     // new ones after a heap mirror refused them, and builds that went straight to an existing one.
     std::uint64_t comparedHeaps = 0;
     std::uint64_t comparedHeapReuses = 0;
-    // Heap mirror tries made for a compared range every ComparedHeapRetryBuilds builds (and how many
-    // made it a heap mirror), and compared mirrors released when an import covered their range.
-    std::uint64_t comparedHeapUpgrades = 0;
-    std::uint64_t comparedHeapRetries = 0;
+    // Compared mirrors released when an import covered their range.
     std::uint64_t comparedReleased = 0;
     // Space hits' writable mirror ranges under APS5_MIRROR_EPOCH_MEMO: served by the compare made
     // earlier in the same collect epoch, or compared (first in this epoch, a driver store since,
@@ -3546,6 +3576,22 @@ struct ImageMirrors {
     // (dirty). The write checks come first, so a run kept for them is not collected twice.
     std::uint64_t cleanSkips = 0;
     std::uint64_t cleanOpen = 0;
+    // APS5_REFRESH_SKIP_OPEN: open-batch mirror spans skipped like submitted ones, the open batch
+    // having no render pass and no dispatch run open (counted in cleanSkips as well).
+    std::uint64_t cleanOpenSkipped = 0;
+    // APS5_UNLOCKED_REFRESH_SYNC: a refresh's residual wait for recorded work writing the range,
+    // made through SyncThrough's unlocked wait, or (still pending after two) as a locked Sync().
+    std::uint64_t unlockedSyncs = 0;
+    std::uint64_t lockedSyncs = 0;
+    double unlockedSyncMs = 0;
+    // APS5_SPACE_REFRESH_MEMO: space hits served whole by the memo (no heap refresh, the writable
+    // mirrors checked in one pass), hits refreshed in full by reason, and the arming outcome.
+    std::uint64_t spaceMemoServed = 0;
+    std::array<std::uint64_t, 12> spaceMemoMissed{};
+    std::uint64_t spaceMemoArmed = 0;
+    std::array<std::uint64_t, 4> spaceMemoUnarmed{};
+    std::uint64_t spaceMemoMirrorsServed = 0;
+    std::uint64_t spaceMemoMirrorsChecked = 0;
     std::uint64_t cleanOther = 0;
     std::uint64_t cleanNone = 0;
     std::uint64_t cleanDirty = 0;
@@ -4319,6 +4365,16 @@ private:
     std::vector<std::jthread> threads;
 };
 
+// APS5_UNLOCKED_REFRESH_SYNC=1: syncRange's wait for recorded work still writing the range after the
+// flush hook runs through SyncThrough's unlocked wait instead of a full Sync() under the GpuMutex.
+bool unlockedRefreshSync() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_UNLOCKED_REFRESH_SYNC");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 // The device-lock work before [address, address + bytes) of a writable mirror can be compared with
 // guest memory: recorded GPU work that writes the range (a descriptor dispatch bound to a sub-range)
 // completes first, so its results reach the guest and the shadow before the compare and no batch
@@ -4332,9 +4388,29 @@ void syncRange(std::uint64_t address, std::uint64_t bytes) {
     GuestMemory::FlushGpuWrites(address, static_cast<std::size_t>(bytes));
     auto& state = Mirrors();
     if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes))) {
-        Recorder::CountSync(4);
         ++state.syncs;
-        recorder->Sync();
+        if (unlockedRefreshSync()) {
+            // The batches up to the newest one writing the range, waited for without the GpuMutex
+            // when this is the outermost acquisition (the hook above waits the same way at this
+            // point); a completion may note the range again, so a second try, then a full Sync().
+            const auto started = std::chrono::steady_clock::now();
+            for (int attempt = 0; attempt < 2 && recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)); ++attempt) {
+                Recorder::CountSync(4);
+                recorder->SyncThrough(address, static_cast<std::size_t>(bytes), true);
+                recorder = Recorder::Active();
+                if (recorder == nullptr) break;
+            }
+            ++state.unlockedSyncs;
+            state.unlockedSyncMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            if (recorder != nullptr && recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes))) {
+                ++state.lockedSyncs;
+                Recorder::CountSync(4);
+                recorder->Sync();
+            }
+        } else {
+            Recorder::CountSync(4);
+            recorder->Sync();
+        }
     }
     ++state.refreshes;
 }
@@ -4443,6 +4519,113 @@ bool mirrorEpochMemo() {
     return enabled;
 }
 
+// APS5_SPACE_REFRESH_MEMO=1: a space hit skips what the last one proved has nothing to do, in one
+// check per space instead of one per heap run or writable mirror. The heap runs: the last full
+// refresh in the same collect epoch of this thread left every run settled (watched, nothing to
+// recheck, no run that needed a sync), and since then no write was noted over the runs (the
+// space's write subscription did not move: no CPU write a walk found, no driver store, unwatch,
+// forget, release or import), no recorded write, label, queued store or sample dump was noted
+// over them (the recorder's recent-notes ring; stores into a heap mirror itself excepted, as a
+// clean refresh skips them), no storage image result or live unit shadow came to overlap them,
+// and this thread queued no label over them. The full refresh would then visit no run, or visit
+// runs it skips. The writable (compared) mirrors keep the per-mirror epoch memo, with its pending
+// checks made once for the whole space: when the last hit found every memoable range compared in
+// this epoch with nothing pending, and nothing was noted over them since (as above, mirror spans
+// included), each range only needs the driver-store check (one lock for all of them).
+bool spaceRefreshMemo() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_SPACE_REFRESH_MEMO");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+enum class SpaceMemoMiss : std::uint8_t { NotArmed = 0, Epoch, Context, Recorder, Watch, Notes, Lost, Labels, Images, Units, Count };
+constexpr const char* SpaceMemoMissNames[static_cast<std::size_t>(SpaceMemoMiss::Count)] = {"not armed", "epoch", "unwatch/mapping/forget", "recorder", "write subscription", "noted write", "ring lost", "own queued label", "storage image", "unit shadow"};
+enum class SpaceMemoUnarmed : std::uint8_t { NoEpoch = 0, Refresh, Count };
+
+SpaceMark takeSpaceMark() {
+    SpaceMark mark;
+    mark.epoch = GuestMemory::CollectEpoch();
+    mark.since = GuestMemory::CollectSince();
+    mark.unwatch = GuestMemory::UnwatchSerial();
+    mark.mapping = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    mark.forget = GuestMemory::ForgetSerial();
+    mark.recorder = Recorder::Active();
+    mark.notes = mark.recorder != nullptr ? mark.recorder->RecentNoteCount() : 0;
+    mark.imageVersion = StorageTexture::PendingVersion();
+    mark.unitSerial = LiveUnitSerial();
+    return mark;
+}
+
+void mergeSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans) {
+    std::sort(spans.begin(), spans.end());
+    std::size_t kept = 0;
+    for (const auto& span : spans) {
+        if (span.first >= span.second) continue;
+        if (kept != 0 && span.first <= spans[kept - 1].second) spans[kept - 1].second = std::max(spans[kept - 1].second, span.second);
+        else spans[kept++] = span;
+    }
+    spans.resize(kept);
+}
+
+bool spansOverlap(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t begin, std::uint64_t end) {
+    const auto at = std::partition_point(spans.begin(), spans.end(), [&](const auto& span) { return span.second <= begin; });
+    return at != spans.end() && at->first < end;
+}
+
+template <typename Ranges>
+bool spansOverlapAny(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const Ranges& ranges) {
+    if (spans.empty()) return false;
+    for (const auto& [begin, end] : ranges) {
+        if (spansOverlap(spans, begin, end)) return true;
+    }
+    return false;
+}
+
+// Under the memo's mutex: the sorted, merged spans of the space's heap runs and writable mirrors.
+void buildMemoSpans(const GuestBufferMemory::AddressSpace& space, SpaceRefreshMemo& memo) {
+    if (memo.spansBuilt) return;
+    for (const auto& run : space.heapRuns) memo.heapSpans.emplace_back(run.begin, run.begin + run.bytes);
+    mergeSpans(memo.heapSpans);
+    for (const auto index : space.writableMirrors) memo.mirrorSpans.emplace_back(space.base[index].begin, space.base[index].end);
+    mergeSpans(memo.mirrorSpans);
+    memo.spansBuilt = true;
+}
+
+// Whether nothing reached `spans` between the `armed` mark and now (`now` read just before): the
+// same collect context and recorder, no note over the spans since (`mirrorSpanNotes`: counting the
+// stores into a heap mirror itself), no new storage image result and (`units`) no new unit shadow
+// over them, and no label this thread queued over them. Returns the reason otherwise.
+std::optional<SpaceMemoMiss> spaceQuiet(const SpaceMark& armed, const SpaceMark& now, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, bool mirrorSpanNotes, bool units) {
+    if (now.epoch == 0 || now.epoch != armed.epoch) return SpaceMemoMiss::Epoch;
+    if (now.since != armed.since || now.unwatch != armed.unwatch || now.mapping != armed.mapping || now.forget != armed.forget || (now.forget & 1u) != 0) return SpaceMemoMiss::Context;
+    if (now.recorder != armed.recorder) return SpaceMemoMiss::Recorder;
+    if (now.recorder != nullptr) {
+        switch (now.recorder->RecentNotesSince(armed.notes, spans, mirrorSpanNotes)) {
+        case Recorder::RecentNotes::None:
+            break;
+        case Recorder::RecentNotes::Hit:
+            return SpaceMemoMiss::Notes;
+        case Recorder::RecentNotes::Lost:
+            return SpaceMemoMiss::Lost;
+        }
+    }
+    if (spansOverlapAny(spans, Recorder::ThreadQueuedLabelRanges())) return SpaceMemoMiss::Labels;
+    if (StorageTexture::PendingVersion() != armed.imageVersion) {
+        std::uint64_t version = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> flushing;
+        const auto images = StorageTexture::PendingExtents(version, flushing);
+        if ((images != nullptr && spansOverlapAny(spans, *images)) || spansOverlapAny(spans, flushing)) return SpaceMemoMiss::Images;
+    }
+    if (units && LiveUnitSerial() != armed.unitSerial) {
+        std::uint64_t serial = 0;
+        const auto live = LiveUnitRanges(serial);
+        if (live != nullptr && spansOverlapAny(spans, *live)) return SpaceMemoMiss::Units;
+    }
+    return std::nullopt;
+}
+
 struct EpochCompare {
     ImageMirror* mirror;
     std::uint64_t begin;
@@ -4462,7 +4645,7 @@ bool epochMemoable(const ImageMirror& mirror) {
 // A space hit's writable mirrors: each range is prepared and its blocks appended, except the ranges
 // the epoch memo serves; `compares` gets the memoable ranges compared now, stamped by
 // stampEpochCompares once their blocks are compared.
-void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, EpochCompares& compares) {
+void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, EpochCompares& compares, const SpaceMark* mark) {
     compares.epoch = mirrorEpochMemo() ? GuestMemory::CollectEpoch() : 0;
     compares.ranges.clear();
     if (compares.epoch == 0) {
@@ -4492,6 +4675,16 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
         generations.push_back(mirror.comparedGeneration);
         candidates.push_back(at);
     }
+    // APS5_SPACE_REFRESH_MEMO: the pending checks below, made once for every range (see spaceRefreshMemo).
+    bool quiet = false;
+    std::uint64_t memoServed = 0;
+    std::uint64_t memoChecked = 0;
+    auto& memo = space.refreshMemo;
+    if (mark != nullptr && !ranges.empty()) {
+        std::lock_guard lock(memo.mutex);
+        buildMemoSpans(space, memo);
+        quiet = memo.mirrorsArmed && !spaceQuiet(memo.mirrors, takeSpaceMark(), memo.mirrorSpans, true, false).has_value();
+    }
     if (!ranges.empty()) {
         std::vector<std::uint8_t> driver(ranges.size(), 1);
         GuestMemory::DriverStoredOverEach(ranges, generations, driver);
@@ -4501,6 +4694,13 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
                 ++stored;
                 continue;
             }
+            if (quiet) {
+                served[candidates[candidate]] = 1;
+                ++reused;
+                ++memoServed;
+                continue;
+            }
+            ++memoChecked;
             const auto [begin, end] = ranges[candidate];
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, end}}};
             if ((recorder != nullptr && recorder->GuestWritesPendingIn(begin, static_cast<std::size_t>(end - begin))) || StorageTexture::AnyPendingOverlaps(range)) {
@@ -4521,8 +4721,17 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
         appendBlocks(blocks, *region.mirror, region.begin, region.end - region.begin);
         if (epochMemoable(*region.mirror)) compares.ranges.push_back({region.mirror.get(), region.begin, region.end});
     }
+    if (mark != nullptr) {
+        // Armed when every memoable range was served by its epoch's compare with nothing pending
+        // as of the mark (taken before any of these checks): later notes are in the ring.
+        std::lock_guard lock(memo.mutex);
+        memo.mirrorsArmed = !candidates.empty() && newEpoch == 0 && stored == 0 && pending == 0;
+        if (memo.mirrorsArmed) memo.mirrors = *mark;
+    }
     auto& state = Mirrors();
     std::lock_guard lock(state.mutex);
+    state.spaceMemoMirrorsServed += memoServed;
+    state.spaceMemoMirrorsChecked += memoChecked;
     state.epochReused += reused;
     state.epochCompared += newEpoch + stored + pending;
     state.epochNewEpoch += newEpoch;
@@ -5015,6 +5224,14 @@ bool refreshSkipClean() {
     return enabled;
 }
 
+bool refreshSkipOpen() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_REFRESH_SKIP_OPEN");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 // Whether every 64 KiB block of [begin, end) in each mirror keeps a write-watch generation
 // (an unwatched mirror, markUnwatched, has none and must keep its sync).
 bool mirrorBlocksWatched(std::span<ImageMirror* const> mirrors, std::uint64_t begin, std::uint64_t end) {
@@ -5061,6 +5278,13 @@ std::uint64_t cleanMirrorRun(const GuestBufferMemory::AddressSpace& space, std::
     case Recorder::MirrorWrites::SubmittedSpans:
         break;
     case Recorder::MirrorWrites::OpenSpans:
+        // The open batch's spans are ordered like submitted ones once their pass or dispatch run
+        // ended: no render pass and no deferred dispatch run is open, so each command's trailing
+        // barrier is already recorded (APS5_REFRESH_SKIP_OPEN=1).
+        if (refreshSkipOpen() && recorder->OpenWorkBarriered()) {
+            ++state.cleanOpenSkipped;
+            break;
+        }
         ++state.cleanOpen;
         return 0;
     case Recorder::MirrorWrites::None:
@@ -5092,8 +5316,12 @@ std::uint64_t cleanMirrorRun(const GuestBufferMemory::AddressSpace& space, std::
     return generation;
 }
 
-std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, HeapRefreshCaller caller) {
+// `clean` (optional): set to whether the refresh left every run settled with nothing owed: the
+// write watch ran in order and settled, nothing is left to recheck, and no run needed its sync
+// (what lets a later hit of the same epoch skip the refresh, see spaceRefreshMemo).
+std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, HeapRefreshCaller caller, bool* clean = nullptr) {
     std::vector<std::pair<std::size_t, std::uint64_t>> checked;
+    std::size_t synced = 0;
     const auto runs = space.heapRuns.size();
     checked.reserve(runs);
     const bool profile = heapRefreshProfiled();
@@ -5142,6 +5370,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
                 return;
             }
         }
+        ++synced;
         if (sample) {
             Require(GuestMemory::Accessible(reinterpret_cast<const void*>(run.begin), static_cast<std::size_t>(run.bytes)), "image mirror range became inaccessible");
             lap(HeapRefreshStep::Accessible);
@@ -5391,6 +5620,10 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
             }
         }
     }
+    if (clean != nullptr) {
+        const bool watched = watchMode == HeapWatchMode::Watch && watch.ordered && watch.subscription != nullptr;
+        *clean = runs == 0 || (watched && watch.settled && watch.recheck.empty() && synced == 0);
+    }
     auto& state = Mirrors();
     state.heapRunsBatched += call.batched;
     state.heapRunsPerRun += runs - call.batched;
@@ -5412,6 +5645,68 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
         countHeapRefresh(caller, call);
     }
     return checked;
+}
+
+// A space hit's heap runs need no refresh (see spaceRefreshMemo): counted either way.
+bool heapRunsQuiet(const GuestBufferMemory::AddressSpace& space) {
+    auto& memo = space.refreshMemo;
+    std::optional<SpaceMemoMiss> miss;
+    {
+        std::lock_guard lock(memo.mutex);
+        buildMemoSpans(space, memo);
+        const auto& watch = space.heapWatch;
+        const auto epoch = GuestMemory::CollectEpoch();
+        const auto arm = std::find_if(memo.heap.begin(), memo.heap.end(), [&](const auto& entry) { return entry.armed && entry.mark.epoch == epoch; });
+        if (epoch == 0 || arm == memo.heap.end()) {
+            miss = SpaceMemoMiss::NotArmed;
+        } else if (!space.heapRuns.empty() && (watch.subscription.get() != arm->subscription || watch.subscription == nullptr || !watch.settled || !watch.recheck.empty() || GuestMemory::SubscriptionGeneration(*watch.subscription) != arm->baseline)) {
+            // The subscription has not moved since this thread's clean refresh: another thread's
+            // refresh since then found no write over the runs either (a write it found bumps it).
+            miss = SpaceMemoMiss::Watch;
+        } else {
+            const auto now = takeSpaceMark();
+            // Stores into the heap mirrors themselves leave the runs quiet only where a refresh would
+            // skip their sync too (cleanMirrorRun): both switches on, and the open batch's passes and
+            // dispatch runs ended, so every span noted since the mark is ordered by its barrier.
+            // Otherwise any such span since the mark sends the hit to the refresh.
+            const bool mirrorSpans = !refreshSkipClean() || !refreshSkipOpen() || (now.recorder != nullptr && !now.recorder->OpenWorkBarriered());
+            miss = spaceQuiet(arm->mark, now, memo.heapSpans, mirrorSpans, true);
+            // Nothing reached the runs up to `now`: a later check need only look past it.
+            if (!miss.has_value()) arm->mark = now;
+        }
+    }
+    auto& state = Mirrors();
+    std::lock_guard lock(state.mutex);
+    if (miss.has_value()) ++state.spaceMemoMissed[static_cast<std::size_t>(*miss)];
+    else ++state.spaceMemoServed;
+    return !miss.has_value();
+}
+
+// After a full refresh of a space hit's heap runs that started at `mark`: arms the memo when it left
+// nothing to do (`clean`), in a collect epoch of this thread.
+void armHeapRuns(const GuestBufferMemory::AddressSpace& space, const SpaceMark& mark, bool clean) {
+    auto& memo = space.refreshMemo;
+    const bool epoch = mark.epoch != 0 && GuestMemory::CollectEpoch() == mark.epoch;
+    {
+        std::lock_guard lock(memo.mutex);
+        auto arm = std::find_if(memo.heap.begin(), memo.heap.end(), [&](const auto& entry) { return entry.armed && entry.mark.epoch == mark.epoch; });
+        if (arm == memo.heap.end() && epoch && clean) {
+            arm = memo.heap.begin() + static_cast<std::ptrdiff_t>(memo.nextHeap);
+            memo.nextHeap = (memo.nextHeap + 1) % memo.heap.size();
+        }
+        if (arm != memo.heap.end()) {
+            arm->armed = epoch && clean;
+            if (arm->armed) {
+                arm->mark = mark;
+                arm->subscription = space.heapWatch.subscription.get();
+                arm->baseline = space.heapWatch.baseline;
+            }
+        }
+    }
+    auto& state = Mirrors();
+    std::lock_guard lock(state.mutex);
+    if (epoch && clean) ++state.spaceMemoArmed;
+    else ++state.spaceMemoUnarmed[static_cast<std::size_t>(epoch ? SpaceMemoUnarmed::Refresh : SpaceMemoUnarmed::NoEpoch)];
 }
 
 bool heapMirrorWatched(ImageMirror& mirror) {
@@ -5760,7 +6055,18 @@ void reportMirrors() {
         heapBytes = state.heapBytes;
     }
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] image mirrors: %zu ranges (%.1f MiB, %zu writable, %zu heap %.1f MiB), %llu address-based builds served, %llu descriptor sub-ranges bound, %llu sparse heaps bound, %llu rebuilds, %llu refreshes: %llu blocks compared, %llu copied, %llu refresh syncs (unchanged heap runs refreshed without one %llu; kept for an open-batch mirror span %llu, other pending writes %llu, no recorded write %llu, changed or unwatched %llu); heap refills %llu, unwatched heaps %llu (compared instead: %llu new, %llu reused), %llu heap mirrors evicted for budget, %llu heap mirrors released for imports (%.1f MiB)\n", count, bytes / 1048576.0, writable, heaps, heapBytes / 1048576.0, static_cast<unsigned long long>(state.builds), static_cast<unsigned long long>(state.subranges), static_cast<unsigned long long>(state.sparseBinds), static_cast<unsigned long long>(state.rebuilds), static_cast<unsigned long long>(state.refreshes), static_cast<unsigned long long>(state.blocksCompared), static_cast<unsigned long long>(state.blocksCopied), static_cast<unsigned long long>(state.syncs), static_cast<unsigned long long>(state.cleanSkips), static_cast<unsigned long long>(state.cleanOpen), static_cast<unsigned long long>(state.cleanOther), static_cast<unsigned long long>(state.cleanNone), static_cast<unsigned long long>(state.cleanDirty), static_cast<unsigned long long>(state.heapRefills), static_cast<unsigned long long>(state.heapUnwatched), static_cast<unsigned long long>(state.comparedHeaps), static_cast<unsigned long long>(state.comparedHeapReuses), static_cast<unsigned long long>(state.evictions), static_cast<unsigned long long>(state.heapImported), state.heapImportedBytes / 1048576.0);
-    if (state.comparedHeapRetries != 0 || state.comparedReleased != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] compared heaps: %llu heap mirror retries (%llu became heap mirrors), %llu released for imports\n", static_cast<unsigned long long>(state.comparedHeapRetries), static_cast<unsigned long long>(state.comparedHeapUpgrades), static_cast<unsigned long long>(state.comparedReleased));
+    if (state.comparedReleased != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] compared heaps: %llu released for imports\n", static_cast<unsigned long long>(state.comparedReleased));
+    if (spaceRefreshMemo()) {
+        std::string missed;
+        for (std::size_t reason = 0; reason < static_cast<std::size_t>(SpaceMemoMiss::Count); ++reason) {
+            if (state.spaceMemoMissed[reason] == 0) continue;
+            char text[64];
+            std::snprintf(text, sizeof(text), "%s%s %llu", missed.empty() ? "" : ", ", SpaceMemoMissNames[reason], static_cast<unsigned long long>(state.spaceMemoMissed[reason]));
+            missed += text;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[buffers] space refresh memo (cumulative): heap refresh skipped on %llu hits, refreshed on %llu (%s); armed after %llu refreshes, not armed after %llu (no epoch %llu, refresh left work %llu); writable mirror ranges: %llu served by the space check, %llu checked one by one\n", static_cast<unsigned long long>(state.spaceMemoServed), static_cast<unsigned long long>(std::accumulate(state.spaceMemoMissed.begin(), state.spaceMemoMissed.end(), std::uint64_t{0})), missed.empty() ? "none" : missed.c_str(), static_cast<unsigned long long>(state.spaceMemoArmed), static_cast<unsigned long long>(state.spaceMemoUnarmed[0] + state.spaceMemoUnarmed[1]), static_cast<unsigned long long>(state.spaceMemoUnarmed[0]), static_cast<unsigned long long>(state.spaceMemoUnarmed[1]), static_cast<unsigned long long>(state.spaceMemoMirrorsServed), static_cast<unsigned long long>(state.spaceMemoMirrorsChecked));
+    }
+    if (unlockedRefreshSync() || state.cleanOpenSkipped != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] refresh waits (cumulative): %llu open-batch mirror spans skipped outside a pass or run; %llu residual refresh syncs waited unlocked %.0f ms, %llu still pending after two and synced locked\n", static_cast<unsigned long long>(state.cleanOpenSkipped), static_cast<unsigned long long>(state.unlockedSyncs), state.unlockedSyncMs, static_cast<unsigned long long>(state.lockedSyncs));
     if (state.epochReused != 0 || state.epochCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] mirror epoch memo: %llu writable mirror ranges served by their epoch's compare, %llu compared (first in the epoch %llu, driver store since %llu, GPU writes pending %llu)\n", static_cast<unsigned long long>(state.epochReused), static_cast<unsigned long long>(state.epochCompared), static_cast<unsigned long long>(state.epochNewEpoch), static_cast<unsigned long long>(state.epochStored), static_cast<unsigned long long>(state.epochPending));
 #ifdef _WIN32
     auto& imports = Imports();
@@ -7514,20 +7820,15 @@ std::uint64_t comparedHeapMaxBytes() {
     return bytes;
 }
 
-// A build that finds a compared mirror for its range tries a heap mirror first once in this many: the
-// range's pages may have become walkable (their alias unmapped), and a heap mirror then refreshes by
-// generation instead of comparing every block. A failed try costs one walk of the range.
-constexpr std::uint64_t ComparedHeapRetryBuilds = 16;
-
 // Whether a compared mirror already serves the whole range: a later build goes straight to it
-// instead of trying (and failing) a heap mirror first, except every ComparedHeapRetryBuilds-th
-// build (`retryHeap`).
-bool comparedHeapHeld(const std::shared_ptr<const GuestAllocations::Range>& range, bool& retryHeap) {
+// instead of trying (and failing) a heap mirror first. A compared range stays compared until an
+// import covers it (releaseImportedMirrors) or the mirror is dropped; a heap mirror is not tried
+// again meanwhile (none of those tries succeeded in practice, and each cost a walk of the range).
+bool comparedHeapHeld(const std::shared_ptr<const GuestAllocations::Range>& range) {
     auto& state = Mirrors();
     std::lock_guard lock(state.mutex);
     const auto found = state.entries.find(range->address);
     if (found == state.entries.end() || found->second->heap || found->second->sparse || !found->second->writable || found->second->reserved != range->bytes || !sameRange(found->second->range, range)) return false;
-    retryHeap = ++found->second->heapTries % ComparedHeapRetryBuilds == 0;
     return true;
 }
 
@@ -7709,7 +8010,10 @@ void GuestBufferMemory::AcquireRegistered() {
             // before any of them is dereferenced.
             served = true;
             mirrored = space->mirrored;
-            prepareSpaceMirrors(*space, blocks, epochCompares);
+            // Kept across the preparation, which may wait with the GPU mutex released.
+            const auto pinned = space;
+            const auto memoMark = spaceRefreshMemo() ? takeSpaceMark() : SpaceMark{};
+            prepareSpaceMirrors(*space, blocks, epochCompares, memoMark.epoch != 0 ? &memoMark : nullptr);
             lap(timing.mirrorsUs, at);
         }
     }
@@ -7812,8 +8116,7 @@ void GuestBufferMemory::AcquireRegistered() {
             }
             if (mirrorsEnabled() && !WasEvicted(range->address)) {
                 const bool comparable = range->releasable && range->HostWritable() && range->bytes <= comparedHeapMaxBytes();
-                bool retryHeap = false;
-                if (comparable && comparedHeapHeld(range, retryHeap) && !retryHeap) {
+                if (comparable && comparedHeapHeld(range)) {
                     region.mirror = acquireMirror(context, range, blocks, false);
                     if (region.mirror != nullptr) {
                         auto& state = Mirrors();
@@ -7823,18 +8126,12 @@ void GuestBufferMemory::AcquireRegistered() {
                     }
                 } else {
                     region.mirror = acquireMirror(context, range, blocks, range->releasable);
-                    if (retryHeap) {
-                        auto& state = Mirrors();
-                        std::lock_guard lock(state.mutex);
-                        ++state.comparedHeapRetries;
-                        if (region.mirror != nullptr) ++state.comparedHeapUpgrades;
-                    }
                     if (region.mirror == nullptr && comparable) {
                         region.mirror = acquireMirror(context, range, blocks, false);
                         if (region.mirror != nullptr) {
                             auto& state = Mirrors();
                             std::lock_guard lock(state.mutex);
-                            ++(retryHeap ? state.comparedHeapReuses : state.comparedHeaps);
+                            ++state.comparedHeaps;
                             region.mirror->compared = true;
                         }
                     }
@@ -7971,8 +8268,19 @@ void GuestBufferMemory::AcquireRegistered() {
         }
     }
     std::vector<std::pair<std::size_t, std::uint64_t>> checked;
-    if (served) checked = refreshHeapRuns(*space, blocks, HeapRefreshCaller::Build);
-    else refreshHeapMirrors(heaps, blocks);
+    if (served) {
+        // Kept across the refresh, whose syncs may wait with the GPU mutex released
+        // (APS5_UNLOCKED_REFRESH_SYNC).
+        const auto pinned = space;
+        if (!spaceRefreshMemo() || !heapRunsQuiet(*space)) {
+            const auto mark = spaceRefreshMemo() ? takeSpaceMark() : SpaceMark{};
+            bool clean = false;
+            checked = refreshHeapRuns(*space, blocks, HeapRefreshCaller::Build, spaceRefreshMemo() ? &clean : nullptr);
+            if (spaceRefreshMemo()) armHeapRuns(*space, mark, clean);
+        }
+    } else {
+        refreshHeapMirrors(heaps, blocks);
+    }
     lap(timing.mirrorsUs, at);
     const auto copiedBefore = Mirrors().blocksCopied;
     compareBlocks(blocks);
@@ -8540,17 +8848,21 @@ bool GuestBufferMemory::RetakeSpace() {
     }
     spaces.hits.fetch_add(1, std::memory_order_relaxed);
     space = std::move(current);
+    // Kept for the refresh: a preparation or a heap run's sync may wait with the GPU mutex released
+    // (APS5_UNLOCKED_REFRESH_SYNC), and the space must outlive that wait whatever happens to `space`.
+    const auto pinned = space;
     std::vector<RefreshBlock> blocks;
+    EpochCompares epochCompares;
     const auto epoch = GuestMemory::CollectEpoch();
     const auto proof = GuestMemory::ProofSerial();
     const bool reuse = epochMirrors() && epoch != 0 && space->refreshedEpoch.load(std::memory_order_relaxed) == epoch && space->refreshedProof.load(std::memory_order_relaxed) == proof;
     if (reuse) {
         noteEpochMirrors(true, *space);
     } else {
-        for (const auto index : space->writableMirrors) {
-            const auto& region = space->base[index];
-            if (prepareRefresh(*region.mirror, region.begin, region.end - region.begin)) appendBlocks(blocks, *region.mirror, region.begin, region.end - region.begin);
-        }
+        // As a build's space hit: the epoch memo (APS5_MIRROR_EPOCH_MEMO) and the space memo
+        // (APS5_SPACE_REFRESH_MEMO) serve what they can; with both off every range is prepared.
+        const auto memoMark = spaceRefreshMemo() ? takeSpaceMark() : SpaceMark{};
+        prepareSpaceMirrors(*space, blocks, epochCompares, memoMark.epoch != 0 ? &memoMark : nullptr);
         if (epochMirrors()) noteEpochMirrors(false, *space);
     }
     mirrorPublishes.clear();
@@ -8559,8 +8871,15 @@ bool GuestBufferMemory::RetakeSpace() {
         ~PublishingScope() { publishing = nullptr; }
     };
     const PublishingScope publishingScope(mirrorPublishes);
-    const auto checked = refreshHeapRuns(*space, blocks, HeapRefreshCaller::Retake);
+    std::vector<std::pair<std::size_t, std::uint64_t>> checked;
+    if (!spaceRefreshMemo() || !heapRunsQuiet(*space)) {
+        const auto mark = spaceRefreshMemo() ? takeSpaceMark() : SpaceMark{};
+        bool clean = false;
+        checked = refreshHeapRuns(*space, blocks, HeapRefreshCaller::Retake, spaceRefreshMemo() ? &clean : nullptr);
+        if (spaceRefreshMemo()) armHeapRuns(*space, mark, clean);
+    }
     compareBlocks(blocks);
+    stampEpochCompares(epochCompares);
     for (const auto& [run, collected] : checked) space->verified[run].store(collected, std::memory_order_relaxed);
     if (!reuse && epoch != 0) {
         space->refreshedEpoch.store(epoch, std::memory_order_relaxed);

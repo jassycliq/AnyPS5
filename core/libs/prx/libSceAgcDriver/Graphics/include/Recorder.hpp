@@ -187,6 +187,10 @@ public:
     VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess);
     void OpenBatch() { ensureOpen(); }
     bool RunOpen() const { return open != nullptr && open->deferredDispatchQueue != 0; }
+    // Whether every command of the open batch already has its trailing barrier: no render pass and
+    // no deferred dispatch run is open (true without an open batch). Stores the open batch made into
+    // a heap mirror are then ordered before any later GPU use, as a submitted batch's are.
+    bool OpenWorkBarriered() const { return open == nullptr || (!open->renderPass.open && open->deferredDispatchQueue == 0); }
     void AfterRun(std::function<void(Recorder&)> work);
     bool CloseRunOwing(const void* owner);
     struct OverlapStatistics {
@@ -320,6 +324,15 @@ public:
     // (a written V#, a store reach, a label, a queued store or label).
     enum class MirrorWrites { None, SubmittedSpans, OpenSpans, Other };
     MirrorWrites MirrorWritesIn(std::uint64_t address, std::size_t bytes) const;
+    // The ranges noted lately (written ranges, labels, queued stores and sample dumps, as noted), in
+    // a ring of RecentNoteRing entries: a reader that took RecentNoteCount() at some point learns
+    // whether anything noted since then overlaps its sorted, merged [begin, end) spans (Lost: the
+    // ring no longer reaches back that far, so it must assume an overlap). `mirrorSpans` false
+    // skips the notes of NotePendingMirrorSpans (stores into a heap mirror itself).
+    enum class RecentNotes { None, Hit, Lost };
+    static constexpr std::size_t RecentNoteRing = 4096;
+    std::uint64_t RecentNoteCount() const;
+    RecentNotes RecentNotesSince(std::uint64_t since, std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool mirrorSpans) const;
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     // Whether no unfinished batch writes the range any more: no open-batch overlap, and every
@@ -435,6 +448,14 @@ public:
     void FinishUpTo(std::uint64_t serial);
     // Submits and waits for every batch, running completions in order.
     void Sync();
+    // APS5_UNLOCKED_PACKET_SYNC=1: Sync() for the wait a draw or dispatch makes at its very end (the
+    // "address-based" source), with the GPU wait made WITHOUT the GpuMutex when the caller's
+    // acquisition is the outermost one on this thread and the device has a timeline (as
+    // SyncThrough's unlocked wait does); the completions run under it again. Anything else (the
+    // switch off, a nested acquisition, a completion action, no timeline) syncs as Sync() does.
+    // Returns false when the recorder was torn down while the mutex was free: the caller must not
+    // touch it again (every completion ran in its teardown).
+    bool SyncUnlockedIfOutermost();
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 8> rules);
@@ -1147,6 +1168,15 @@ private:
     // Whether a write-back noted after `sequence` overlapped [begin, end); true when the ring no
     // longer reaches back to `sequence` (conservative: the store runs as before).
     bool writtenBackSince(std::uint64_t sequence, std::uint64_t begin, std::uint64_t end);
+    struct RecentNote {
+        std::uint64_t begin;
+        std::uint64_t end;
+        bool mirrorSpan;
+    };
+    void noteRecent(std::uint64_t begin, std::uint64_t end, bool mirrorSpan = false);
+    mutable AgcDriver::Mutex recentMutex;
+    std::vector<RecentNote> recentNotes;
+    std::uint64_t recentNoteCount = 0;
     AgcDriver::Mutex writtenBackMutex;
     std::deque<std::array<std::uint64_t, 3>> writtenBack;
     std::uint64_t writtenBackSequence = 0;

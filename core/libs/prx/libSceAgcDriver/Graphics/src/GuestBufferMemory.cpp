@@ -207,6 +207,11 @@ struct SpaceRefreshMemo {
     struct MirrorArm {
         bool armed = false;
         SpaceMark mark;
+        // APS5_MIRROR_MEMO_REVISIT: the writable mirrors (positions in writableMirrors, sorted) still
+        // pending when the memo armed, checked one by one on every quiet hit, and the merged spans of
+        // the others, which the quiet check covers instead of mirrorSpans. Both empty: none pending.
+        std::vector<std::size_t> revisit;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     };
     std::array<MirrorArm, 4> mirrors{};
     std::size_t nextMirror = 0;
@@ -3611,6 +3616,8 @@ struct ImageMirrors {
     std::uint64_t spaceMirrorServedHits = 0;
     std::uint64_t spaceMirrorArmed = 0;
     std::uint64_t spaceMirrorLeftPending = 0;
+    std::uint64_t spaceMirrorArmedRevisit = 0;
+    std::uint64_t spaceMirrorRevisited = 0;
     // What armed heap memos revisit on quiet hits, summed over the arms: recheck runs that are
     // unwatched (no write-watch generation) or changed in the arming refresh, runs it flagged (and
     // of their refresh syncs, those that found recorded work pending), runs bumped while it ran;
@@ -4565,6 +4572,20 @@ bool mirrorEpochMemo() {
 // checks made once for the whole space: when the last hit found every memoable range compared in
 // this epoch with nothing pending, and nothing was noted over them since (as above, mirror spans
 // included), each range only needs the driver-store check (one lock for all of them).
+// APS5_MIRROR_MEMO_REVISIT=1 (with APS5_SPACE_REFRESH_MEMO): the space mirror memo also arms when a
+// few writable mirrors are still pending (at most MirrorRevisitLimit, and at most half of them). It
+// remembers those and checks them one by one on quiet hits, as the heap memo's revisit list does,
+// while its quiet check covers the other mirrors' spans only. Without it one mirror that stays
+// pending (written every frame) keeps the memo unarmed for every other mirror of the space.
+constexpr std::size_t MirrorRevisitLimit = 8;
+bool mirrorMemoRevisit() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_MIRROR_MEMO_REVISIT");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 bool spaceRefreshMemo() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_SPACE_REFRESH_MEMO");
@@ -4751,13 +4772,16 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
     std::uint64_t memoChecked = 0;
     auto& memo = space.refreshMemo;
     std::optional<SpaceMemoMiss> mirrorMiss;
+    std::vector<std::size_t> revisitAt;
     if (mark != nullptr && !ranges.empty()) {
         std::lock_guard lock(memo.mutex);
         buildMemoSpans(space, memo);
         const auto arm = std::find_if(memo.mirrors.begin(), memo.mirrors.end(), [&](const auto& entry) { return entry.armed && entry.mark.epoch == compares.epoch; });
-        mirrorMiss = arm == memo.mirrors.end() ? std::optional<SpaceMemoMiss>(SpaceMemoMiss::NotArmed) : spaceQuiet(arm->mark, takeSpaceMark(), memo.mirrorSpans, true, false);
+        mirrorMiss = arm == memo.mirrors.end() ? std::optional<SpaceMemoMiss>(SpaceMemoMiss::NotArmed) : spaceQuiet(arm->mark, takeSpaceMark(), arm->revisit.empty() ? memo.mirrorSpans : arm->spans, true, false);
         quiet = !mirrorMiss.has_value();
+        if (quiet) revisitAt = arm->revisit;
     }
+    std::uint64_t revisited = 0;
     if (!ranges.empty()) {
         std::vector<std::uint8_t> driver(ranges.size(), 1);
         GuestMemory::DriverStoredOverEach(ranges, generations, driver);
@@ -4767,13 +4791,14 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
                 ++stored;
                 continue;
             }
-            if (quiet) {
+            const bool revisit = quiet && std::binary_search(revisitAt.begin(), revisitAt.end(), candidates[candidate]);
+            if (quiet && !revisit) {
                 served[candidates[candidate]] = 1;
                 ++reused;
                 ++memoServed;
                 continue;
             }
-            ++memoChecked;
+            ++(revisit ? revisited : memoChecked);
             const auto [begin, end] = ranges[candidate];
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, end}}};
             if ((recorder != nullptr && recorder->GuestWritesPendingIn(begin, static_cast<std::size_t>(end - begin))) || StorageTexture::AnyPendingOverlaps(range)) {
@@ -4788,12 +4813,18 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
     // the next build of the epoch compares its range again.
     compares.generation = GuestMemory::TrackerGeneration();
     std::uint64_t leftPending = 0;
+    std::uint64_t memoable = 0;
+    std::vector<std::size_t> pendingAt;
     for (std::size_t at = 0; at < space.writableMirrors.size(); ++at) {
-        if (served[at] != 0) continue;
+        if (served[at] != 0) {
+            ++memoable;
+            continue;
+        }
         const auto& region = space.base[space.writableMirrors[at]];
         if (!prepareRefresh(*region.mirror, region.begin, region.end - region.begin)) continue;
         appendBlocks(blocks, *region.mirror, region.begin, region.end - region.begin);
         if (!epochMemoable(*region.mirror)) continue;
+        ++memoable;
         compares.ranges.push_back({region.mirror.get(), region.begin, region.end});
         if (mark == nullptr) continue;
         // After its preparation (whose sync may have released the GpuMutex, so the recorder is read
@@ -4801,16 +4832,23 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
         // memo unarmed.
         const auto* active = Recorder::Active();
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{region.begin, region.end}}};
-        if ((active != nullptr && active->GuestWritesPendingIn(region.begin, static_cast<std::size_t>(region.end - region.begin))) || StorageTexture::AnyPendingOverlaps(range)) ++leftPending;
+        if ((active != nullptr && active->GuestWritesPendingIn(region.begin, static_cast<std::size_t>(region.end - region.begin))) || StorageTexture::AnyPendingOverlaps(range)) {
+            ++leftPending;
+            pendingAt.push_back(at);
+        }
     }
     bool armedMirrors = false;
+    bool armedRevisit = false;
     if (mark != nullptr) {
         // Armed when every memoable range is compared in this epoch with nothing pending as of the
         // mark (taken before any of these checks; later notes are in the ring): a range served now
         // passed its pending check (or the armed memo's), and a range prepared now (new in the
         // epoch, driver-stored or pending) was checked again after its preparation. Driver stores
         // need no arm: each hit checks them per range.
-        armedMirrors = (!candidates.empty() || !compares.ranges.empty()) && leftPending == 0;
+        // With a revisit list: the ranges still pending are the list (pendingAt is in position
+        // order, so sorted), and the quiet check leaves their spans out from here on.
+        armedRevisit = leftPending != 0 && mirrorMemoRevisit() && pendingAt.size() <= MirrorRevisitLimit && pendingAt.size() * 2 <= memoable;
+        armedMirrors = (!candidates.empty() || !compares.ranges.empty()) && (leftPending == 0 || armedRevisit);
         std::lock_guard lock(memo.mutex);
         auto arm = std::find_if(memo.mirrors.begin(), memo.mirrors.end(), [&](const auto& entry) { return entry.armed && entry.mark.epoch == mark->epoch; });
         if (arm == memo.mirrors.end() && armedMirrors) {
@@ -4819,7 +4857,23 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
         }
         if (arm != memo.mirrors.end()) {
             arm->armed = armedMirrors;
-            if (armedMirrors) arm->mark = *mark;
+            if (armedMirrors) {
+                arm->mark = *mark;
+                if (!armedRevisit) {
+                    arm->revisit.clear();
+                    arm->spans.clear();
+                } else if (arm->revisit != pendingAt) {
+                    buildMemoSpans(space, memo);
+                    arm->revisit = pendingAt;
+                    arm->spans.clear();
+                    for (std::size_t at = 0; at < space.writableMirrors.size(); ++at) {
+                        if (std::binary_search(pendingAt.begin(), pendingAt.end(), at)) continue;
+                        const auto& region = space.base[space.writableMirrors[at]];
+                        arm->spans.emplace_back(region.begin, region.end);
+                    }
+                    mergeSpans(arm->spans);
+                }
+            }
         }
     }
     auto& state = Mirrors();
@@ -4832,6 +4886,8 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
     }
     if (armedMirrors) ++state.spaceMirrorArmed;
     if (leftPending != 0) ++state.spaceMirrorLeftPending;
+    if (armedRevisit && armedMirrors) ++state.spaceMirrorArmedRevisit;
+    state.spaceMirrorRevisited += revisited;
     state.epochReused += reused;
     state.epochCompared += newEpoch + stored + pending;
     state.epochNewEpoch += newEpoch;
@@ -6331,7 +6387,7 @@ void reportMirrors() {
         const auto u = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space refresh memo (cumulative): heap refresh skipped on %llu hits (%llu runs revisited), refreshed on %llu (%s); armed after %llu refreshes (%llu with nothing to revisit), not armed after %llu (%s); armed memos revisit: recheck %llu unwatched + %llu changed, %llu flagged (%llu syncs found work), %llu bumped meanwhile\n", u(state.spaceMemoServed), u(state.spaceRevisitRuns), u(std::accumulate(state.spaceMemoMissed.begin(), state.spaceMemoMissed.end(), std::uint64_t{0})), missed.empty() ? "none" : missed.c_str(), u(state.spaceMemoArmed), u(state.spaceRevisitArmsEmpty), u(std::accumulate(state.spaceMemoUnarmed.begin(), state.spaceMemoUnarmed.end(), std::uint64_t{0})), unarmed.c_str(), u(state.spaceRevisitRecheckUnwatched), u(state.spaceRevisitRecheckChanged), u(state.spaceRevisitFlagged), u(state.spaceRevisitSyncsFound), u(state.spaceRevisitBumped));
         if (revisitPrune()) AgcDriver::ProfilePrint_nid_no_patch("[buffers] space revisit prune (cumulative): quiet-hit revisits kept %llu runs with work (flagged, changed or unwatched), pruned %llu found unchanged; %llu prunes skipped (memo re-armed meanwhile)\n", u(state.spaceRevisitKept), u(state.spaceRevisitPruned), u(state.spaceRevisitPruneStale));
-        AgcDriver::ProfilePrint_nid_no_patch("[buffers] space mirror memo (cumulative): writable mirror ranges %llu served by the space check, %llu checked one by one; hits %llu quiet, missed (%s); armed after %llu hits, %llu left a prepared range pending\n", u(state.spaceMemoMirrorsServed), u(state.spaceMemoMirrorsChecked), u(state.spaceMirrorServedHits), mirrorMissed.c_str(), u(state.spaceMirrorArmed), u(state.spaceMirrorLeftPending));
+        AgcDriver::ProfilePrint_nid_no_patch("[buffers] space mirror memo (cumulative): writable mirror ranges %llu served by the space check, %llu checked one by one; hits %llu quiet, missed (%s); armed after %llu hits (%llu with a revisit list of pending ranges), %llu left a prepared range pending; %llu pending ranges revisited on quiet hits\n", u(state.spaceMemoMirrorsServed), u(state.spaceMemoMirrorsChecked), u(state.spaceMirrorServedHits), mirrorMissed.c_str(), u(state.spaceMirrorArmed), u(state.spaceMirrorArmedRevisit), u(state.spaceMirrorLeftPending), u(state.spaceMirrorRevisited));
     }
     if (unlockedRefreshSync() || state.cleanOpenSkipped != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] refresh waits (cumulative): %llu open-batch mirror spans skipped outside a pass or run; %llu residual refresh syncs waited unlocked %.0f ms, %llu still pending after two and synced locked\n", static_cast<unsigned long long>(state.cleanOpenSkipped), static_cast<unsigned long long>(state.unlockedSyncs), state.unlockedSyncMs, static_cast<unsigned long long>(state.lockedSyncs));
     if (state.epochReused != 0 || state.epochCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] mirror epoch memo: %llu writable mirror ranges served by their epoch's compare, %llu compared (first in the epoch %llu, driver store since %llu, GPU writes pending %llu)\n", static_cast<unsigned long long>(state.epochReused), static_cast<unsigned long long>(state.epochCompared), static_cast<unsigned long long>(state.epochNewEpoch), static_cast<unsigned long long>(state.epochStored), static_cast<unsigned long long>(state.epochPending));

@@ -3630,6 +3630,10 @@ struct ImageMirrors {
     std::uint64_t spaceRevisitKept = 0;
     std::uint64_t spaceRevisitPruned = 0;
     std::uint64_t spaceRevisitPruneStale = 0;
+    // APS5_REVISIT_REFLAG: quiet-hit revisits of runs flagged when the memo armed, by what their
+    // flag is now: still flagged (refreshed through their sync) or clear (refreshed as unflagged).
+    std::uint64_t spaceRevisitStillFlagged = 0;
+    std::uint64_t spaceRevisitUnflagged = 0;
     std::uint64_t cleanOther = 0;
     std::uint64_t cleanNone = 0;
     std::uint64_t cleanDirty = 0;
@@ -4606,6 +4610,19 @@ bool spaceRefreshMemo() {
 bool revisitPrune() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_REVISIT_PRUNE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+// APS5_REVISIT_REFLAG=1: a quiet hit looks again at whether each run flagged when the memo armed is
+// still flagged (pending writes, recorded work, storage images, unit shadows, own queued labels over
+// it). A run whose flag has cleared is refreshed as a full refresh refreshes an unflagged run (no
+// sync: nothing pending writes it), so with APS5_REVISIT_PRUNE it drops out of the revisit list once
+// found unchanged, rather than being synced on every hit until the memo arms again.
+bool revisitReflag() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_REVISIT_REFLAG");
         return value != nullptr && value[0] == '1';
     }();
     return enabled;
@@ -5641,12 +5658,35 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
     if (revisit != nullptr) {
         // A quiet hit (heapRunsQuiet): only the runs the armed memo names, each as the full refresh
         // would visit it, flagged ones through perRun (their sync, or the clean-mirror skip).
+        // APS5_REVISIT_REFLAG: a run flagged at arming whose flag has cleared since goes the
+        // unflagged way, as stageOne would send it now.
+        std::optional<HeapRunSources> sources;
+        std::uint64_t stillFlagged = 0;
+        std::uint64_t unflagged = 0;
         for (std::size_t slot = 0; slot < revisit->runs.size(); ++slot) {
             const auto index = revisit->runs[slot];
             if (index >= runs) continue;
             if (sample) at = Clock::now();
             ++call.visited;
-            if (gate && revisit->flagged[slot] == 0) {
+            bool armedFlag = revisit->flagged[slot] != 0;
+            if (gate && armedFlag && revisitReflag()) {
+                if (!sources.has_value()) {
+                    sources.emplace();
+                    sources->build();
+                    ++call.builds;
+                } else if (sources->stale()) {
+                    sources->build();
+                    ++call.builds;
+                }
+                const auto& run = space.heapRuns[index];
+                if (sources->flagged(run.begin, run.begin + run.bytes)) {
+                    ++stillFlagged;
+                } else {
+                    ++unflagged;
+                    armedFlag = false;
+                }
+            }
+            if (gate && !armedFlag) {
                 const auto changedBefore = changedRuns.size();
                 if (mode == HeapRunMode::Verify) verifyRun(index);
                 else batchedRun(index);
@@ -5656,7 +5696,15 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
             }
             ++call.flagged;
             perRun(index);
+            // The sync may have run recorded work: the sources read before it are stale.
+            sources.reset();
             if (keptSlots != nullptr) keptSlots->push_back(slot);
+        }
+        if (stillFlagged + unflagged != 0) {
+            // Same footing as account(): refreshes are serialized by the caller, not by this mutex.
+            auto& state = Mirrors();
+            state.spaceRevisitStillFlagged += stillFlagged;
+            state.spaceRevisitUnflagged += unflagged;
         }
         call.skipped += runs - std::min<std::size_t>(runs, call.visited);
         account();
@@ -6392,6 +6440,7 @@ void reportMirrors() {
         const auto u = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space refresh memo (cumulative): heap refresh skipped on %llu hits (%llu runs revisited), refreshed on %llu (%s); armed after %llu refreshes (%llu with nothing to revisit), not armed after %llu (%s); armed memos revisit: recheck %llu unwatched + %llu changed, %llu flagged (%llu syncs found work), %llu bumped meanwhile\n", u(state.spaceMemoServed), u(state.spaceRevisitRuns), u(std::accumulate(state.spaceMemoMissed.begin(), state.spaceMemoMissed.end(), std::uint64_t{0})), missed.empty() ? "none" : missed.c_str(), u(state.spaceMemoArmed), u(state.spaceRevisitArmsEmpty), u(std::accumulate(state.spaceMemoUnarmed.begin(), state.spaceMemoUnarmed.end(), std::uint64_t{0})), unarmed.c_str(), u(state.spaceRevisitRecheckUnwatched), u(state.spaceRevisitRecheckChanged), u(state.spaceRevisitFlagged), u(state.spaceRevisitSyncsFound), u(state.spaceRevisitBumped));
         if (revisitPrune()) AgcDriver::ProfilePrint_nid_no_patch("[buffers] space revisit prune (cumulative): quiet-hit revisits kept %llu runs with work (flagged, changed or unwatched), pruned %llu found unchanged; %llu prunes skipped (memo re-armed meanwhile)\n", u(state.spaceRevisitKept), u(state.spaceRevisitPruned), u(state.spaceRevisitPruneStale));
+        if (revisitReflag()) AgcDriver::ProfilePrint_nid_no_patch("[buffers] space revisit reflag (cumulative): runs flagged at arming, on quiet hits: %llu still flagged (synced), %llu flag cleared (refreshed unflagged)\n", u(state.spaceRevisitStillFlagged), u(state.spaceRevisitUnflagged));
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space mirror memo (cumulative): writable mirror ranges %llu served by the space check, %llu checked one by one; hits %llu quiet, missed (%s); armed after %llu hits (%llu with a revisit list of pending ranges), %llu left a prepared range pending; %llu pending ranges revisited on quiet hits\n", u(state.spaceMemoMirrorsServed), u(state.spaceMemoMirrorsChecked), u(state.spaceMirrorServedHits), mirrorMissed.c_str(), u(state.spaceMirrorArmed), u(state.spaceMirrorArmedRevisit), u(state.spaceMirrorLeftPending), u(state.spaceMirrorRevisited));
     }
     if (unlockedRefreshSync() || state.cleanOpenSkipped != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] refresh waits (cumulative): %llu open-batch mirror spans skipped outside a pass or run; %llu residual refresh syncs waited unlocked %.0f ms, %llu still pending after two and synced locked\n", static_cast<unsigned long long>(state.cleanOpenSkipped), static_cast<unsigned long long>(state.unlockedSyncs), state.unlockedSyncMs, static_cast<unsigned long long>(state.lockedSyncs));

@@ -140,6 +140,10 @@ struct ImportHeatCounts {
 // With APS5_PROFILE_DRAW, prints the three [import-heat] lines now and closes a 10 s window, as the 10 s address
 // build report does after its [upload-cache] lines. For tests.
 ImportHeatCounts ReportImportHeat();
+// APS5_PROFILE_DRAW traces only: what serves guest [begin, end) for every build right now ("live
+// import", "partly a live import", "heap mirror", "partly a heap mirror", "mirror", "neither"), or
+// "busy" when the owning lock is held (taken with try_lock, so it is safe under any lock).
+const char* GuestRangeCover(std::uint64_t begin, std::uint64_t end);
 
 // The host import of the registered allocation containing [address, address + bytes), made on demand
 // (alignment and budget permitting), or null. Bytes at `address` are at `HostImportOffset(*import,
@@ -565,6 +569,11 @@ public:
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr; }
     bool SpaceOnly() const;
+    // APS5_PROFILE_DRAW only: for a read-only address build that is not SpaceOnly, prints what keeps
+    // it off the space (the address space when it changes, each distinct per-build region and kind,
+    // a few of each per 10 s window), and every 10 s how many such builds left the space for which
+    // first reason.
+    void TraceSpaceBlockers() const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
     bool SpaceHeld() const;

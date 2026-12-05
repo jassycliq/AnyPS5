@@ -3701,6 +3701,7 @@ void ShaderResources::noteReusable() {
     const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && guestMemory.SpaceOnly() && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && (LoopGuardEnabled() || loopGuardedProgram));
     // Taken whether or not the object turns out reusable: the lookups' records are this build's.
     captureValidation(spaceReusable);
+    if (drawBuild && usesBda && bdaReadOnly && !guestMemory.SpaceOnly()) guestMemory.TraceSpaceBlockers();
     reusable = false;
     perUseTextures = false;
     importsReconcilable = false;

@@ -7922,6 +7922,110 @@ bool GuestBufferMemory::SpaceOnly() const {
     return space != nullptr && lease.empty() && regions.empty() && space->sparseMirrors.empty() && space->copied.empty();
 }
 
+const char* GuestRangeCover(std::uint64_t begin, std::uint64_t end) {
+    if (end <= begin) return "neither";
+    {
+        auto& state = Imports();
+        std::unique_lock lock(state.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return "busy";
+        if (peekImport(state, begin, end) != nullptr) return "live import";
+        if (peekImport(state, begin, begin + 1) != nullptr || peekImport(state, end - 1, end) != nullptr) return "partly a live import";
+    }
+    auto& mirrors = Mirrors();
+    std::unique_lock lock(mirrors.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return "busy";
+    auto at = mirrors.entries.upper_bound(begin);
+    if (at != mirrors.entries.begin()) --at;
+    for (; at != mirrors.entries.end() && at->first < end; ++at) {
+        const auto& mirror = *at->second;
+        if (mirror.base + mirror.bytes <= begin) continue;
+        const bool whole = mirror.base <= begin && end <= mirror.base + mirror.bytes;
+        if (mirror.heap) return whole ? "heap mirror" : "partly a heap mirror";
+        if (whole) return "mirror";
+    }
+    return "neither";
+}
+
+void GuestBufferMemory::TraceSpaceBlockers() const {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile || space == nullptr) return;
+    // Detail lines are capped per 10 s window, and the window's dedupe set starts empty, so the
+    // ranges of the steady state print however busy startup was.
+    static std::mutex mutex;
+    static std::uint64_t lastSpace = 0;
+    static std::size_t spacesPrinted = 0;
+    static std::set<std::tuple<std::uint64_t, std::uint64_t, std::string_view>> seenRegions;
+    constexpr std::size_t SpacesPerWindow = 4;
+    constexpr std::size_t RegionsPerWindow = 6;
+    const auto regionKind = [](const Region& region) -> std::string_view {
+        if (region.mirror != nullptr) return "mirror";
+        if (region.direct != nullptr) return "import";
+        if (region.sparse) return "sparse copy";
+        if (region.hostBacked) return "copy of an imported allocation";
+        if (!region.snapshot.empty()) return "snapshot";
+        return region.buffer != nullptr ? "prepared buffer" : "copy";
+    };
+    // Why each build left the space, by the first SpaceOnly check it fails, over 10 s.
+    struct Reasons {
+        std::uint64_t builds = 0;
+        std::uint64_t lease = 0;
+        std::uint64_t ownRegions = 0;
+        std::uint64_t sparseMirrors = 0;
+        std::uint64_t spaceCopies = 0;
+        std::map<std::string_view, std::pair<std::uint64_t, std::uint64_t>> kinds;
+        std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+    };
+    static Reasons reasons;
+    std::lock_guard lock(mutex);
+    ++reasons.builds;
+    if (!lease.empty()) ++reasons.lease;
+    else if (!regions.empty()) ++reasons.ownRegions;
+    else if (!space->sparseMirrors.empty()) ++reasons.sparseMirrors;
+    else if (!space->copied.empty()) ++reasons.spaceCopies;
+    for (const auto& region : regions) {
+        auto& [count, bytes] = reasons.kinds[regionKind(region)];
+        ++count;
+        bytes += region.end - region.begin;
+    }
+    if (const auto now = std::chrono::steady_clock::now(); now - reasons.since >= std::chrono::seconds(10)) {
+        std::string kinds;
+        for (const auto& [kind, tally] : reasons.kinds) {
+            char part[96];
+            std::snprintf(part, sizeof(part), "%s%.*s %llu (%.1f MiB)", kinds.empty() ? "" : ", ", static_cast<int>(kind.size()), kind.data(), static_cast<unsigned long long>(tally.first), tally.second / 1048576.0);
+            kinds += part;
+        }
+        std::fprintf(stderr, "[space-blocker] 10 s: %llu read-only address builds off the shared space; first reason: held lease %llu, own build regions %llu, sparse mirrors %llu, space copies %llu; own build regions by kind: %s\n", static_cast<unsigned long long>(reasons.builds), static_cast<unsigned long long>(reasons.lease), static_cast<unsigned long long>(reasons.ownRegions), static_cast<unsigned long long>(reasons.sparseMirrors), static_cast<unsigned long long>(reasons.spaceCopies), kinds.empty() ? "none" : kinds.c_str());
+        reasons = Reasons{};
+        reasons.since = now;
+        seenRegions.clear();
+        spacesPrinted = 0;
+    }
+    if (space->serial != lastSpace && spacesPrinted < SpacesPerWindow) {
+        lastSpace = space->serial;
+        ++spacesPrinted;
+        std::uint64_t copiedBytes = 0;
+        std::size_t coveredNow = 0;
+        for (const auto& range : space->copied) {
+            copiedBytes += range.end - range.begin;
+            if (std::string_view(GuestRangeCover(range.begin, range.end)) == "live import") ++coveredNow;
+        }
+        std::string text;
+        for (std::size_t at = 0; at < space->copied.size() && at < 8; ++at) {
+            const auto& range = space->copied[at];
+            char line[128];
+            std::snprintf(line, sizeof(line), " 0x%llx+0x%llx%s (now: %s)", static_cast<unsigned long long>(range.begin), static_cast<unsigned long long>(range.end - range.begin), range.writable ? " w" : "", GuestRangeCover(range.begin, range.end));
+            text += line;
+        }
+        std::fprintf(stderr, "[space-blocker] space %llu: copied per build %zu ranges %.2f MiB (%zu now a live import), sparse mirrors %zu, base regions %zu, held lease %zu;%s\n", static_cast<unsigned long long>(space->serial), space->copied.size(), copiedBytes / 1048576.0, coveredNow, space->sparseMirrors.size(), space->base.size(), lease.size(), text.c_str());
+    }
+    for (const auto& region : regions) {
+        if (seenRegions.size() >= RegionsPerWindow) break;
+        const auto kind = regionKind(region);
+        if (!seenRegions.insert({region.begin, region.end - region.begin, kind}).second) continue;
+        std::fprintf(stderr, "[space-blocker] build region 0x%llx+0x%llx in space %llu: %.*s%s (now: %s)\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(region.end - region.begin), static_cast<unsigned long long>(space->serial), static_cast<int>(kind.size()), kind.data(), region.writable ? ", writable" : "", GuestRangeCover(region.begin, region.end));
+    }
+}
+
 bool GuestBufferMemory::SpaceHeld() const {
     GuestMemory::AssertGpuLockHeld("GuestBufferMemory::SpaceHeld");
     return space != nullptr;

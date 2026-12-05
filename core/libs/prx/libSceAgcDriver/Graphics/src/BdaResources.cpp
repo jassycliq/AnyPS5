@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
@@ -17,7 +18,9 @@
 #include <list>
 #include <mutex>
 #include <iomanip>
+#include <set>
 #include <span>
+#include <tuple>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -78,11 +81,42 @@ void classifyFirstEntry(TableCache& cache, std::uint64_t hash, const std::vector
     }
     const auto& now = ranges[at];
     const auto& before = first.ranges[at];
-    if (now.begin == before.begin && now.end == before.end && now.permissions == before.permissions) ++classes.heapDeviceOnly;
-    else if (at + 1 < ranges.size() && same(ranges[at + 1], before)) ++classes.heapInserted;
-    else if (at + 1 < first.ranges.size() && same(now, first.ranges[at + 1])) ++classes.heapRemoved;
-    else if (now.begin != before.begin || now.end != before.end) ++classes.heapBounds;
-    else ++classes.heapPermissions;
+    // The distinct ranges behind the two largest classes, by guest range and class, a few per class
+    // in each 10 s window (the window's set starts empty, so steady-state ranges print after a busy
+    // startup; the 10 s counts are in [bda-table]). The device addresses say whether the new table
+    // points at another buffer at the same guest bounds.
+    static std::set<std::tuple<std::uint64_t, std::uint64_t, bool>> traced;
+    static std::array<std::size_t, 2> printed{};
+    static auto window = std::chrono::steady_clock::now();
+    constexpr std::size_t PerWindow = 4;
+    if (const auto clock = std::chrono::steady_clock::now(); clock - window >= std::chrono::seconds(10)) {
+        traced.clear();
+        printed.fill(0);
+        window = clock;
+    }
+    const auto trace = [&](bool deviceOnly) {
+        auto& count = printed[deviceOnly ? 0 : 1];
+        if (count >= PerWindow || !traced.insert({now.begin, now.end - now.begin, deviceOnly}).second) return;
+        ++count;
+        if (deviceOnly) {
+            std::fprintf(stderr, "[bda-miss] device address only: 0x%llx+0x%llx device 0x%llx -> 0x%llx (guest range now: %s)\n", static_cast<unsigned long long>(now.begin), static_cast<unsigned long long>(now.end - now.begin), static_cast<unsigned long long>(before.deviceAddress), static_cast<unsigned long long>(now.deviceAddress), GuestRangeCover(now.begin, now.end));
+        } else {
+            std::fprintf(stderr, "[bda-miss] other bounds: 0x%llx+0x%llx device 0x%llx, was 0x%llx+0x%llx device 0x%llx (guest range now: %s)\n", static_cast<unsigned long long>(now.begin), static_cast<unsigned long long>(now.end - now.begin), static_cast<unsigned long long>(now.deviceAddress), static_cast<unsigned long long>(before.begin), static_cast<unsigned long long>(before.end - before.begin), static_cast<unsigned long long>(before.deviceAddress), GuestRangeCover(now.begin, now.end));
+        }
+    };
+    if (now.begin == before.begin && now.end == before.end && now.permissions == before.permissions) {
+        ++classes.heapDeviceOnly;
+        trace(true);
+    } else if (at + 1 < ranges.size() && same(ranges[at + 1], before)) {
+        ++classes.heapInserted;
+    } else if (at + 1 < first.ranges.size() && same(now, first.ranges[at + 1])) {
+        ++classes.heapRemoved;
+    } else if (now.begin != before.begin || now.end != before.end) {
+        ++classes.heapBounds;
+        trace(false);
+    } else {
+        ++classes.heapPermissions;
+    }
 }
 
 TableCache& Tables() {

@@ -3665,6 +3665,13 @@ struct AddressBuildTiming {
     double compareUs = 0;
     std::uint64_t blocksCompared = 0;
     std::uint64_t blocksCopied = 0;
+    // Parts of the above: a space patch attempt after an import change (inside lease), and the heap
+    // mirror refresh at the end of the build (inside mirror prepare) with the mirrors or heap runs
+    // it walked; rebuilt marks a build that missed the space and ran the full pass.
+    double patchUs = 0;
+    double heapRefreshUs = 0;
+    std::uint64_t heapsRefreshed = 0;
+    bool rebuilt = false;
 };
 
 AddressBuildTiming& ThreadAddressTiming() {
@@ -8067,6 +8074,48 @@ ImportHeatCounts ReportImportHeat() {
     return counts;
 }
 
+namespace {
+
+// APS5_SPACE_PATCH_PEEK=1: patching the address space after an import change (the imports epoch
+// moved) tests its heap and sparse mirrors against the imports that stand now, instead of an
+// import attempt per mirror (importsNow may evict idle imports, which moves the epoch again, and
+// pays a full import attempt for every mirror). A mirror that a standing import overlaps still
+// refuses the patch; budget room for a mirror is taken by the growth rebuild (promoteGrowth).
+bool spacePatchPeek() {
+    static const bool enabled = std::getenv("APS5_SPACE_PATCH_PEEK") != nullptr;
+    return enabled;
+}
+
+enum class PatchRefusal : std::size_t { Retry, Generation, DirectGone, MirrorImported, Count };
+
+// APS5_PROFILE_DRAW: space patch attempts and why each refused, printed as [space-patch] with the
+// [address] lines.
+struct SpacePatchStats {
+    std::atomic<std::uint64_t> attempts{0};
+    std::atomic<std::uint64_t> patched{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(PatchRefusal::Count)> refused{};
+    std::atomic<std::uint64_t> ns{0};
+    std::atomic<std::uint64_t> maxNs{0};
+};
+
+SpacePatchStats& SpacePatches() {
+    static SpacePatchStats stats;
+    return stats;
+}
+
+// Whether any standing import overlaps [begin, end).
+bool importOverlaps(const HostImports& state, std::uint64_t begin, std::uint64_t end) {
+    if (begin >= end) return false;
+    auto found = state.imports.lower_bound(begin);
+    if (found != state.imports.begin()) {
+        const auto& previous = std::prev(found)->second;
+        if (previous.base + previous.bytes > begin) return true;
+    }
+    return found != state.imports.end() && found->second.base < end;
+}
+
+}
+
 void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     auto& totals = AddressBuilds();
     auto& timing = ThreadAddressTiming();
@@ -8108,7 +8157,27 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     AgcDriver::ProfilePrint_nid_no_patch("[address] mirror publish (10 s): published %llu (%.1f MiB), skipped unchanged %llu, fallbacks %llu (%s), refreshes %llu%s\n", delta(publish.published, publishSeen.published), static_cast<double>(publish.bytes - publishSeen.bytes) / 1048576.0, delta(publish.skipped, publishSeen.skipped), delta(publish.fallbacks, publishSeen.fallbacks), fallbackReasons.empty() ? "none" : fallbackReasons.c_str(), delta(publish.refreshed, publishSeen.refreshed), StorageTexture::MirrorPublishEnabled() ? "" : " (off)");
     publishSeen = publish;
     const auto& slowest = totals.slowest;
-    AgcDriver::ProfilePrint_nid_no_patch("[address] slowest build (10 s): %.0f us: lease %.0f, imports pass %.0f, mirror prepare %.0f, compare %.0f (%llu blocks, %llu copied), snapshots %.0f\n", totals.slowestUs, slowest.leaseUs, slowest.importsUs, slowest.mirrorsUs, slowest.compareUs, static_cast<unsigned long long>(slowest.blocksCompared), static_cast<unsigned long long>(slowest.blocksCopied), totals.slowestSnapshotsUs);
+    AgcDriver::ProfilePrint_nid_no_patch("[address] slowest build (10 s): %.0f us: lease %.0f, imports pass %.0f, mirror prepare %.0f, compare %.0f (%llu blocks, %llu copied), snapshots %.0f; %s, space patch attempt %.0f (in lease), heap refresh %.0f over %llu mirrors or runs (in mirror prepare)\n", totals.slowestUs, slowest.leaseUs, slowest.importsUs, slowest.mirrorsUs, slowest.compareUs, static_cast<unsigned long long>(slowest.blocksCompared), static_cast<unsigned long long>(slowest.blocksCopied), totals.slowestSnapshotsUs, slowest.rebuilt ? "rebuilt" : "space served", slowest.patchUs, slowest.heapRefreshUs, static_cast<unsigned long long>(slowest.heapsRefreshed));
+    {
+        auto& patches = SpacePatches();
+        struct Seen {
+            std::uint64_t attempts = 0;
+            std::uint64_t patched = 0;
+            std::array<std::uint64_t, static_cast<std::size_t>(PatchRefusal::Count)> refused{};
+            std::uint64_t ns = 0;
+        };
+        static Seen patchSeen;
+        Seen now;
+        now.attempts = patches.attempts.load(std::memory_order_relaxed);
+        now.patched = patches.patched.load(std::memory_order_relaxed);
+        for (std::size_t reason = 0; reason < now.refused.size(); ++reason) now.refused[reason] = patches.refused[reason].load(std::memory_order_relaxed);
+        now.ns = patches.ns.load(std::memory_order_relaxed);
+        const auto maxNs = patches.maxNs.exchange(0, std::memory_order_relaxed);
+        const auto attempts = now.attempts - patchSeen.attempts;
+        const auto refused = [&](PatchRefusal reason) { return static_cast<unsigned long long>(now.refused[static_cast<std::size_t>(reason)] - patchSeen.refused[static_cast<std::size_t>(reason)]); };
+        if (attempts != 0) AgcDriver::ProfilePrint_nid_no_patch("[space-patch] (10 s) %llu attempts after an import change, %llu patched; refused: heap retry %llu, generation %llu, direct import gone %llu, mirror now imported %llu; %.2f ms avg, %.2f ms max (mirror check %s)\n", static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(now.patched - patchSeen.patched), refused(PatchRefusal::Retry), refused(PatchRefusal::Generation), refused(PatchRefusal::DirectGone), refused(PatchRefusal::MirrorImported), static_cast<double>(now.ns - patchSeen.ns) / 1e6 / static_cast<double>(attempts), static_cast<double>(maxNs) / 1e6, spacePatchPeek() ? "standing imports only" : "import attempt per mirror");
+        patchSeen = now;
+    }
     reportHeapRefreshes();
     if (table.timedTables != seen.timedTables) {
         const auto tables = static_cast<double>(table.timedTables - seen.timedTables);
@@ -8266,15 +8335,35 @@ void GuestBufferMemory::AcquireRegistered() {
         static const bool patchSpaces = std::getenv("APS5_NO_SPACE_PATCH") == nullptr;
         const auto patchedSpace = [&](HostImports& state, std::shared_ptr<const AddressSpace> old) -> std::shared_ptr<const AddressSpace> {
             if (!patchSpaces) return nullptr;
-            if (heapMirrorRetry.load(std::memory_order_relaxed) && !old->heapMirrors.empty()) return nullptr;
+            auto& patches = SpacePatches();
+            patches.attempts.fetch_add(1, std::memory_order_relaxed);
+            struct PatchTimer {
+                SpacePatchStats& patches;
+                AddressBuildTiming& timing;
+                bool profiled;
+                std::chrono::steady_clock::time_point start = profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                ~PatchTimer() {
+                    if (!profiled) return;
+                    const auto ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+                    timing.patchUs += static_cast<double>(ns) / 1000.0;
+                    patches.ns.fetch_add(ns, std::memory_order_relaxed);
+                    auto seen = patches.maxNs.load(std::memory_order_relaxed);
+                    while (ns > seen && !patches.maxNs.compare_exchange_weak(seen, ns, std::memory_order_relaxed)) {}
+                }
+            } const patchTimer{patches, timing, profile};
+            const auto refuse = [&](PatchRefusal reason) -> std::shared_ptr<const AddressSpace> {
+                patches.refused[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+                return nullptr;
+            };
+            if (heapMirrorRetry.load(std::memory_order_relaxed) && !old->heapMirrors.empty()) return refuse(PatchRefusal::Retry);
             if (importable) refreshImports(context, state, old->lease);
-            if (old->generation != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return nullptr;
+            if (old->generation != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return refuse(PatchRefusal::Generation);
             auto built = std::make_shared<AddressSpace>();
             built->base = old->base;
             for (auto& region : built->base) {
                 if (region.direct == nullptr) continue;
                 const auto* entry = peekImport(state, region.begin, region.end);
-                if (entry == nullptr) return nullptr;
+                if (entry == nullptr) return refuse(PatchRefusal::DirectGone);
                 region.direct = entry;
             }
             built->generation = old->generation;
@@ -8287,9 +8376,11 @@ void GuestBufferMemory::AcquireRegistered() {
             built->ranges.reserve(built->base.size());
             for (const auto& region : built->base) built->ranges.push_back(addressRange(region));
             planSpaceMirrors(*built);
-            const auto imported = [&](ImageMirror* mirror) { return importsNow(context, state, old->lease, mirror->base); };
-            if (std::any_of(built->heapMirrors.begin(), built->heapMirrors.end(), imported) || std::any_of(built->sparseMirrors.begin(), built->sparseMirrors.end(), imported)) return nullptr;
+            const bool peek = spacePatchPeek();
+            const auto imported = [&](ImageMirror* mirror) { return peek ? importOverlaps(state, mirror->base, mirror->base + std::max(mirror->bytes, mirror->reserved)) : importsNow(context, state, old->lease, mirror->base); };
+            if (std::any_of(built->heapMirrors.begin(), built->heapMirrors.end(), imported) || std::any_of(built->sparseMirrors.begin(), built->sparseMirrors.end(), imported)) return refuse(PatchRefusal::MirrorImported);
             for (std::size_t index = 0; index < built->heapRuns.size() && index < old->heapRuns.size(); ++index) built->verified[index].store(old->verified[index].load(std::memory_order_relaxed), std::memory_order_relaxed);
+            patches.patched.fetch_add(1, std::memory_order_relaxed);
             return built;
         };
         {
@@ -8369,6 +8460,7 @@ void GuestBufferMemory::AcquireRegistered() {
         }
     }
     if (space == nullptr) {
+        if (profile) timing.rebuilt = true;
         // Pending GPU results in these ranges are stored when Upload prepares each region.
         lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
         lap(timing.leaseUs, at);
@@ -8619,14 +8711,18 @@ void GuestBufferMemory::AcquireRegistered() {
         }
     }
     std::vector<std::pair<std::size_t, std::uint64_t>> checked;
+    const auto heapRefreshStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (served) {
         // Kept across the refresh, whose syncs may wait with the GPU mutex released
         // (APS5_UNLOCKED_REFRESH_SYNC).
         const auto pinned = space;
         checked = refreshSpaceHeapRuns(*space, blocks, HeapRefreshCaller::Build);
+        if (profile) timing.heapsRefreshed += space->heapRuns.size();
     } else {
         refreshHeapMirrors(heaps, blocks);
+        if (profile) timing.heapsRefreshed += heaps.size();
     }
+    if (profile) timing.heapRefreshUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - heapRefreshStart).count();
     lap(timing.mirrorsUs, at);
     const auto copiedBefore = Mirrors().blocksCopied;
     compareBlocks(blocks);

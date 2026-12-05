@@ -5289,6 +5289,14 @@ void mergeHeapRunRanges(HeapRunRanges& ranges) {
     ranges.resize(out);
 }
 
+// Heap run flags by the list that flagged the run (the first that overlaps it), in HeapRunSources
+// order: pending writes, the open batch's cover, storage image results, unit shadows, own queued
+// labels. For the [buffers] heap run flags line: which kind of pending result keeps runs flagged.
+std::array<std::atomic<std::uint64_t>, 5>& HeapRunFlagSources() {
+    static std::array<std::atomic<std::uint64_t>, 5> counts{};
+    return counts;
+}
+
 struct HeapRunSources {
     std::shared_ptr<const HeapRunRanges> writes;
     std::shared_ptr<const HeapRunRanges> recorded;
@@ -5334,7 +5342,10 @@ struct HeapRunSources {
             if (ranges == nullptr) continue;
             auto& at = cursor[list];
             while (at < ranges->size() && (*ranges)[at].second <= begin) ++at;
-            if (at < ranges->size() && (*ranges)[at].first < end) return true;
+            if (at < ranges->size() && (*ranges)[at].first < end) {
+                HeapRunFlagSources()[list].fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
         }
         return false;
     }
@@ -6458,6 +6469,8 @@ void reportMirrors() {
         const auto u = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space refresh memo (cumulative): heap refresh skipped on %llu hits (%llu runs revisited), refreshed on %llu (%s); armed after %llu refreshes (%llu with nothing to revisit), not armed after %llu (%s); armed memos revisit: recheck %llu unwatched + %llu changed, %llu flagged (%llu syncs found work), %llu bumped meanwhile\n", u(state.spaceMemoServed), u(state.spaceRevisitRuns), u(std::accumulate(state.spaceMemoMissed.begin(), state.spaceMemoMissed.end(), std::uint64_t{0})), missed.empty() ? "none" : missed.c_str(), u(state.spaceMemoArmed), u(state.spaceRevisitArmsEmpty), u(std::accumulate(state.spaceMemoUnarmed.begin(), state.spaceMemoUnarmed.end(), std::uint64_t{0})), unarmed.c_str(), u(state.spaceRevisitRecheckUnwatched), u(state.spaceRevisitRecheckChanged), u(state.spaceRevisitFlagged), u(state.spaceRevisitSyncsFound), u(state.spaceRevisitBumped));
         if (revisitPrune()) AgcDriver::ProfilePrint_nid_no_patch("[buffers] space revisit prune (cumulative): quiet-hit revisits kept %llu runs with work (flagged, changed or unwatched), pruned %llu found unchanged; %llu prunes skipped (memo re-armed meanwhile)\n", u(state.spaceRevisitKept), u(state.spaceRevisitPruned), u(state.spaceRevisitPruneStale));
+        const auto& flagSources = HeapRunFlagSources();
+        AgcDriver::ProfilePrint_nid_no_patch("[buffers] heap run flags by source (cumulative): pending writes %llu, open batch cover %llu, storage images %llu, unit shadows %llu, queued labels %llu\n", u(flagSources[0].load(std::memory_order_relaxed)), u(flagSources[1].load(std::memory_order_relaxed)), u(flagSources[2].load(std::memory_order_relaxed)), u(flagSources[3].load(std::memory_order_relaxed)), u(flagSources[4].load(std::memory_order_relaxed)));
         if (revisitReflag()) AgcDriver::ProfilePrint_nid_no_patch("[buffers] space revisit reflag (cumulative): runs flagged at arming, on quiet hits: %llu still flagged (synced), %llu flag cleared (refreshed unflagged)\n", u(state.spaceRevisitStillFlagged), u(state.spaceRevisitUnflagged));
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space mirror memo (cumulative): writable mirror ranges %llu served by the space check, %llu checked one by one; hits %llu quiet, missed (%s); armed after %llu hits (%llu with a revisit list of pending ranges), %llu left a prepared range pending; %llu pending ranges revisited on quiet hits\n", u(state.spaceMemoMirrorsServed), u(state.spaceMemoMirrorsChecked), u(state.spaceMirrorServedHits), mirrorMissed.c_str(), u(state.spaceMirrorArmed), u(state.spaceMirrorArmedRevisit), u(state.spaceMirrorLeftPending), u(state.spaceMirrorRevisited));
     }

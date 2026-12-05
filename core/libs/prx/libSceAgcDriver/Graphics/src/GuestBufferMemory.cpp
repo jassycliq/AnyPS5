@@ -3502,6 +3502,10 @@ struct ImageMirrors {
     std::uint64_t builds = 0;
     std::uint64_t heapRefills = 0;
     std::uint64_t heapUnwatched = 0;
+    // Unwatched writable heaps served by a compared mirror instead (APS5_COMPARE_UNWATCHED_HEAP_MIB):
+    // new ones after a heap mirror refused them, and builds that went straight to an existing one.
+    std::uint64_t comparedHeaps = 0;
+    std::uint64_t comparedHeapReuses = 0;
     std::uint64_t heapImported = 0;
     std::uint64_t heapImportedBytes = 0;
     std::uint64_t subranges = 0;
@@ -5615,7 +5619,7 @@ void reportMirrors() {
         }
         heapBytes = state.heapBytes;
     }
-    AgcDriver::ProfilePrint_nid_no_patch("[buffers] image mirrors: %zu ranges (%.1f MiB, %zu writable, %zu heap %.1f MiB), %llu address-based builds served, %llu descriptor sub-ranges bound, %llu sparse heaps bound, %llu rebuilds, %llu refreshes: %llu blocks compared, %llu copied, %llu refresh syncs (unchanged heap runs refreshed without one %llu; kept for an open-batch mirror span %llu, other pending writes %llu, no recorded write %llu, changed or unwatched %llu); heap refills %llu, unwatched heaps %llu, %llu heap mirrors evicted for budget, %llu heap mirrors released for imports (%.1f MiB)\n", count, bytes / 1048576.0, writable, heaps, heapBytes / 1048576.0, static_cast<unsigned long long>(state.builds), static_cast<unsigned long long>(state.subranges), static_cast<unsigned long long>(state.sparseBinds), static_cast<unsigned long long>(state.rebuilds), static_cast<unsigned long long>(state.refreshes), static_cast<unsigned long long>(state.blocksCompared), static_cast<unsigned long long>(state.blocksCopied), static_cast<unsigned long long>(state.syncs), static_cast<unsigned long long>(state.cleanSkips), static_cast<unsigned long long>(state.cleanOpen), static_cast<unsigned long long>(state.cleanOther), static_cast<unsigned long long>(state.cleanNone), static_cast<unsigned long long>(state.cleanDirty), static_cast<unsigned long long>(state.heapRefills), static_cast<unsigned long long>(state.heapUnwatched), static_cast<unsigned long long>(state.evictions), static_cast<unsigned long long>(state.heapImported), state.heapImportedBytes / 1048576.0);
+    AgcDriver::ProfilePrint_nid_no_patch("[buffers] image mirrors: %zu ranges (%.1f MiB, %zu writable, %zu heap %.1f MiB), %llu address-based builds served, %llu descriptor sub-ranges bound, %llu sparse heaps bound, %llu rebuilds, %llu refreshes: %llu blocks compared, %llu copied, %llu refresh syncs (unchanged heap runs refreshed without one %llu; kept for an open-batch mirror span %llu, other pending writes %llu, no recorded write %llu, changed or unwatched %llu); heap refills %llu, unwatched heaps %llu (compared instead: %llu new, %llu reused), %llu heap mirrors evicted for budget, %llu heap mirrors released for imports (%.1f MiB)\n", count, bytes / 1048576.0, writable, heaps, heapBytes / 1048576.0, static_cast<unsigned long long>(state.builds), static_cast<unsigned long long>(state.subranges), static_cast<unsigned long long>(state.sparseBinds), static_cast<unsigned long long>(state.rebuilds), static_cast<unsigned long long>(state.refreshes), static_cast<unsigned long long>(state.blocksCompared), static_cast<unsigned long long>(state.blocksCopied), static_cast<unsigned long long>(state.syncs), static_cast<unsigned long long>(state.cleanSkips), static_cast<unsigned long long>(state.cleanOpen), static_cast<unsigned long long>(state.cleanOther), static_cast<unsigned long long>(state.cleanNone), static_cast<unsigned long long>(state.cleanDirty), static_cast<unsigned long long>(state.heapRefills), static_cast<unsigned long long>(state.heapUnwatched), static_cast<unsigned long long>(state.comparedHeaps), static_cast<unsigned long long>(state.comparedHeapReuses), static_cast<unsigned long long>(state.evictions), static_cast<unsigned long long>(state.heapImported), state.heapImportedBytes / 1048576.0);
 #ifdef _WIN32
     auto& imports = Imports();
     std::lock_guard importsLock(imports.mutex);
@@ -7351,6 +7355,34 @@ bool GuestBufferMemory::EvictMirror(const std::shared_ptr<ImageMirror>& mirror) 
     return found;
 }
 
+namespace {
+
+// APS5_COMPARE_UNWATCHED_HEAP_MIB=N: a writable heap range of at most N MiB that the write watch
+// cannot walk (its pages are compared when shared, say) gets no heap mirror: refreshing one needs a
+// generation, and CollectWrites has none for it. Without a mirror an address space copies the range
+// into every build, which keeps every read-only address build off the shared space. Such a range is
+// served instead by a writable image mirror, which needs no generation: each build compares it with
+// guest memory (against its shadow, 64 KiB blocks) and copies only what changed, and GPU writes into
+// it reach guest memory by the shadow write-back. 0 or unset keeps the copies.
+std::uint64_t comparedHeapMaxBytes() {
+    static const std::uint64_t bytes = [] {
+        const char* value = std::getenv("APS5_COMPARE_UNWATCHED_HEAP_MIB");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) << 20u : std::uint64_t{0};
+    }();
+    return bytes;
+}
+
+// Whether a compared mirror already serves the whole range: a later build goes straight to it
+// instead of trying (and failing) a heap mirror first.
+bool comparedHeapHeld(const std::shared_ptr<const GuestAllocations::Range>& range) {
+    auto& state = Mirrors();
+    std::lock_guard lock(state.mutex);
+    const auto found = state.entries.find(range->address);
+    return found != state.entries.end() && !found->second->heap && !found->second->sparse && found->second->writable && found->second->reserved == range->bytes && sameRange(found->second->range, range);
+}
+
+}
+
 bool GuestBufferMemory::WasEvicted(std::uint64_t address) const {
     return std::find(evictedRanges.begin(), evictedRanges.end(), address) != evictedRanges.end();
 }
@@ -7631,7 +7663,25 @@ void GuestBufferMemory::AcquireRegistered() {
                 continue;
             }
             if (mirrorsEnabled() && !WasEvicted(range->address)) {
-                region.mirror = acquireMirror(context, range, blocks, range->releasable);
+                const bool comparable = range->releasable && range->HostWritable() && range->bytes <= comparedHeapMaxBytes();
+                if (comparable && comparedHeapHeld(range)) {
+                    region.mirror = acquireMirror(context, range, blocks, false);
+                    if (region.mirror != nullptr) {
+                        auto& state = Mirrors();
+                        std::lock_guard lock(state.mutex);
+                        ++state.comparedHeapReuses;
+                    }
+                } else {
+                    region.mirror = acquireMirror(context, range, blocks, range->releasable);
+                    if (region.mirror == nullptr && comparable) {
+                        region.mirror = acquireMirror(context, range, blocks, false);
+                        if (region.mirror != nullptr) {
+                            auto& state = Mirrors();
+                            std::lock_guard lock(state.mutex);
+                            ++state.comparedHeaps;
+                        }
+                    }
+                }
                 lap(timing.mirrorsUs, at);
                 if (region.mirror != nullptr) {
                     mirrored = true;

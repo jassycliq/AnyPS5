@@ -81,11 +81,20 @@ std::uint64_t Driver::queueEpochSince(std::uint32_t queue) {
     return slot < queueSinces().size() ? queueSinces()[slot].load(std::memory_order_acquire) : 0;
 }
 
+namespace {
+
+void noteEpochSince() {
+    const auto token = DrawPipeline::NextEpochToken();
+    DrawPipeline::NoteEpochSince(token, GuestMemory::CollectSince(), GuestMemory::LatestCollectEpoch());
+}
+
+}
+
 void Driver::bumpEpochSince(std::uint64_t EpochBumps::*counter, std::uint64_t since) {
     lastEpochBump() = std::chrono::steady_clock::now();
     GuestMemory::ShareCollectWalks(!Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoSharedCollectWalks));
     GuestMemory::BumpCollectEpochSince(since);
-    if (DrawPipeline::Active()) DrawPipeline::NoteEpochSince(DrawPipeline::EpochToken().fetch_add(1, std::memory_order_relaxed) + 1, GuestMemory::CollectSince());
+    if (DrawPipeline::Active()) noteEpochSince();
     publishQueueSince(epochQueue());
     ++(epochBumps().*counter);
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -107,7 +116,7 @@ void Driver::raiseEpochSince(std::uint64_t since) {
     const auto before = GuestMemory::CollectSince();
     GuestMemory::RaiseCollectSince(since);
     publishQueueSince(epochQueue());
-    if (GuestMemory::CollectSince() != before && DrawPipeline::Active() && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoSharedCollectWalks)) DrawPipeline::NoteEpochSince(DrawPipeline::EpochToken().fetch_add(1, std::memory_order_relaxed) + 1, GuestMemory::CollectSince());
+    if (GuestMemory::CollectSince() != before && DrawPipeline::Active() && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoSharedCollectWalks)) noteEpochSince();
 }
 
 void Driver::bumpWaitEpoch(std::uint64_t address, std::size_t bytes, std::uint64_t since) {

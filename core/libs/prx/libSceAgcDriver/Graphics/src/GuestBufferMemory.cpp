@@ -3587,8 +3587,9 @@ struct ImageMirrors {
     std::uint64_t comparedHeapReuses = 0;
     // Compared mirrors released when an import covered their range.
     std::uint64_t comparedReleased = 0;
-    // Space hits' writable mirror ranges: served by a compare made in the caller's collect epoch or
-    // a newer one (epochReusedNewer: by another thread's compare in a newer epoch), or compared
+    // Space hits' writable mirror ranges: served by a compare made in the caller's collect epoch, a
+    // newer one, or (on a draw committer) one at or after the queue epoch it follows
+    // (epochReusedNewer: by a compare from another epoch than the caller's own), or compared
     // (no compare since the caller's epoch began, a driver store since, or GPU writes pending in
     // the range).
     std::uint64_t epochReused = 0;
@@ -4769,6 +4770,9 @@ struct EpochCompare {
 
 struct EpochCompares {
     std::uint64_t epoch = 0;
+    // The oldest compare epoch that serves this thread: its own epoch, or the queue epoch a draw
+    // committer follows (GuestMemory::CollectNeedEpoch). Compares are still stamped with `epoch`.
+    std::uint64_t need = 0;
     std::uint64_t generation = 0;
     std::vector<EpochCompare> ranges;
 };
@@ -4782,6 +4786,8 @@ bool epochMemoable(const ImageMirror& mirror) {
 // stampEpochCompares once their blocks are compared.
 void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, EpochCompares& compares, const SpaceMark* mark) {
     compares.epoch = GuestMemory::CollectEpoch();
+    compares.need = compares.epoch != 0 ? GuestMemory::CollectNeedEpoch() : 0;
+    if (compares.need == 0 || compares.need > compares.epoch) compares.need = compares.epoch;
     compares.ranges.clear();
     if (compares.epoch == 0) {
         for (const auto index : space.writableMirrors) {
@@ -4805,11 +4811,11 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
         const auto& mirror = *region.mirror;
         if (!epochMemoable(mirror)) continue;
         const auto stamped = mirror.comparedEpoch.load(std::memory_order_acquire);
-        if (stamped < compares.epoch || mirror.comparedBegin != region.begin || mirror.comparedEnd != region.end) {
+        if (stamped < compares.need || mirror.comparedBegin != region.begin || mirror.comparedEnd != region.end) {
             ++newEpoch;
             continue;
         }
-        newer.push_back(stamped > compares.epoch ? 1 : 0);
+        newer.push_back(stamped != compares.epoch ? 1 : 0);
         ranges.emplace_back(region.begin, region.end);
         generations.push_back(mirror.comparedGeneration);
         candidates.push_back(at);
@@ -6558,7 +6564,7 @@ void reportMirrors() {
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space mirror memo (cumulative): writable mirror ranges %llu served by the space check, %llu checked one by one; hits %llu quiet, missed (%s); armed after %llu hits (%llu with a revisit list of pending ranges), %llu left a prepared range pending; %llu pending ranges revisited on quiet hits\n", u(state.spaceMemoMirrorsServed), u(state.spaceMemoMirrorsChecked), u(state.spaceMirrorServedHits), mirrorMissed.c_str(), u(state.spaceMirrorArmed), u(state.spaceMirrorArmedRevisit), u(state.spaceMirrorLeftPending), u(state.spaceMirrorRevisited));
     }
     if (unlockedRefreshSync() || state.cleanOpenSkipped != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] refresh waits (cumulative): %llu open-batch mirror spans skipped outside a pass or run; %llu residual refresh syncs waited unlocked %.0f ms, %llu still pending after two and synced locked\n", static_cast<unsigned long long>(state.cleanOpenSkipped), static_cast<unsigned long long>(state.unlockedSyncs), state.unlockedSyncMs, static_cast<unsigned long long>(state.lockedSyncs));
-    if (state.epochReused != 0 || state.epochCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] mirror epoch memo: %llu writable mirror ranges served by their epoch's compare (%llu by a newer epoch's), %llu compared (first in the epoch %llu, driver store since %llu, GPU writes pending %llu)\n", static_cast<unsigned long long>(state.epochReused), static_cast<unsigned long long>(state.epochReusedNewer), static_cast<unsigned long long>(state.epochCompared), static_cast<unsigned long long>(state.epochNewEpoch), static_cast<unsigned long long>(state.epochStored), static_cast<unsigned long long>(state.epochPending));
+    if (state.epochReused != 0 || state.epochCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] mirror epoch memo: %llu writable mirror ranges served by their epoch's compare (%llu by another epoch's), %llu compared (first in the epoch %llu, driver store since %llu, GPU writes pending %llu)\n", static_cast<unsigned long long>(state.epochReused), static_cast<unsigned long long>(state.epochReusedNewer), static_cast<unsigned long long>(state.epochCompared), static_cast<unsigned long long>(state.epochNewEpoch), static_cast<unsigned long long>(state.epochStored), static_cast<unsigned long long>(state.epochPending));
 #ifdef _WIN32
     auto& imports = Imports();
     std::lock_guard importsLock(imports.mutex);

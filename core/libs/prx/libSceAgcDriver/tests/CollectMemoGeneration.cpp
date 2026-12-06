@@ -438,6 +438,72 @@ void CheckEarlierWalkDoesNotAnswerLaterEpoch() {
     Require(found.load(), "a walk made before another thread's ordering point answered it and hid a store");
 }
 
+// A draw committer bumps its own epoch for every job and follows the queue epoch noted with the job
+// (FollowCollectEpoch): a walk the queue worker made after its ordering point answers the committer,
+// while the committer's own epoch stays its own and its next bump drops the floor.
+void CheckFollowerReusesQueueWalk() {
+    const auto address = Base + 110 * Block;
+    BumpCollectEpoch();
+    const auto queueEpoch = LatestCollectEpoch();
+    Require(CollectWrites(address, Block) != 0, "the queue worker's collect failed");
+    const auto hits = CollectMemoHits();
+    std::atomic<int> result{0};
+    std::thread committer([&] {
+        BumpCollectEpoch();
+        const auto own = CollectEpoch();
+        FollowCollectEpoch(queueEpoch);
+        const bool floored = CollectNeedEpoch() == queueEpoch && CollectEpoch() == own && own > queueEpoch;
+        auto before = OsWalks();
+        Require(CollectWrites(address, Block) != 0, "the committer's followed collect failed");
+        const bool reused = OsWalks() == before;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges{{address, Block}};
+        std::vector<std::size_t> incomplete;
+        before = OsWalks();
+        CollectWritesEach(ranges, incomplete);
+        const bool eachReused = incomplete.empty() && OsWalks() == before;
+        BumpCollectEpoch();
+        const bool cleared = CollectNeedEpoch() == CollectEpoch();
+        result.store(!floored ? 2 : !reused ? 3 : !eachReused ? 4 : !cleared ? 5 : 6);
+    });
+    committer.join();
+    Require(result.load() != 2, "FollowCollectEpoch did not lower the committer's need below its own epoch");
+    Require(result.load() != 3, "a walk the queue made after its ordering point did not answer a committer following it");
+    Require(result.load() != 4, "CollectWritesEach walked again for a committer following the queue epoch");
+    Require(result.load() != 5, "the committer's next bump kept the followed floor");
+    Require(result.load() == 6 && CollectMemoHits() > hits, "the followed collects were not counted as memo hits");
+    std::atomic<bool> walkedAlone{false};
+    std::thread unfollowed([&] {
+        BumpCollectEpoch();
+        const auto before = OsWalks();
+        Require(CollectWrites(address, Block) != 0, "the unfollowed collect failed");
+        walkedAlone.store(OsWalks() > before);
+    });
+    unfollowed.join();
+    Require(walkedAlone.load(), "a thread that follows no queue epoch reused a walk from before its own bump");
+}
+
+// The floor never reaches below the followed epoch: a walk made before the queue's ordering point
+// does not answer a committer following it, so a store made before that point is found.
+void CheckFollowerWalksPastEarlierWalk() {
+    const auto address = Base + 112 * Block + 2 * Page;
+    BumpCollectEpoch();
+    Require(CollectWrites(address, Page) != 0, "the earlier collect failed");
+    const auto observed = TrackerGeneration();
+    Store(address);
+    BumpCollectEpoch();
+    const auto queueEpoch = LatestCollectEpoch();
+    std::atomic<bool> found{false};
+    std::thread committer([&] {
+        BumpCollectEpoch();
+        FollowCollectEpoch(queueEpoch);
+        const auto before = OsWalks();
+        Require(CollectWrites(address, Page) != 0, "the committer's collect failed");
+        found.store(OsWalks() > before && !UnchangedSince(address & ~(Page - 1), Page, observed));
+    });
+    committer.join();
+    Require(found.load(), "a walk made before the followed ordering point answered the committer and hid a store");
+}
+
 void CheckHitDuringWalkReturnsStable() {
     BumpCollectEpoch();
     Require(CollectWrites(Base + 50 * Block, Block) != 0, "the block was not collected");
@@ -762,6 +828,8 @@ int main(int argc, char** argv) {
         CheckRunsAreWalkedOnce();
         CheckLaterThreadReusesWalk();
         CheckEarlierWalkDoesNotAnswerLaterEpoch();
+        CheckFollowerReusesQueueWalk();
+        CheckFollowerWalksPastEarlierWalk();
         CheckHitDuringWalkReturnsStable();
         CheckNoHitBeforePublication(1);
         CheckNoHitBeforePublication(2);

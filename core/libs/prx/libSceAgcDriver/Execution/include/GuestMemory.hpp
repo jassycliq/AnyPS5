@@ -177,7 +177,20 @@ bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::
 // A thread that never bumps (the presenter, game threads inside the flush hook) gets a fresh epoch
 // for every collect: nothing is reused without an ordering point. APS5_PACKET_EPOCH=1 makes the
 // workers bump before every packet as before. CollectEpochBumps counts the bumps ([guestmem] line).
+// A thread that does a queue's work after that queue's ordering point (a draw committer or finisher)
+// bumps its own epoch and then calls FollowCollectEpoch with the newest epoch any thread had bumped
+// when the queue's ordering point was noted (LatestCollectEpoch, read after the note's token was
+// taken): every walk started at or after that epoch started after the ordering point, so it answers
+// the thread's collects as it would the worker's. The thread's own epoch stays unique and keeps
+// keying its private memos; the floor only lowers what the shared walk record must reach, and the
+// thread's next bump or adoption clears it. CollectNeedEpoch is that lowered epoch (or the thread's
+// own epoch, 0 without one), for callers that keep their own per-epoch records. CollectMemoHits
+// counts collects answered without a walk.
 void BumpCollectEpoch();
+void FollowCollectEpoch(std::uint64_t epoch);
+std::uint64_t LatestCollectEpoch();
+std::uint64_t CollectNeedEpoch();
+std::uint64_t CollectMemoHits();
 void BumpCollectEpochSince(std::uint64_t since);
 void RaiseCollectSince(std::uint64_t since);
 void ShareCollectWalks(bool share);

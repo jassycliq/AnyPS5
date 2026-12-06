@@ -56,7 +56,8 @@ public:
     static ActiveFlag Active() { return {}; }
     static std::atomic<std::uint64_t>& EpochToken();
     static void FollowEpoch(std::uint64_t token);
-    static void NoteEpochSince(std::uint64_t token, std::uint64_t since);
+    static void NoteEpochSince(std::uint64_t token, std::uint64_t since, std::uint64_t epoch);
+    static std::uint64_t NextEpochToken();
     static unsigned Committers();
 
     void Enqueue(Commit commit, std::vector<Range> writes, std::uint64_t labelAddress = 0, std::vector<std::byte> labelBytes = {}, std::vector<Range> reads = {}, bool draw = false);

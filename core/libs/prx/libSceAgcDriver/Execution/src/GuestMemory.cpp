@@ -2232,12 +2232,23 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
 
 std::atomic<std::uint64_t> nextCollectEpoch{1};
 struct CollectEpochSlot {};
+// The oldest epoch whose walks may answer this thread's collects, when that is older than its own
+// epoch: set by FollowCollectEpoch on a thread that does a queue's work after that queue's ordering
+// point, cleared by the thread's next bump or adoption. 0 means the thread's own epoch.
+struct CollectNeedSlot {};
 std::atomic<std::uint64_t> lastBumpedEpoch{0};
 std::atomic<void (*)(int)> observationHook{nullptr};
 
 std::uint64_t currentCollectEpoch() {
     if (const auto epoch = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get(); epoch != 0) return epoch;
     return nextCollectEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+// The epoch a shared walk must have started at or after to answer a collect of this thread at epoch:
+// the followed floor when one is set below the thread's own epoch, otherwise the epoch itself.
+std::uint64_t observationEpoch(std::uint64_t epoch) {
+    const auto floor = HostThreadSlot<std::uint64_t, CollectNeedSlot>::Get();
+    return floor != 0 && floor < epoch ? floor : epoch;
 }
 
 bool collectMemoEnabled() {
@@ -2469,7 +2480,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     const auto epoch = currentCollectEpoch();
     const bool shared = memoized && collectMemoEnabled() && HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get() != 0;
     const auto since = shared && sharedCollectWalks.load(std::memory_order_relaxed) ? HostThreadSlot<std::uint64_t, CollectSinceSlot>::Get() : 0;
-    if (shared && tracker.observedSince(first, stop, epoch, since, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix())) {
+    if (shared && tracker.observedSince(first, stop, observationEpoch(epoch), since, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix())) {
         collectMemoHits.fetch_add(1, std::memory_order_relaxed);
         return {Status::Complete, tracker.stable.load(std::memory_order_acquire)};
     }
@@ -2489,7 +2500,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     bool hitByTime = false;
     if (!shared) runs.push_back({first, stop, false});
     else {
-        const auto need = std::max(epoch, tracker.observationFloor.load(std::memory_order_relaxed));
+        const auto need = std::max(observationEpoch(epoch), tracker.observationFloor.load(std::memory_order_relaxed));
         const auto timeNeed = since != 0 ? std::max(since, tracker.observationTimeFloor.load(std::memory_order_relaxed)) : 0;
         const auto lastBlock = tracker.blockOf(stop - 1);
         const auto addRun = [&](std::uint64_t from, std::uint64_t to) {
@@ -2579,6 +2590,7 @@ void runCollectPrefetch() {
         }
         seen.clear();
         HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(lastBumpedEpoch.load(std::memory_order_acquire));
+        HostThreadSlot<std::uint64_t, CollectNeedSlot>::Set(0);
         HostThreadSlot<std::uint64_t, CollectSinceSlot>::Set(SteadyNanoseconds());
         for (const auto& [first, stop] : pending) {
             if (prefetch.bumps.load(std::memory_order_acquire) != bump) break;
@@ -2628,7 +2640,7 @@ void CollectWritesEach(std::span<const std::pair<std::uint64_t, std::uint64_t>> 
         if (shared && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address) {
             const auto first = address & ~(page - 1);
             const auto stop = (address + bytes + page - 1) & ~(page - 1);
-            if (stop > first && tracker.observedSince(first, stop, epoch, since, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix())) {
+            if (stop > first && tracker.observedSince(first, stop, observationEpoch(epoch), since, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix())) {
                 ++hits;
                 continue;
             }
@@ -2823,6 +2835,7 @@ void BumpCollectEpoch() {
     HostThreadSlot<std::uint64_t, CollectSinceSlot>::Set(SteadyNanoseconds());
     const auto epoch = nextCollectEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
     HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(epoch);
+    HostThreadSlot<std::uint64_t, CollectNeedSlot>::Set(0);
     auto last = lastBumpedEpoch.load(std::memory_order_relaxed);
     while (last < epoch && !lastBumpedEpoch.compare_exchange_weak(last, epoch, std::memory_order_release, std::memory_order_relaxed)) {}
     collectEpochBumps.fetch_add(1, std::memory_order_relaxed);
@@ -2839,7 +2852,30 @@ std::uint64_t UnwatchSerial() {
 
 void AdoptLatestCollectEpoch() {
     const auto latest = lastBumpedEpoch.load(std::memory_order_acquire);
-    if (latest > HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get()) HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(latest);
+    if (latest > HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get()) {
+        HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(latest);
+        HostThreadSlot<std::uint64_t, CollectNeedSlot>::Set(0);
+    }
+}
+
+std::uint64_t LatestCollectEpoch() {
+    return lastBumpedEpoch.load(std::memory_order_acquire);
+}
+
+void FollowCollectEpoch(std::uint64_t epoch) {
+    if (!collectMemoEnabled()) return;
+    const auto own = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get();
+    HostThreadSlot<std::uint64_t, CollectNeedSlot>::Set(own != 0 && epoch != 0 && epoch < own ? epoch : 0);
+}
+
+std::uint64_t CollectNeedEpoch() {
+    if (!collectMemoEnabled()) return 0;
+    const auto own = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get();
+    return own != 0 ? observationEpoch(own) : 0;
+}
+
+std::uint64_t CollectMemoHits() {
+    return collectMemoHits.load(std::memory_order_relaxed);
 }
 
 std::uint64_t CollectEpochBumps() {

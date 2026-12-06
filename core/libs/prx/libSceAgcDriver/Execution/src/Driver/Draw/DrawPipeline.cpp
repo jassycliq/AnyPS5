@@ -444,6 +444,7 @@ namespace {
 struct EpochSince {
     std::atomic<std::uint64_t> token{0};
     std::atomic<std::uint64_t> since{0};
+    std::atomic<std::uint64_t> epoch{0};
 };
 
 std::array<EpochSince, 4096>& epochSinces() {
@@ -453,11 +454,18 @@ std::array<EpochSince, 4096>& epochSinces() {
 
 }
 
-void DrawPipeline::NoteEpochSince(std::uint64_t token, std::uint64_t since) {
+void DrawPipeline::NoteEpochSince(std::uint64_t token, std::uint64_t since, std::uint64_t epoch) {
     auto& slot = epochSinces()[token % epochSinces().size()];
     slot.token.store(0, std::memory_order_relaxed);
     slot.since.store(since, std::memory_order_relaxed);
+    slot.epoch.store(epoch, std::memory_order_relaxed);
     slot.token.store(token, std::memory_order_release);
+}
+
+std::uint64_t DrawPipeline::NextEpochToken() {
+    // acq_rel: a token taken after another thread's token sees that thread's collect-epoch bump, so
+    // the LatestCollectEpoch read after it is at least every epoch bumped before the earlier token.
+    return EpochToken().fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 void DrawPipeline::FollowEpoch(std::uint64_t token) {
@@ -467,7 +475,14 @@ void DrawPipeline::FollowEpoch(std::uint64_t token) {
     const auto& slot = epochSinces()[token % epochSinces().size()];
     const bool noted = slot.token.load(std::memory_order_acquire) == token;
     const auto since = slot.since.load(std::memory_order_relaxed);
-    GuestMemory::BumpCollectEpochSince(noted && slot.token.load(std::memory_order_acquire) == token ? since : 0);
+    const auto epoch = slot.epoch.load(std::memory_order_relaxed);
+    // Seqlock check: the fence keeps the field loads above from moving past the second token load.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const bool intact = noted && slot.token.load(std::memory_order_relaxed) == token;
+    GuestMemory::BumpCollectEpochSince(intact ? since : 0);
+    // The job was queued after the noted ordering point: walks started at or after the epoch noted
+    // with it answer this thread's collects, as they answer the worker's.
+    if (intact && epoch != 0) GuestMemory::FollowCollectEpoch(epoch);
 }
 
 unsigned DrawPipeline::Committers() {

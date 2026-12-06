@@ -373,6 +373,12 @@ struct MirrorStats {
     // the images are already published into the run's mirrors at their current version.
     std::uint64_t heapRunImageFlags = 0;
     std::uint64_t heapRunImagesHeld = 0;
+    // Space hits' writable (non-heap) mirror ranges served by a compare made in the caller's collect
+    // epoch or a newer one, those served by a newer epoch's, and those compared because no compare
+    // was made since the caller's epoch began.
+    std::uint64_t epochReused = 0;
+    std::uint64_t epochReusedNewer = 0;
+    std::uint64_t epochNewEpoch = 0;
 };
 MirrorStats MirrorCounters();
 struct AddressStoreStats {

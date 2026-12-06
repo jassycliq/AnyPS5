@@ -132,9 +132,10 @@ struct ImageMirror {
     // A writable heap range the write watch could not walk, served by comparison instead
     // (APS5_COMPARE_UNWATCHED_HEAP_MIB).
     bool compared = false;
-    // The last compare a space hit made of this writable mirror (APS5_MIRROR_EPOCH_MEMO): the calling
-    // thread's collect epoch, the tracker generation read before its preparation, and the range.
-    // Written and read under the device lock, the epoch last.
+    // The newest compare a space hit made of this writable mirror (see prepareSpaceMirrors): the
+    // calling thread's collect epoch, the tracker generation read before its preparation, and the
+    // range. Written and read under the device lock, the epoch last; a compare made in an older
+    // epoch than the one recorded leaves the record as it is.
     std::atomic<std::uint64_t> comparedEpoch{0};
     std::uint64_t comparedGeneration = 0;
     std::uint64_t comparedBegin = 0;
@@ -3586,10 +3587,12 @@ struct ImageMirrors {
     std::uint64_t comparedHeapReuses = 0;
     // Compared mirrors released when an import covered their range.
     std::uint64_t comparedReleased = 0;
-    // Space hits' writable mirror ranges under APS5_MIRROR_EPOCH_MEMO: served by the compare made
-    // earlier in the same collect epoch, or compared (first in this epoch, a driver store since,
-    // or GPU writes pending in the range).
+    // Space hits' writable mirror ranges: served by a compare made in the caller's collect epoch or
+    // a newer one (epochReusedNewer: by another thread's compare in a newer epoch), or compared
+    // (no compare since the caller's epoch began, a driver store since, or GPU writes pending in
+    // the range).
     std::uint64_t epochReused = 0;
+    std::uint64_t epochReusedNewer = 0;
     std::uint64_t epochCompared = 0;
     std::uint64_t epochNewEpoch = 0;
     std::uint64_t epochStored = 0;
@@ -4571,20 +4574,21 @@ void refreshMirror(ImageMirror& mirror, std::uint64_t address, std::uint64_t byt
     compareBlocks(blocks);
 }
 
-// APS5_MIRROR_EPOCH_MEMO=1: a space hit prepares and compares each writable (non-heap) mirror range at
-// most once per collect epoch of the calling thread (see GuestMemory::BumpCollectEpoch), as
-// CollectWrites walks a block at most once per epoch. A guest CPU write landing after that compare is
-// taken by the first build of the next epoch, which starts at the queue's next ordering point (a
-// submission, a WAIT_REG_MEM the CPU may have satisfied, a drain): the order hardware gives a CPU write
-// racing GPU work. What can change the range inside the epoch is compared again: a driver store (a
-// write-back, a flushed GPU result, a label; every one is stamped, DriverStoredOverEach), and GPU
-// writes still pending in the range (recorded work writing it, a queued label, a storage image result
-// waiting to be stored), whose preparation must run before the range is read. A thread without an
-// epoch of its own (CollectEpoch 0) and APS5_NO_COLLECT_MEMO=1 compare every time.
-bool mirrorEpochMemo() {
-    static const bool enabled = std::getenv("APS5_MIRROR_EPOCH_MEMO") != nullptr;
-    return enabled;
-}
+// A space hit prepares and compares each writable (non-heap) mirror range at most once per collect
+// epoch (see GuestMemory::BumpCollectEpoch), as CollectWrites walks a block at most once per epoch.
+// These ranges are image sections the write watch cannot cover, so a compare is the only way to see
+// a guest CPU store in them. A store landing after that compare is taken by the first build of the
+// next epoch, which starts at the queue's next ordering point (a submission, a WAIT_REG_MEM the CPU
+// may have satisfied, a drain): the order hardware gives a CPU write racing GPU work. Epochs are
+// numbered from one global counter, so the bump that began a newer epoch came after the bump that
+// began the caller's: a compare made in a newer epoch, on any queue worker, saw every store the
+// caller's epoch must see and serves it too. Without that, workers in different epochs took turns
+// recomparing every range. What can change the range inside the epoch is compared again: a driver
+// store (a write-back, a flushed GPU result, a label; every one is stamped, DriverStoredOverEach),
+// and GPU writes still pending in the range (recorded work writing it, a queued label, a storage
+// image result waiting to be stored), whose preparation must run before the range is read. A
+// thread without an epoch of its own (CollectEpoch 0) and APS5_NO_COLLECT_MEMO=1 compare every
+// time.
 
 // APS5_SPACE_REFRESH_MEMO=1: a space hit skips what the last one proved has nothing to do, in one
 // check per space instead of one per heap run or writable mirror. The heap runs: the last full
@@ -4777,7 +4781,7 @@ bool epochMemoable(const ImageMirror& mirror) {
 // the epoch memo serves; `compares` gets the memoable ranges compared now, stamped by
 // stampEpochCompares once their blocks are compared.
 void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, EpochCompares& compares, const SpaceMark* mark) {
-    compares.epoch = mirrorEpochMemo() ? GuestMemory::CollectEpoch() : 0;
+    compares.epoch = GuestMemory::CollectEpoch();
     compares.ranges.clear();
     if (compares.epoch == 0) {
         for (const auto index : space.writableMirrors) {
@@ -4794,14 +4798,18 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
     std::uint64_t stored = 0;
     std::uint64_t pending = 0;
     std::uint64_t reused = 0;
+    std::uint64_t reusedNewer = 0;
+    std::vector<std::uint8_t> newer;
     for (std::size_t at = 0; at < space.writableMirrors.size(); ++at) {
         const auto& region = space.base[space.writableMirrors[at]];
         const auto& mirror = *region.mirror;
         if (!epochMemoable(mirror)) continue;
-        if (mirror.comparedEpoch.load(std::memory_order_acquire) != compares.epoch || mirror.comparedBegin != region.begin || mirror.comparedEnd != region.end) {
+        const auto stamped = mirror.comparedEpoch.load(std::memory_order_acquire);
+        if (stamped < compares.epoch || mirror.comparedBegin != region.begin || mirror.comparedEnd != region.end) {
             ++newEpoch;
             continue;
         }
+        newer.push_back(stamped > compares.epoch ? 1 : 0);
         ranges.emplace_back(region.begin, region.end);
         generations.push_back(mirror.comparedGeneration);
         candidates.push_back(at);
@@ -4835,6 +4843,7 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
             if (quiet && !revisit) {
                 served[candidates[candidate]] = 1;
                 ++reused;
+                reusedNewer += newer[candidate];
                 ++memoServed;
                 continue;
             }
@@ -4847,6 +4856,7 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
             }
             served[candidates[candidate]] = 1;
             ++reused;
+            reusedNewer += newer[candidate];
         }
     }
     // Read before any preparation: a store made while the ranges are prepared or compared is newer, so
@@ -4929,6 +4939,7 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
     if (armedRevisit && armedMirrors) ++state.spaceMirrorArmedRevisit;
     state.spaceMirrorRevisited += revisited;
     state.epochReused += reused;
+    state.epochReusedNewer += reusedNewer;
     state.epochCompared += newEpoch + stored + pending;
     state.epochNewEpoch += newEpoch;
     state.epochStored += stored;
@@ -4936,9 +4947,11 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
 }
 
 // After the blocks gathered by prepareSpaceMirrors were compared: the ranges compared in this epoch.
+// A record from a newer epoch (another worker's) is kept: it serves this epoch too.
 void stampEpochCompares(const EpochCompares& compares) {
     if (compares.epoch == 0) return;
     for (const auto& entry : compares.ranges) {
+        if (entry.mirror->comparedEpoch.load(std::memory_order_acquire) > compares.epoch) continue;
         entry.mirror->comparedGeneration = compares.generation;
         entry.mirror->comparedBegin = entry.begin;
         entry.mirror->comparedEnd = entry.end;
@@ -6545,7 +6558,7 @@ void reportMirrors() {
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space mirror memo (cumulative): writable mirror ranges %llu served by the space check, %llu checked one by one; hits %llu quiet, missed (%s); armed after %llu hits (%llu with a revisit list of pending ranges), %llu left a prepared range pending; %llu pending ranges revisited on quiet hits\n", u(state.spaceMemoMirrorsServed), u(state.spaceMemoMirrorsChecked), u(state.spaceMirrorServedHits), mirrorMissed.c_str(), u(state.spaceMirrorArmed), u(state.spaceMirrorArmedRevisit), u(state.spaceMirrorLeftPending), u(state.spaceMirrorRevisited));
     }
     if (unlockedRefreshSync() || state.cleanOpenSkipped != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] refresh waits (cumulative): %llu open-batch mirror spans skipped outside a pass or run; %llu residual refresh syncs waited unlocked %.0f ms, %llu still pending after two and synced locked\n", static_cast<unsigned long long>(state.cleanOpenSkipped), static_cast<unsigned long long>(state.unlockedSyncs), state.unlockedSyncMs, static_cast<unsigned long long>(state.lockedSyncs));
-    if (state.epochReused != 0 || state.epochCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] mirror epoch memo: %llu writable mirror ranges served by their epoch's compare, %llu compared (first in the epoch %llu, driver store since %llu, GPU writes pending %llu)\n", static_cast<unsigned long long>(state.epochReused), static_cast<unsigned long long>(state.epochCompared), static_cast<unsigned long long>(state.epochNewEpoch), static_cast<unsigned long long>(state.epochStored), static_cast<unsigned long long>(state.epochPending));
+    if (state.epochReused != 0 || state.epochCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] mirror epoch memo: %llu writable mirror ranges served by their epoch's compare (%llu by a newer epoch's), %llu compared (first in the epoch %llu, driver store since %llu, GPU writes pending %llu)\n", static_cast<unsigned long long>(state.epochReused), static_cast<unsigned long long>(state.epochReusedNewer), static_cast<unsigned long long>(state.epochCompared), static_cast<unsigned long long>(state.epochNewEpoch), static_cast<unsigned long long>(state.epochStored), static_cast<unsigned long long>(state.epochPending));
 #ifdef _WIN32
     auto& imports = Imports();
     std::lock_guard importsLock(imports.mutex);
@@ -6913,6 +6926,9 @@ MirrorStats MirrorCounters() {
     stats.heapRunWatchRaces = state.heapRunWatchRaces;
     stats.heapRunImageFlags = HeapRunFlagSources()[2].load(std::memory_order_relaxed);
     stats.heapRunImagesHeld = HeapRunImageFlagsServed().load(std::memory_order_relaxed);
+    stats.epochReused = state.epochReused;
+    stats.epochReusedNewer = state.epochReusedNewer;
+    stats.epochNewEpoch = state.epochNewEpoch;
     for (const auto& [base, mirror] : state.entries) {
         stats.heapMirrors += mirror->heap ? 1 : 0;
         stats.rangeMirrors += mirror->heap ? 0 : 1;
@@ -9455,8 +9471,8 @@ bool GuestBufferMemory::RetakeSpace() {
     if (reuse) {
         noteEpochMirrors(true, *space);
     } else {
-        // As a build's space hit: the epoch memo (APS5_MIRROR_EPOCH_MEMO) and the space memo
-        // (APS5_SPACE_REFRESH_MEMO) serve what they can; with both off every range is prepared.
+        // As a build's space hit: the epoch memo and the space memo (APS5_SPACE_REFRESH_MEMO) serve
+        // what they can.
         const auto memoMark = spaceRefreshMemo() ? takeSpaceMark() : SpaceMark{};
         prepareSpaceMirrors(*space, blocks, epochCompares, memoMark.epoch != 0 ? &memoMark : nullptr);
         if (epochMirrors()) noteEpochMirrors(false, *space);

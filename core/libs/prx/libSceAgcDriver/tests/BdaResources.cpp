@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -28,6 +30,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -4682,6 +4685,75 @@ void spaceCommittedPagesTests(const Context& context, const BdaTestAccess& acces
     releaseSparse(block, reserved);
 }
 
+// The writable sections of a registered image are compared, not write-watched, at most once per
+// collect epoch. Epochs come from one global counter, so a compare one queue worker made in a newer
+// epoch serves a worker still in an older one, and a newer epoch still sees a CPU store.
+void epochOrderedMirrorTests(const Context& context, const BdaTestAccess& access) {
+    if (!AddressSpaceCounters().enabled || std::getenv("APS5_NO_COLLECT_MEMO") != nullptr) return;
+    const auto* image = testImageBase(WritableImageBytes.data());
+    const auto registerImage = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsRegisterImage_nid_postfix(mutation, image);
+        else GuestAllocations::GuestAllocationsUnregisterImage_nid_postfix(mutation, image);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    registerImage(true);
+    const auto address = reinterpret_cast<std::uintptr_t>(WritableImageBytes.data());
+    const auto build = [&](std::uint8_t expected, const std::string& step) {
+        const auto before = AddressSpaceCounters().hits;
+        GuestBufferMemory leased(context);
+        leased.AcquireRegistered();
+        leased.AddReadable(address, 64);
+        leased.Upload(true);
+        std::uint32_t adjustment = 0;
+        const auto view = leased.Descriptor(address, 64, adjustment);
+        const auto data = access.bytes(view.buffer);
+        Require(view.offset + adjustment < data.size() && data[view.offset + adjustment] == std::byte{expected}, "a writable image range was served with stale bytes: " + step);
+        leased.WriteBack();
+        return AddressSpaceCounters().hits == before + 1;
+    };
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    build(0x5c, "first build");
+    const auto first = MirrorCounters();
+    const bool firstHit = build(0x5c, "first hit");
+    const auto compared = MirrorCounters();
+    if (!firstHit || compared.epochNewEpoch == first.epochNewEpoch) {
+        registerImage(false);
+        ClearImageMirrors(context.device);
+        std::cout << "skipped: the image's writable pages have no compared mirror in the cached address space here (imported or copied instead)\n";
+        return;
+    }
+    Require(build(0x5c, "second hit in the same epoch"), "the unchanged registry did not hit the cached address space");
+    const auto same = MirrorCounters();
+    Require(same.epochNewEpoch == compared.epochNewEpoch && same.epochReused > compared.epochReused, "a writable image range was compared twice in one collect epoch");
+    std::exception_ptr workerFailure;
+    std::thread worker([&] {
+        try {
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            Require(build(0x5c, "hit on a worker in a newer epoch"), "the worker's build did not hit the cached address space");
+        } catch (...) {
+            workerFailure = std::current_exception();
+        }
+    });
+    worker.join();
+    if (workerFailure) std::rethrow_exception(workerFailure);
+    const auto newer = MirrorCounters();
+    Require(newer.epochNewEpoch > same.epochNewEpoch, "a worker in a newer collect epoch did not compare the writable image range");
+    Require(build(0x5c, "hit back in the older epoch"), "the build back in the older epoch did not hit the cached address space");
+    const auto older = MirrorCounters();
+    Require(older.epochNewEpoch == newer.epochNewEpoch && older.epochReusedNewer > newer.epochReusedNewer, "a compare made in a newer collect epoch did not serve a build still in an older one");
+    WritableImageBytes[0] = 0x6d;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const bool storeHit = build(0x6d, "a CPU store before a new epoch");
+    WritableImageBytes[0] = 0x5c;
+    Require(storeHit, "the build after the CPU store did not hit the cached address space");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    build(0x5c, "the store undone");
+    registerImage(false);
+    ClearImageMirrors(context.device);
+    std::cout << "a writable image range is compared once per collect epoch, a newer epoch's compare serves an older one, and a newer epoch sees a CPU store\n";
+}
+
 bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& access) {
     constexpr std::size_t unit = 65536;
     constexpr std::size_t copied = 3 * unit;
@@ -6132,6 +6204,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     stridedOverhangTests(context, access);
     sparseHeapTests(context, access);
     spaceCommittedPagesTests(context, access);
+    epochOrderedMirrorTests(context, access);
     hostWriteWatchExclusionTests();
     sparseHeapMirrorTests(context, access);
     sparseJoinedHeapMirrorTests(context, access);

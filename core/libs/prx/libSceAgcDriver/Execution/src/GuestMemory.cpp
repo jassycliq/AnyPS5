@@ -141,7 +141,10 @@ constexpr std::uint64_t SpanGapBytes = std::uint64_t{1} << 20;
 struct WriteIndex {
     AgcDriver::Mutex mutex;
     std::atomic<std::uint64_t> live{0};
-    std::unordered_map<std::uint64_t, std::vector<WriteSubscription*>> byBlock;
+    // Ordered by block, so a bump visits only the subscribed blocks inside its range: one search for
+    // the range's first subscribed block, then the subscribed blocks in order (a bump over gigabytes
+    // that overlaps no subscription costs one search, not a lookup per 64 KiB block).
+    std::map<std::uint64_t, std::vector<WriteSubscription*>> byBlock;
     std::atomic<std::uint64_t> subscriptions{0};
     std::atomic<std::uint64_t> blocks{0};
     std::atomic<std::uint64_t> bumps{0};
@@ -208,16 +211,10 @@ void bumpIndex(std::uint64_t address, std::uint64_t bytes, WriteBumpSource sourc
                 ++bumped;
             }
         };
-        if (last - first >= index.byBlock.size()) {
+        ++lookups;
+        for (auto found = index.byBlock.lower_bound(first); found != index.byBlock.end() && found->first <= last; ++found) {
             ++lookups;
-            for (const auto& [block, subscribers] : index.byBlock) {
-                if (block >= first && block <= last) visit(block, subscribers);
-            }
-        } else {
-            for (auto block = first; block <= last; ++block) {
-                ++lookups;
-                if (const auto found = index.byBlock.find(block); found != index.byBlock.end()) visit(block, found->second);
-            }
+            visit(found->first, found->second);
         }
     }
     index.lookups.fetch_add(lookups, std::memory_order_relaxed);

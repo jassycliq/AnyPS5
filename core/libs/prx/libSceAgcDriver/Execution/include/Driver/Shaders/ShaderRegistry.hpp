@@ -341,8 +341,8 @@ std::shared_ptr<const RegisteredShaderState> DecodeRegistration(const ShaderSnap
 // registering it would give, at a host code address. Throws on a malformed image.
 ShaderSnapshot SnapshotOfShaderImage(std::span<const std::byte> image);
 // The translation requests registering a shader prepares, planned without the title: the base
-// request and its second variant. The requests view the snapshot, which the caller keeps, and the
-// plan `owner` holds. With no requests, `refusal` says why registration would prepare nothing and
+// request and its second variant. The requests view a copy of the snapshot and the plan, both held
+// by `owner`, so they stay valid while `owner` lives. With no requests, `refusal` says why registration would prepare nothing and
 // `deferred` whether registration would defer it to the shader's first use.
 struct RegistrationRequests {
     std::shared_ptr<const void> owner;

@@ -2134,9 +2134,17 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(const ShaderSnapshot& snap
 
 }
 
-RegistrationRequests PlanRegistrationRequests(const ShaderSnapshot& snapshot, const VulkanDevice& device) {
+RegistrationRequests PlanRegistrationRequests(const ShaderSnapshot& source, const VulkanDevice& device) {
     RegistrationRequests planned;
     try {
+        // The requests point into the snapshot's code, header and the plan's user data, so plan from
+        // a copy that the owner keeps with the plan, whatever happens to the caller's snapshot.
+        struct Kept {
+            ShaderSnapshot snapshot;
+            std::shared_ptr<RegisteredPreparation> plan;
+        };
+        auto kept = std::make_shared<Kept>(Kept{source, nullptr});
+        const auto& snapshot = kept->snapshot;
         if (snapshot.registeredState == nullptr) {
             planned.refusal = "no registered state";
             return planned;
@@ -2147,7 +2155,8 @@ RegistrationRequests PlanRegistrationRequests(const ShaderSnapshot& snapshot, co
         state.userConfig = snapshot.registeredState->userConfig.Expand();
         bool deferred = false;
         std::string refusal;
-        std::shared_ptr<RegisteredPreparation> plan = PlanRegistered(snapshot, device, state, true, &deferred, &refusal);
+        auto& plan = kept->plan;
+        plan = PlanRegistered(snapshot, device, state, true, &deferred, &refusal);
         if (plan == nullptr || !plan->request.has_value()) {
             planned.deferred = deferred;
             planned.refusal = refusal.empty() ? "nothing to prepare" : refusal;
@@ -2156,7 +2165,7 @@ RegistrationRequests PlanRegistrationRequests(const ShaderSnapshot& snapshot, co
         auto request = *plan->request;
         planned.requests.push_back(request);
         if (NextRegisteredVariant(request)) planned.requests.push_back(request);
-        planned.owner = std::move(plan);
+        planned.owner = std::move(kept);
     } catch (const std::exception& error) {
         planned.requests.clear();
         planned.refusal = error.what();

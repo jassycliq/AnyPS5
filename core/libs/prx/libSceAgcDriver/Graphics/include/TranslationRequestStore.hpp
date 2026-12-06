@@ -66,6 +66,8 @@ enum class Origin : std::uint8_t {
     Recorded = 1,
     ImportedKey = 2,
     ImportedManifest = 3,
+    // Planned from a stored shader image as its registration would plan it, at a host address.
+    ImportedImage = 4,
 };
 
 enum RequestFlag : std::uint8_t {

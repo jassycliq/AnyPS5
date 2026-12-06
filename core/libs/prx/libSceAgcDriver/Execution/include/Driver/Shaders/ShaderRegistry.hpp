@@ -340,6 +340,17 @@ std::shared_ptr<const RegisteredShaderState> DecodeRegistration(const ShaderSnap
 // sceAgcCreateShader places a binary, so the snapshot and its registered state are the ones
 // registering it would give, at a host code address. Throws on a malformed image.
 ShaderSnapshot SnapshotOfShaderImage(std::span<const std::byte> image);
+// The translation requests registering a shader prepares, planned without the title: the base
+// request and its second variant. The requests view the snapshot, which the caller keeps, and the
+// plan `owner` holds. With no requests, `refusal` says why registration would prepare nothing and
+// `deferred` whether registration would defer it to the shader's first use.
+struct RegistrationRequests {
+    std::shared_ptr<const void> owner;
+    std::vector<ShaderRecompiler::RecompileRequest> requests;
+    std::string refusal;
+    bool deferred = false;
+};
+RegistrationRequests PlanRegistrationRequests(const ShaderSnapshot& snapshot, const VulkanDevice& device);
 std::uint64_t NullPixelProgramAddress();
 ShaderSnapshot PrepareNullPixelProgram(const VulkanDevice& device);
 std::uint64_t DepthCopyPixelProgramAddress(bool multisampled);

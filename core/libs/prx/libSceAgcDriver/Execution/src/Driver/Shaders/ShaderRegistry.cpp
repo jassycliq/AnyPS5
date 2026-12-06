@@ -1942,8 +1942,16 @@ struct RegisteredPreparation {
 bool RegistrationPrepareWithinMemoryBudget();
 void LogRegistrationPrepareDeferred();
 
-std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration, bool* deferred = nullptr) {
-    if (registration && std::getenv("APS5_LAZY_SHADER_PREPARE") == nullptr && !RegistrationPrepareWithinMemoryBudget()) {
+// Plans the preparation a registration (or a later use, when `registration` is false) makes of a
+// shader. `deferred` set means a registration defers what it cannot plan to the shader's first use.
+// `offlineRefusal` set means the plan is made away from the title, for a shader image: the title's
+// memory budget is not consulted, nothing is logged, and why nothing was planned is written there.
+std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration, bool* deferred = nullptr, std::string* offlineRefusal = nullptr) {
+    const auto refuse = [&](const char* reason) {
+        if (offlineRefusal != nullptr) *offlineRefusal = reason;
+        return std::unique_ptr<RegisteredPreparation>{};
+    };
+    if (registration && offlineRefusal == nullptr && std::getenv("APS5_LAZY_SHADER_PREPARE") == nullptr && !RegistrationPrepareWithinMemoryBudget()) {
         if (deferred != nullptr) *deferred = true;
         LogRegistrationPrepareDeferred();
         return {};
@@ -1959,20 +1967,20 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
     case 1: stage = Stage::Fragment; programRegister = 0x008; resourceRegister = 0x00b; break;
     case 2: stage = Stage::Vertex; programRegister = 0x0c8; resourceRegister = 0x08b; firstUser = 8; break;
     case 4: stage = Stage::Mesh; programRegister = 0x0c8; resourceRegister = 0x08b; break;
-    case 3: case 5: case 8: return {};
+    case 3: case 5: case 8: return refuse("its type is prepared with the stage it pairs with");
     case 6: stage = Stage::Mesh; programRegister = 0x088; resourceRegister = 0x08b; break;
     case 7: stage = Stage::TessellationControl; programRegister = 0x108; resourceRegister = 0x10b; break;
     default:
         if (registration) {
-            APS5_LOG_ERR("Shader 0x%llx has unsupported registered shader type %u; it is not prepared at registration", static_cast<unsigned long long>(snapshot.codeAddress), static_cast<unsigned>(snapshot.type));
-            return nullptr;
+            if (offlineRefusal == nullptr) APS5_LOG_ERR("Shader 0x%llx has unsupported registered shader type %u; it is not prepared at registration", static_cast<unsigned long long>(snapshot.codeAddress), static_cast<unsigned>(snapshot.type));
+            return refuse("unsupported shader type");
         }
         throw std::runtime_error("AGC driver: unsupported registered shader type " + std::to_string(snapshot.type));
     }
     const auto defer = [&](const char* reason) {
-        APS5_LOG_ERR("Shader 0x%llx could not be prepared at registration (%s); preparing it when it is used", static_cast<unsigned long long>(snapshot.codeAddress), reason);
+        if (offlineRefusal == nullptr) APS5_LOG_ERR("Shader 0x%llx could not be prepared at registration (%s); preparing it when it is used", static_cast<unsigned long long>(snapshot.codeAddress), reason);
         *deferred = true;
-        return std::unique_ptr<RegisteredPreparation>{};
+        return refuse(reason);
     };
     if (deferred != nullptr && (!state.shader.contains(programRegister) || !state.shader.contains(programRegister + 1))) return defer("its program address is not in the shader registers");
     const auto high = RegisterValue(state.shader, programRegister + 1);
@@ -2005,16 +2013,16 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
         compute = Graphics::DecodeComputeStageInfo(state.shader, snapshot.header);
         if (header.specials == nullptr) {
             if (deferred != nullptr) return defer("its header has no specials to give its wave size");
-            return {};
+            return refuse("its header has no specials to give its wave size");
         }
         const auto special = ReadHeaderArray(snapshot, header.specials, 1).front();
         wave = (special.dispatch_modifier & 0x8000u) != 0 ? 32u : 64u;
     } else if (stage == Stage::Fragment) {
         const auto count = RegisterValue(state.context, 0x1b6) & 0x3fu;
-        if (registration && count != 0) return nullptr;
+        if (registration && count != 0) return refuse("its interpolants are decided by its draw");
         pixel = Graphics::DecodePixelStageInfo(state.context, {});
         const auto& capabilities = device.Target().supportedCapabilities;
-        if (pixel->stencilRefExportEnable && std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == capabilities.end()) return nullptr;
+        if (pixel->stencilRefExportEnable && std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == capabilities.end()) return refuse("the device cannot export stencil");
         wave = pixel->wave32 ? 32u : 64u;
     } else {
         const auto routing = RegisterValue(state.context, 0x2d5);
@@ -2024,10 +2032,10 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
         });
         if (registration && stage == Stage::Vertex && (((routing & 0x02002024u) == 0x2000u && ProgramUsesWorkgroup(snapshot, codeOffset)) || unroutedBarrier)) {
             if (unroutedBarrier && deferred != nullptr) return defer("its s_barrier depends on draw routing");
-            return nullptr;
+            return refuse("its workgroup use is decided by its draw");
         }
         if ((routing & 0x20u) != 0 || stage == Stage::Mesh || (routing & 4u) != 0 || ((routing >> 3u) & 3u) == 1u) {
-            if (registration) return {};
+            if (registration) return refuse("its stage is decided by its draw routing");
             auto stageState = state;
             stageState.context[0x1b6] = 0;
             const auto stages = Graphics::DecodeShaderStages(stageState);
@@ -2080,6 +2088,20 @@ void PrebuildStageLibrary(const std::shared_ptr<VulkanDevice>& device, const Gra
     }, program);
 }
 
+// Turns a registration's request into the second variant registration prepares: a compute program
+// for partial workgroups, a pixel program without push constants. False when there is none.
+bool NextRegisteredVariant(ShaderRecompiler::RecompileRequest& request) {
+    if (request.context.compute) {
+        request.context.compute->partialThreads = {1, 1, 1};
+        return true;
+    }
+    if (request.context.pixel) {
+        request.layout.pushConstantSizeBytes = 0;
+        return true;
+    }
+    return false;
+}
+
 std::vector<PreparedShaders::Entry> PrepareRegistered(RegisteredPreparation& plan) {
     auto& request = *plan.request;
     std::vector<PreparedShaders::Entry> entries;
@@ -2096,13 +2118,7 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(RegisteredPreparation& pla
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }
     }
-    if (request.context.compute) {
-        request.context.compute->partialThreads = {1, 1, 1};
-        append();
-    } else if (request.context.pixel) {
-        request.layout.pushConstantSizeBytes = 0;
-        append();
-    }
+    if (NextRegisteredVariant(request)) append();
     if (plan.registration) {
         for (const auto& entry : entries) {
             if (entry.handle != nullptr) ShaderRecompiler::ReleaseUndrawnResourcePlan(*entry.handle);
@@ -2115,6 +2131,40 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(const ShaderSnapshot& snap
     const auto plan = PlanRegistered(snapshot, device, state, registration, deferred);
     return plan != nullptr ? PrepareRegistered(*plan) : std::vector<PreparedShaders::Entry>{};
 }
+
+}
+
+RegistrationRequests PlanRegistrationRequests(const ShaderSnapshot& snapshot, const VulkanDevice& device) {
+    RegistrationRequests planned;
+    try {
+        if (snapshot.registeredState == nullptr) {
+            planned.refusal = "no registered state";
+            return planned;
+        }
+        QueueState state{};
+        state.shader = snapshot.registeredState->shader.Expand();
+        state.context = snapshot.registeredState->context.Expand();
+        state.userConfig = snapshot.registeredState->userConfig.Expand();
+        bool deferred = false;
+        std::string refusal;
+        std::shared_ptr<RegisteredPreparation> plan = PlanRegistered(snapshot, device, state, true, &deferred, &refusal);
+        if (plan == nullptr || !plan->request.has_value()) {
+            planned.deferred = deferred;
+            planned.refusal = refusal.empty() ? "nothing to prepare" : refusal;
+            return planned;
+        }
+        auto request = *plan->request;
+        planned.requests.push_back(request);
+        if (NextRegisteredVariant(request)) planned.requests.push_back(request);
+        planned.owner = std::move(plan);
+    } catch (const std::exception& error) {
+        planned.requests.clear();
+        planned.refusal = error.what();
+    }
+    return planned;
+}
+
+namespace {
 
 PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock) {
     auto& prepared = *snapshot.prepared;

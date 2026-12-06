@@ -4,14 +4,24 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TranslationRecorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TranslationRequestStore.hpp"
+#include "ShaderDiskCache.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <random>
+#include <set>
 #include <iostream>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -19,6 +29,8 @@
 namespace {
 
 using AgcDriver::DriverDetail::ShaderSnapshot;
+namespace Store = AgcDriver::Graphics::TranslationStore;
+namespace Recorder = AgcDriver::TranslationRecorder;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -174,6 +186,74 @@ void SnapshotMatchesRegistration() {
     Require(state.context == registered->registeredState->context && state.userConfig == registered->registeredState->userConfig, "the image's context or user config registers differ from the registered shader's");
 }
 
+// Registers the synthetic compute header with translations recorded into `store`.
+int RecordRegistration(const std::filesystem::path& store) {
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    Recorder::StartForTest(store);
+    auto placed = StoredCompute();
+    static_cast<void>(RegisterPlaced(placed));
+    AgcDriver::DriverDetail::AwaitRegistrationPreparation();
+    ShaderRecompiler::ShaderDiskCache::Flush();
+    Recorder::Flush();
+    const auto totals = Recorder::Totals();
+    Require(totals.roundTripRefusals == 0u && totals.errors == 0u, "the registration's translations were not recorded");
+    AgcDriverShutdown_nid_postfix();
+    return 0;
+}
+
+std::set<Store::RequestId> IdsOf(const AgcDriver::DriverDetail::RegistrationRequests& planned) {
+    std::set<Store::RequestId> ids;
+    for (const auto& request : planned.requests) {
+        std::vector<std::byte> key;
+        ShaderRecompiler::ShaderDiskCache::BuildKey(request, ShaderRecompiler::HostSubgroupSizeOf(request), key);
+        ids.insert(Store::RequestIdOf(key));
+    }
+    return ids;
+}
+
+// Plans the image's registration without the title: its requests must be the ones the
+// registration recorded, and translating them must hit the entries the registration stored for
+// its own code address.
+int CheckImageRequests(const std::filesystem::path& store) {
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    const auto image = AgcDriver::DriverDetail::SnapshotOfShaderImage(ImageBytes(StoredCompute()));
+    const auto planned = AgcDriver::DriverDetail::PlanRegistrationRequests(image, *device);
+    Require(planned.refusal.empty() && planned.requests.size() == 2u && planned.owner != nullptr, ("the image's registration was not planned: " + planned.refusal).c_str());
+    Require(planned.requests.front().context.compute.has_value() && planned.requests.back().context.compute->partialThreads == std::array<std::uint32_t, 3>{1, 1, 1}, "the image's second request is not the partial-workgroup variant");
+    const auto ids = IdsOf(planned);
+    std::set<Store::RequestId> recorded;
+    for (const auto& record : Store::Read(store, Store::ReadMode::Full).requests) {
+        // The registration also prepares the driver's null pixel program; only compute is the image's.
+        if (record.origin == Store::Origin::Recorded && record.stage == static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Compute)) recorded.insert(record.id);
+    }
+    Require(ids.size() == 2u && ids == recorded, "the image's request ids are not the ids its registration recorded");
+
+    Recorder::StartForTest(store);
+    for (const auto& request : planned.requests) static_cast<void>(ShaderRecompiler::PrepareShader(request));
+    Recorder::Flush();
+    const auto contents = Store::Read(store, Store::ReadMode::Full);
+    for (const auto& id : ids) {
+        Require(std::ranges::any_of(contents.seen, [&](const Store::SeenRecord& seen) { return seen.id == id && seen.hit; }), "an image request missed the entry its registration stored at another code address");
+    }
+    std::cout << "image requests match the recorded registration and hit its entries\n";
+    return 0;
+}
+
+void SetEnvironment(const char* name, const std::string& value) {
+#ifdef _WIN32
+    Require(_putenv_s(name, value.c_str()) == 0, "cannot set a test environment variable");
+#else
+    Require(setenv(name, value.c_str(), 1) == 0, "cannot set a test environment variable");
+#endif
+}
+
+int RunSelf(const char* self, const char* mode, const std::filesystem::path& store) {
+    const std::string command = "\"\"" + std::string(self) + "\" " + mode + " \"" + store.string() + "\"\"";
+    return std::system(command.c_str());
+}
+
 void MalformedImagesRefused() {
     const auto stored = StoredCompute();
     ExpectFailure([&] {
@@ -210,12 +290,22 @@ void MalformedImagesRefused() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--register") return RecordRegistration(argv[2]);
+        if (argc == 3 && std::string_view(argv[1]) == "--image") return CheckImageRequests(argv[2]);
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
         SnapshotMatchesRegistration();
         MalformedImagesRefused();
         AgcDriverShutdown_nid_postfix();
+        const auto directory = std::filesystem::temp_directory_path() / ("aps5-shader-image-" + std::to_string(std::random_device{}()));
+        std::filesystem::remove_all(directory);
+        SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+        SetEnvironment("ANYPS5_SHADER_CACHE_DIR", directory.string());
+        const auto store = directory / std::string(Store::FileName);
+        Require(RunSelf(argv[0], "--register", store) == 0, "the registering process failed");
+        Require(RunSelf(argv[0], "--image", store) == 0, "the image process failed");
+        std::filesystem::remove_all(directory);
         std::cout << "shader image import checked\n";
         return 0;
     } catch (const std::exception& error) {

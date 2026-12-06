@@ -3598,6 +3598,16 @@ struct ImageMirrors {
     std::uint64_t epochNewEpoch = 0;
     std::uint64_t epochStored = 0;
     std::uint64_t epochPending = 0;
+    // A sample of the GPU-writes-pending misses (one in EpochPendingSample per thread), by what was
+    // pending over the range: only an address-based build's store reach, a written V#'s note, a
+    // label, a queued driver store, a storage image with results pending, anything else (a worker's
+    // queued label). With the noted range's bytes (written V# or reach) against the mirror range's,
+    // and how often each mirror range was hit.
+    std::array<std::uint64_t, 6> epochPendingBy{};
+    std::uint64_t epochPendingNoted = 0;
+    std::uint64_t epochPendingNotedBytes = 0;
+    std::uint64_t epochPendingRangeBytes = 0;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> epochPendingRanges;
     std::uint64_t heapImported = 0;
     std::uint64_t heapImportedBytes = 0;
     std::uint64_t subranges = 0;
@@ -3607,9 +3617,8 @@ struct ImageMirrors {
     std::uint64_t blocksCompared = 0;
     std::uint64_t blocksCopied = 0;
     // blocksCompared and blocksCopied by the kind of mirror range: writable (non-heap) ranges, heap
-    // blocks written since the mirror's generation, unwatched heaps (every block), sparse heaps.
-    // By mirror kind: writable, heap written since a generation, compared heap, heap the write
-    // walk could not answer, sparse.
+    // blocks written since the mirror's generation, compared heaps (APS5_COMPARE_UNWATCHED_HEAP_MIB),
+    // heaps the write walk could not answer (every block), sparse heaps.
     std::array<std::uint64_t, 5> blocksComparedBy{};
     std::array<std::uint64_t, 5> blocksCopiedBy{};
     // Refreshes that had to wait for recorded work writing the range.
@@ -4802,6 +4811,41 @@ bool epochMemoable(const ImageMirror& mirror) {
 // A space hit's writable mirrors: each range is prepared and its blocks appended, except the ranges
 // the epoch memo serves; `compares` gets the memoable ranges compared now, stamped by
 // stampEpochCompares once their blocks are compared.
+constexpr std::uint64_t EpochPendingSample = 8;
+constexpr std::size_t EpochPendingRangeLimit = 4096;
+
+struct EpochPendingCauses {
+    std::array<std::uint64_t, 6> by{};
+    std::uint64_t noted = 0;
+    std::uint64_t notedBytes = 0;
+    std::uint64_t rangeBytes = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+
+    // What made a sampled writable mirror range miss its epoch compare as pending.
+    void sample(const Recorder* recorder, std::uint64_t begin, std::uint64_t end) {
+        thread_local std::uint64_t seen = 0;
+        if (++seen % EpochPendingSample != 0) return;
+        const auto bytes = static_cast<std::size_t>(end - begin);
+        std::size_t cause = 5;
+        if (recorder != nullptr) {
+            if (const auto info = recorder->DescribePendingWrite(begin, bytes, true)) {
+                cause = info->reachOnly ? 0 : 1;
+                ++noted;
+                notedBytes += info->reachOnly ? info->reachBytes : info->rangeEnd - info->rangeBegin;
+            } else if (recorder->PendingLabelIn(begin, bytes)) {
+                cause = 2;
+            } else if (recorder->QueuedStoreOverlaps(begin, bytes)) {
+                cause = 3;
+            }
+        }
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, end}}};
+        if (cause == 5 && StorageTexture::AnyPendingOverlaps(range)) cause = 4;
+        ++by[cause];
+        rangeBytes += end - begin;
+        ranges.emplace_back(begin, end);
+    }
+};
+
 void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, EpochCompares& compares, const SpaceMark* mark) {
     compares.epoch = GuestMemory::CollectEpoch();
     compares.need = compares.epoch != 0 ? GuestMemory::CollectNeedEpoch() : 0;
@@ -4854,6 +4898,7 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
         if (quiet) revisitAt = arm->revisit;
     }
     std::uint64_t revisited = 0;
+    EpochPendingCauses pendingCauses;
     if (!ranges.empty()) {
         std::vector<std::uint8_t> driver(ranges.size(), 1);
         GuestMemory::DriverStoredOverEach(ranges, generations, driver);
@@ -4876,6 +4921,7 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, end}}};
             if ((recorder != nullptr && recorder->GuestWritesPendingIn(begin, static_cast<std::size_t>(end - begin))) || StorageTexture::AnyPendingOverlaps(range)) {
                 ++pending;
+                pendingCauses.sample(recorder, begin, end);
                 continue;
             }
             served[candidates[candidate]] = 1;
@@ -4968,6 +5014,14 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
     state.epochNewEpoch += newEpoch;
     state.epochStored += stored;
     state.epochPending += pending;
+    for (std::size_t cause = 0; cause < pendingCauses.by.size(); ++cause) state.epochPendingBy[cause] += pendingCauses.by[cause];
+    state.epochPendingNoted += pendingCauses.noted;
+    state.epochPendingNotedBytes += pendingCauses.notedBytes;
+    state.epochPendingRangeBytes += pendingCauses.rangeBytes;
+    for (const auto& range : pendingCauses.ranges) {
+        if (const auto found = state.epochPendingRanges.find(range); found != state.epochPendingRanges.end()) ++found->second;
+        else if (state.epochPendingRanges.size() < EpochPendingRangeLimit) state.epochPendingRanges.emplace(range, 1);
+    }
 }
 
 // After the blocks gathered by prepareSpaceMirrors were compared: the ranges compared in this epoch.
@@ -6584,6 +6638,20 @@ void reportMirrors() {
     if (unlockedRefreshSync() || state.cleanOpenSkipped != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] refresh waits (cumulative): %llu open-batch mirror spans skipped outside a pass or run; %llu residual refresh syncs waited unlocked %.0f ms, %llu still pending after two and synced locked\n", static_cast<unsigned long long>(state.cleanOpenSkipped), static_cast<unsigned long long>(state.unlockedSyncs), state.unlockedSyncMs, static_cast<unsigned long long>(state.lockedSyncs));
     if (state.blocksCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] block compares by mirror kind (cumulative): writable %llu (%llu copied), heap written since generation %llu (%llu copied), compared heap %llu (%llu copied), heap unanswered by the write walk %llu (%llu copied), sparse %llu (%llu copied)\n", static_cast<unsigned long long>(state.blocksComparedBy[0]), static_cast<unsigned long long>(state.blocksCopiedBy[0]), static_cast<unsigned long long>(state.blocksComparedBy[1]), static_cast<unsigned long long>(state.blocksCopiedBy[1]), static_cast<unsigned long long>(state.blocksComparedBy[2]), static_cast<unsigned long long>(state.blocksCopiedBy[2]), static_cast<unsigned long long>(state.blocksComparedBy[3]), static_cast<unsigned long long>(state.blocksCopiedBy[3]), static_cast<unsigned long long>(state.blocksComparedBy[4]), static_cast<unsigned long long>(state.blocksCopiedBy[4]));
     if (state.epochReused != 0 || state.epochCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] mirror epoch memo: %llu writable mirror ranges served by their epoch's compare (%llu by another epoch's), %llu compared (first in the epoch %llu, driver store since %llu, GPU writes pending %llu)\n", static_cast<unsigned long long>(state.epochReused), static_cast<unsigned long long>(state.epochReusedNewer), static_cast<unsigned long long>(state.epochCompared), static_cast<unsigned long long>(state.epochNewEpoch), static_cast<unsigned long long>(state.epochStored), static_cast<unsigned long long>(state.epochPending));
+    if (const auto sampled = std::accumulate(state.epochPendingBy.begin(), state.epochPendingBy.end(), std::uint64_t{0}); sampled != 0) {
+        std::vector<std::pair<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>> hit;
+        for (const auto& [range, count] : state.epochPendingRanges) hit.emplace_back(count, range);
+        const auto shown = std::min<std::size_t>(hit.size(), 4);
+        std::partial_sort(hit.begin(), hit.begin() + static_cast<std::ptrdiff_t>(shown), hit.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+        std::string most;
+        for (std::size_t at = 0; at < shown; ++at) {
+            char text[96];
+            std::snprintf(text, sizeof(text), "%s0x%llx+0x%llx x%llu", at == 0 ? "" : ", ", static_cast<unsigned long long>(hit[at].second.first), static_cast<unsigned long long>(hit[at].second.second - hit[at].second.first), static_cast<unsigned long long>(hit[at].first));
+            most += text;
+        }
+        const auto kib = [](std::uint64_t bytes, std::uint64_t count) { return count == 0 ? 0.0 : static_cast<double>(bytes) / static_cast<double>(count) / 1024.0; };
+        AgcDriver::ProfilePrint_nid_no_patch("[buffers] mirror epoch pending causes (cumulative, 1 in %llu sampled): store reach only %llu, written V# %llu, label %llu, queued store %llu, storage image %llu, other %llu; noted range %.1f KiB avg over mirror ranges of %.1f KiB avg; most hit %s\n", static_cast<unsigned long long>(EpochPendingSample), static_cast<unsigned long long>(state.epochPendingBy[0]), static_cast<unsigned long long>(state.epochPendingBy[1]), static_cast<unsigned long long>(state.epochPendingBy[2]), static_cast<unsigned long long>(state.epochPendingBy[3]), static_cast<unsigned long long>(state.epochPendingBy[4]), static_cast<unsigned long long>(state.epochPendingBy[5]), kib(state.epochPendingNotedBytes, state.epochPendingNoted), kib(state.epochPendingRangeBytes, sampled), most.empty() ? "none" : most.c_str());
+    }
 #ifdef _WIN32
     auto& imports = Imports();
     std::lock_guard importsLock(imports.mutex);

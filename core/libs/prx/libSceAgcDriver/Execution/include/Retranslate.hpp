@@ -102,6 +102,20 @@ struct VerifySummary {
 // in the current source version, spread over the stages, and compares the bytes with its entries.
 [[nodiscard]] VerifySummary VerifyExisting(const VulkanDevice& device, const std::filesystem::path& store, std::uint64_t count);
 
+struct ImageVerifySummary {
+    std::uint64_t images = 0;
+    std::uint64_t requests = 0;
+    // Requests whose ids the title recorded, missed and stored in the current source version.
+    std::uint64_t titleEntries = 0;
+    VerifySummary compare;
+};
+
+// Plans the stored shader images under `folder` as ImportImages does and, for up to `count` of their
+// requests that the title recorded and stored in the current source version, spread over the
+// stages, translates the image's request in compare mode at the title's code and plan addresses and
+// compares the bytes with the title's entries.
+[[nodiscard]] ImageVerifySummary VerifyImages(const VulkanDevice& device, const std::filesystem::path& folder, const std::filesystem::path& store, std::uint64_t count);
+
 }
 
 #endif

@@ -251,7 +251,8 @@ void WriteFile(const std::filesystem::path& path, std::span<const std::byte> byt
 }
 
 // Imports a folder holding the image, a truncated image and an unrelated file: the registration's
-// store already holds both requests, a fresh store gets them once, as imported-image records.
+// store already holds both requests, a fresh store gets them once, as imported-image records, and
+// verifying the folder against the registration's store compares equal entries.
 int CheckImageImport(const std::filesystem::path& store) {
     const auto device = OpenVulkanTestDevice();
     if (!device) return VulkanTestSkipped;
@@ -282,7 +283,14 @@ int CheckImageImport(const std::filesystem::path& store) {
         if (record.origin == Store::Origin::ImportedImage) imported.insert(record.id);
     }
     Require(imported == ids, "the fresh store's imported-image records are not the image's requests");
-    std::cout << "image folder import stores the image's requests once\n";
+
+    // Translated at the registration's own code and plan addresses, the image's requests must give
+    // the registration's entries byte for byte.
+    const auto verified = AgcDriver::Retranslate::VerifyImages(*device, folder, store, 8u);
+    Require(verified.images == 2u && verified.requests == 2u && verified.titleEntries == 2u, "the image's requests were not matched with the registration's recorded entries");
+    Require(verified.compare.compared == 2u && verified.compare.matched == 2u && verified.compare.mismatched == 0u && verified.compare.failed == 0u, "the image's translations differ from the registration's entries");
+    Require(verified.compare.planMismatched == 0u, "the image's resource plans differ from the registration's");
+    std::cout << "image folder import stores the image's requests once, and they translate to the registration's entries\n";
     return 0;
 }
 

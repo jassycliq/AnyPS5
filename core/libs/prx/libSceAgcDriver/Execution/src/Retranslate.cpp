@@ -488,6 +488,71 @@ PassSummary RunPass(const VulkanDevice& device, const PassOptions& options) {
     return summary;
 }
 
+namespace {
+
+std::string describe(std::uint32_t stage, std::uint64_t address) {
+    char text[32];
+    std::snprintf(text, sizeof(text), " at 0x%llx", static_cast<unsigned long long>(address));
+    return stageName(stage) + text;
+}
+
+// Translates `request` in compare mode with its plan at `planAddress` and compares the entry and plan
+// bytes with the ones the cache holds under the same keys. `source` names the request in reports.
+void verifyTranslation(const ShaderRecompiler::RecompileRequest& request, std::uint64_t planAddress, const std::string& source, VerifySummary& summary, std::uint64_t& printed) {
+    try {
+        const auto result = ShaderRecompiler::TranslateForCache(request, planAddress, ShaderRecompiler::CacheTranslationMode::Compare);
+        if (result.refused != nullptr) {
+            ++summary.failed;
+            return;
+        }
+        const auto stored = ShaderRecompiler::ShaderDiskCache::ReadEntryFile(result.key);
+        if (!stored.has_value()) {
+            ++summary.failed;
+            return;
+        }
+        ++summary.compared;
+        if (*stored == result.entry) {
+            ++summary.matched;
+        } else {
+            ++summary.mismatched;
+            if (printed++ < 20u) std::printf("verify: %s differs from its entry %s (%zu stored bytes, %zu translated)\n", source.c_str(), ShaderRecompiler::ShaderDiskCache::EntryName(result.key).c_str(), stored->size(), result.entry.size());
+        }
+        if (!result.planEntry.empty()) {
+            if (const auto storedPlan = ShaderRecompiler::ShaderDiskCache::ReadEntryFile(result.planKey)) {
+                ++summary.planCompared;
+                if (*storedPlan != result.planEntry) {
+                    ++summary.planMismatched;
+                    if (printed++ < 20u) std::printf("verify: the resource plan of %s (plan at 0x%llx) differs from its entry %s\n", source.c_str(), static_cast<unsigned long long>(planAddress), ShaderRecompiler::ShaderDiskCache::EntryName(result.planKey).c_str());
+                }
+            }
+        }
+    } catch (const std::exception& error) {
+        ++summary.failed;
+        if (printed++ < 20u) std::printf("verify: %s failed: %s\n", source.c_str(), error.what());
+    }
+}
+
+// The requests to compare, spread over the stages: the largest expected entry of each stage first,
+// then the rest in turn, up to `count`.
+template<typename T, typename TBytes>
+std::vector<T> pickSpread(std::array<std::vector<T>, 8> byStage, std::uint64_t count, TBytes&& bytes) {
+    for (auto& items : byStage) std::ranges::sort(items, std::ranges::greater{}, bytes);
+    std::vector<T> picked;
+    for (std::size_t round = 0; picked.size() < count; ++round) {
+        bool any = false;
+        for (auto& items : byStage) {
+            if (round < items.size() && picked.size() < count) {
+                picked.push_back(std::move(items[round]));
+                any = true;
+            }
+        }
+        if (!any) break;
+    }
+    return picked;
+}
+
+}
+
 VerifySummary VerifyExisting(const VulkanDevice& device, const std::filesystem::path& store, std::uint64_t count) {
     VerifySummary summary;
     const auto contents = Store::Read(store, Store::ReadMode::Full);
@@ -502,19 +567,7 @@ VerifySummary VerifyExisting(const VulkanDevice& device, const std::filesystem::
         if (request.origin != Store::Origin::Recorded || request.sourceVersion != current || !missed.contains(request.id) || !taken.insert(request.id).second) continue;
         byStage[std::min<std::uint32_t>(request.stage, 7u)].push_back(&request);
     }
-    // The largest of each stage first, then the rest in turn.
-    for (auto& requests : byStage) std::ranges::sort(requests, std::ranges::greater{}, &Store::RequestRecord::expectedEntryBytes);
-    std::vector<const Store::RequestRecord*> picked;
-    for (std::size_t round = 0; picked.size() < count; ++round) {
-        bool any = false;
-        for (const auto& requests : byStage) {
-            if (round < requests.size() && picked.size() < count) {
-                picked.push_back(requests[round]);
-                any = true;
-            }
-        }
-        if (!any) break;
-    }
+    const auto picked = pickSpread(std::move(byStage), count, &Store::RequestRecord::expectedEntryBytes);
     const DeviceTargets targets(device);
     std::uint64_t printed = 0;
     for (const auto* record : picked) {
@@ -525,37 +578,7 @@ VerifySummary VerifyExisting(const VulkanDevice& device, const std::filesystem::
             ++summary.failed;
             continue;
         }
-        try {
-            const auto result = ShaderRecompiler::TranslateForCache(decoded->request, record->planAddress, ShaderRecompiler::CacheTranslationMode::Compare);
-            if (result.refused != nullptr) {
-                ++summary.failed;
-                continue;
-            }
-            const auto stored = ShaderRecompiler::ShaderDiskCache::ReadEntryFile(result.key);
-            if (!stored.has_value()) {
-                ++summary.failed;
-                continue;
-            }
-            ++summary.compared;
-            if (*stored == result.entry) {
-                ++summary.matched;
-            } else {
-                ++summary.mismatched;
-                if (printed++ < 20u) std::printf("verify: %s at 0x%llx differs from its entry %s (%zu stored bytes, %zu translated)\n", stageName(record->stage).c_str(), static_cast<unsigned long long>(record->entryAddress), ShaderRecompiler::ShaderDiskCache::EntryName(result.key).c_str(), stored->size(), result.entry.size());
-            }
-            if (!result.planEntry.empty()) {
-                if (const auto storedPlan = ShaderRecompiler::ShaderDiskCache::ReadEntryFile(result.planKey)) {
-                    ++summary.planCompared;
-                    if (*storedPlan != result.planEntry) {
-                        ++summary.planMismatched;
-                        if (printed++ < 20u) std::printf("verify: the resource plan of %s at 0x%llx differs from its entry %s\n", stageName(record->stage).c_str(), static_cast<unsigned long long>(record->planAddress), ShaderRecompiler::ShaderDiskCache::EntryName(result.planKey).c_str());
-                    }
-                }
-            }
-        } catch (const std::exception& error) {
-            ++summary.failed;
-            if (printed++ < 20u) std::printf("verify: %s at 0x%llx failed: %s\n", stageName(record->stage).c_str(), static_cast<unsigned long long>(record->entryAddress), error.what());
-        }
+        verifyTranslation(decoded->request, record->planAddress, describe(record->stage, record->entryAddress), summary, printed);
     }
     return summary;
 }
@@ -668,6 +691,70 @@ ImageImportSummary ImportImages(const VulkanDevice& device, const std::filesyste
         return true;
     });
     flush();
+    return summary;
+}
+
+ImageVerifySummary VerifyImages(const VulkanDevice& device, const std::filesystem::path& folder, const std::filesystem::path& store, std::uint64_t count) {
+    ImageVerifySummary summary;
+    const auto contents = Store::Read(store, Store::ReadMode::Full);
+    const auto current = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    std::unordered_set<Store::RequestId, Store::RequestIdHash> missed;
+    for (const auto& seen : contents.seen) {
+        if (seen.sourceVersion == current && !seen.hit) missed.insert(seen.id);
+    }
+    std::unordered_map<Store::RequestId, const Store::RequestRecord*, Store::RequestIdHash> recorded;
+    for (const auto& request : contents.requests) {
+        if (request.origin == Store::Origin::Recorded && request.sourceVersion == current && missed.contains(request.id)) recorded.emplace(request.id, &request);
+    }
+    struct Candidate {
+        const Store::RequestRecord* recorded = nullptr;
+        std::vector<std::byte> compact;
+        std::vector<std::uint32_t> code;
+        std::vector<std::byte> key;
+    };
+    std::array<std::vector<Candidate>, 8> byStage;
+    std::unordered_set<Store::RequestId, Store::RequestIdHash> taken;
+    static_cast<void>(forEachImage(folder, [&](std::span<const std::byte> bytes) {
+        ++summary.images;
+        try {
+            const auto snapshot = DriverDetail::SnapshotOfShaderImage(bytes);
+            const auto planned = DriverDetail::PlanRegistrationRequests(snapshot, device);
+            for (const auto& request : planned.requests) {
+                ++summary.requests;
+                Candidate candidate;
+                ShaderRecompiler::ShaderDiskCache::BuildKey(request, ShaderRecompiler::HostSubgroupSizeOf(request), candidate.key);
+                const auto id = Store::RequestIdOf(candidate.key);
+                const auto match = recorded.find(id);
+                if (match == recorded.end()) continue;
+                ++summary.titleEntries;
+                auto& stage = byStage[std::min<std::uint32_t>(match->second->stage, 7u)];
+                if (stage.size() >= count || !taken.insert(id).second) continue;
+                const auto address = request.shader.codeAddress;
+                candidate.recorded = match->second;
+                candidate.compact = requestRecord(request, id, current, 0u, Store::Origin::ImportedImage, address, address, 0u, 0u).compact;
+                candidate.code.assign(request.shader.code.begin(), request.shader.code.end());
+                stage.push_back(std::move(candidate));
+            }
+        } catch (const std::exception&) {
+            // Images the import refuses are counted there; they have nothing to compare.
+        }
+        return true;
+    }));
+    const auto picked = pickSpread(std::move(byStage), count, [](const Candidate& candidate) { return candidate.recorded->expectedEntryBytes; });
+    const DeviceTargets targets(device);
+    std::uint64_t printed = 0;
+    for (const auto& candidate : picked) {
+        const auto& record = *candidate.recorded;
+        const auto source = "image request for the title's " + describe(record.stage, record.entryAddress);
+        // The image's request, placed at the address the title's entry was translated for.
+        const auto decoded = Store::DecodeCompactRequest(candidate.compact, Store::CompactCodecVersion, candidate.code, record.entryAddress, targets.For(record.stage, record.waveSize));
+        if (decoded == nullptr || !ShaderRecompiler::ShaderDiskCache::RebuildsKey(decoded->request, candidate.key)) {
+            ++summary.compare.failed;
+            if (printed++ < 20u) std::printf("verify: %s does not rebuild its key at that address\n", source.c_str());
+            continue;
+        }
+        verifyTranslation(decoded->request, record.planAddress, source, summary.compare, printed);
+    }
     return summary;
 }
 

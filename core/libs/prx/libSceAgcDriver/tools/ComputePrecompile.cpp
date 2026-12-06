@@ -58,11 +58,12 @@ struct Options {
     std::optional<std::filesystem::path> store;
     std::optional<std::uint64_t> verifyExisting;
     std::optional<std::filesystem::path> importImages;
+    std::optional<std::uint64_t> verifyImages;
     std::vector<std::string> arguments;
 };
 
 [[noreturn]] void Usage(const std::string& problem) {
-    std::fprintf(stderr, "agc_compute_precompile: %s\nusage: agc_compute_precompile [--cache-dir DIR] [--env-file FILE]... [--busy-file FILE]... [--busy-process EXE]... [--expect-version HEX] [--workers N] [--reserve-mb M] [--until-present N] [--import-versions K] [--no-import] [--import-only] [--list [--json]] [--retranslate | --retranslate-only] [--translate-workers N] [--min-free-gb G] [--store PATH] [--no-busy-check] [--verify-existing N] [--import-images DIR]\n", problem.c_str());
+    std::fprintf(stderr, "agc_compute_precompile: %s\nusage: agc_compute_precompile [--cache-dir DIR] [--env-file FILE]... [--busy-file FILE]... [--busy-process EXE]... [--expect-version HEX] [--workers N] [--reserve-mb M] [--until-present N] [--import-versions K] [--no-import] [--import-only] [--list [--json]] [--retranslate | --retranslate-only] [--translate-workers N] [--min-free-gb G] [--store PATH] [--no-busy-check] [--verify-existing N] [--import-images DIR [--verify-images N]]\n", problem.c_str());
     std::exit(2);
 }
 
@@ -137,8 +138,11 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--store") options.store = std::filesystem::path(value());
         else if (argument == "--verify-existing") options.verifyExisting = Number(value(), 10, "--verify-existing");
         else if (argument == "--import-images") options.importImages = std::filesystem::path(value());
+        else if (argument == "--verify-images") options.verifyImages = Number(value(), 10, "--verify-images");
         else Usage("unknown option " + std::string(argument));
     }
+    if (options.verifyImages.has_value() && !options.importImages.has_value()) Usage("--verify-images needs --import-images DIR, the folder of stored shader images");
+    if (options.verifyImages.has_value() && options.verifyExisting.has_value()) Usage("--verify-images and --verify-existing are separate runs");
     if ((options.retranslate || options.retranslateOnly || options.importImages.has_value()) && options.busyFiles.empty() && options.busyProcesses.empty() && !options.noBusyCheck) Usage("the translation pass needs --busy-file or --busy-process, so it never runs while the title does (or --no-busy-check)");
     if (options.retranslateOnly && options.list && options.json) Usage("--json lists the pipeline predictions, not the translation pass");
     if (options.json && !options.list) Usage("--json needs --list");
@@ -311,6 +315,12 @@ int RunTranslationPass(const Options& options, const std::filesystem::path& root
     if (options.verifyExisting.has_value()) {
         const auto summary = Retranslate::VerifyExisting(device, store, *options.verifyExisting);
         std::printf("verify: %llu entries compared, %llu identical, %llu differ; %llu plans compared, %llu differ; %llu not translated\n", static_cast<unsigned long long>(summary.compared), static_cast<unsigned long long>(summary.matched), static_cast<unsigned long long>(summary.mismatched), static_cast<unsigned long long>(summary.planCompared), static_cast<unsigned long long>(summary.planMismatched), static_cast<unsigned long long>(summary.failed));
+        return summary.mismatched != 0u || summary.planMismatched != 0u || summary.compared == 0u ? 1 : 0;
+    }
+    if (options.verifyImages.has_value()) {
+        const auto images = Retranslate::VerifyImages(device, *options.importImages, store, *options.verifyImages);
+        const auto& summary = images.compare;
+        std::printf("verify images: %llu images, %llu requests, %llu with title entries; %llu entries compared, %llu identical, %llu differ; %llu plans compared, %llu differ; %llu not translated\n", static_cast<unsigned long long>(images.images), static_cast<unsigned long long>(images.requests), static_cast<unsigned long long>(images.titleEntries), static_cast<unsigned long long>(summary.compared), static_cast<unsigned long long>(summary.matched), static_cast<unsigned long long>(summary.mismatched), static_cast<unsigned long long>(summary.planCompared), static_cast<unsigned long long>(summary.planMismatched), static_cast<unsigned long long>(summary.failed));
         return summary.mismatched != 0u || summary.planMismatched != 0u || summary.compared == 0u ? 1 : 0;
     }
     if (options.import) {

@@ -3606,6 +3606,12 @@ struct ImageMirrors {
     std::uint64_t refreshes = 0;
     std::uint64_t blocksCompared = 0;
     std::uint64_t blocksCopied = 0;
+    // blocksCompared and blocksCopied by the kind of mirror range: writable (non-heap) ranges, heap
+    // blocks written since the mirror's generation, unwatched heaps (every block), sparse heaps.
+    // By mirror kind: writable, heap written since a generation, compared heap, heap the write
+    // walk could not answer, sparse.
+    std::array<std::uint64_t, 5> blocksComparedBy{};
+    std::array<std::uint64_t, 5> blocksCopiedBy{};
     // Refreshes that had to wait for recorded work writing the range.
     std::uint64_t syncs = 0;
     // APS5_REFRESH_SKIP_CLEAN, for flagged heap runs: refreshed without the sync (skips); kept for
@@ -4299,13 +4305,15 @@ struct RefreshBlock {
     std::uint64_t generation = 0;
     std::uint8_t fill = 0;
     mutable bool unchanged = false;
+    // Set by compareBlock: the block's bytes went to the mirror (for the counts by mirror kind).
+    mutable bool copied = false;
 };
 
 constexpr std::uint8_t SparseCopy = 1;
 constexpr std::uint8_t SparseZero = 2;
 
 // Compares a block's guest bytes with the mirror's shadow and copies a changed block into the device
-bool compareBlock(const RefreshBlock& block) {
+bool compareBlockBytes(const RefreshBlock& block) {
     const auto offset = static_cast<std::size_t>(block.address - block.mirror->base);
     const auto* guest = reinterpret_cast<const std::byte*>(block.address);
     if (block.mirror->resident != nullptr) {
@@ -4342,6 +4350,11 @@ bool compareBlock(const RefreshBlock& block) {
     std::memcpy(block.mirror->buffer->Bytes().data() + offset, guest, block.length);
     std::memcpy(block.mirror->shadow.data() + offset, guest, block.length);
     return true;
+}
+
+bool compareBlock(const RefreshBlock& block) {
+    block.copied = compareBlockBytes(block);
+    return block.copied;
 }
 
 class RefreshPool {
@@ -4565,6 +4578,11 @@ void compareBlocks(std::span<const RefreshBlock> blocks) {
     auto& state = Mirrors();
     state.blocksCompared += blocks.size();
     state.blocksCopied += copied;
+    for (const auto& block : blocks) {
+        const std::size_t kind = block.fill != 0 ? 4 : !block.mirror->heap ? 0 : block.generation != 0 ? 1 : block.mirror->compared ? 2 : 3;
+        ++state.blocksComparedBy[kind];
+        if (block.copied) ++state.blocksCopiedBy[kind];
+    }
 }
 
 // Brings [address, address + bytes) of a writable mirror up to date with guest memory.
@@ -6564,6 +6582,7 @@ void reportMirrors() {
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space mirror memo (cumulative): writable mirror ranges %llu served by the space check, %llu checked one by one; hits %llu quiet, missed (%s); armed after %llu hits (%llu with a revisit list of pending ranges), %llu left a prepared range pending; %llu pending ranges revisited on quiet hits\n", u(state.spaceMemoMirrorsServed), u(state.spaceMemoMirrorsChecked), u(state.spaceMirrorServedHits), mirrorMissed.c_str(), u(state.spaceMirrorArmed), u(state.spaceMirrorArmedRevisit), u(state.spaceMirrorLeftPending), u(state.spaceMirrorRevisited));
     }
     if (unlockedRefreshSync() || state.cleanOpenSkipped != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] refresh waits (cumulative): %llu open-batch mirror spans skipped outside a pass or run; %llu residual refresh syncs waited unlocked %.0f ms, %llu still pending after two and synced locked\n", static_cast<unsigned long long>(state.cleanOpenSkipped), static_cast<unsigned long long>(state.unlockedSyncs), state.unlockedSyncMs, static_cast<unsigned long long>(state.lockedSyncs));
+    if (state.blocksCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] block compares by mirror kind (cumulative): writable %llu (%llu copied), heap written since generation %llu (%llu copied), compared heap %llu (%llu copied), heap unanswered by the write walk %llu (%llu copied), sparse %llu (%llu copied)\n", static_cast<unsigned long long>(state.blocksComparedBy[0]), static_cast<unsigned long long>(state.blocksCopiedBy[0]), static_cast<unsigned long long>(state.blocksComparedBy[1]), static_cast<unsigned long long>(state.blocksCopiedBy[1]), static_cast<unsigned long long>(state.blocksComparedBy[2]), static_cast<unsigned long long>(state.blocksCopiedBy[2]), static_cast<unsigned long long>(state.blocksComparedBy[3]), static_cast<unsigned long long>(state.blocksCopiedBy[3]), static_cast<unsigned long long>(state.blocksComparedBy[4]), static_cast<unsigned long long>(state.blocksCopiedBy[4]));
     if (state.epochReused != 0 || state.epochCompared != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] mirror epoch memo: %llu writable mirror ranges served by their epoch's compare (%llu by another epoch's), %llu compared (first in the epoch %llu, driver store since %llu, GPU writes pending %llu)\n", static_cast<unsigned long long>(state.epochReused), static_cast<unsigned long long>(state.epochReusedNewer), static_cast<unsigned long long>(state.epochCompared), static_cast<unsigned long long>(state.epochNewEpoch), static_cast<unsigned long long>(state.epochStored), static_cast<unsigned long long>(state.epochPending));
 #ifdef _WIN32
     auto& imports = Imports();

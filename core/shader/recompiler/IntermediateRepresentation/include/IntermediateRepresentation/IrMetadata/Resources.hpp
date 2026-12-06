@@ -29,6 +29,8 @@ struct BufferResource {
     std::uint8_t typedAlignment = 1;
     bool dynamicAccess = false;
     std::uint32_t staticReadExtent = 0;
+    // Compute programs only: where this resource's writes can land (ProveBufferStores).
+    BufferStoreBound storeBound;
 
     bool operator==(const BufferResource& other) const = default;
 };

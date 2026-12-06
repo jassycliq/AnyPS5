@@ -278,7 +278,7 @@ void removeCacheDirectory(const std::filesystem::path& directory) {
 }
 
 bool sameBinding(const DescriptorBinding& left, const DescriptorBinding& right) {
-    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageSamplers == right.imageSamplers;
+    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageSamplers == right.imageSamplers && left.bufferStoreBounds == right.bufferStoreBounds;
 }
 
 bool sameBindings(const std::vector<DescriptorBinding>& left, const std::vector<DescriptorBinding>& right) {
@@ -388,6 +388,13 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
     binding.bufferRead = {true, false, false, true, true, false};
     binding.bufferExtent = {32, 0, 16, 4096, 8, 0};
     binding.bufferReadBound = {0, 0, 16, 0, 68, 0};
+    binding.bufferStoreBounds.resize(6);
+    binding.bufferStoreBounds[3].proved = true;
+    binding.bufferStoreBounds[3].termCount = 2;
+    binding.bufferStoreBounds[3].terms[0].index = {.group = {64, 0, 0}, .uniform = 2, .minLane = 0, .endLane = 63};
+    binding.bufferStoreBounds[3].terms[0].byte = {.group = {0, -4, 0}, .minLane = 8, .endLane = 24};
+    binding.bufferStoreBounds[3].terms[1].byte = {.uniform = 5, .minLane = -16, .endLane = static_cast<std::int64_t>(seed)};
+    binding.bufferStoreBounds[3].ranges[1] = {.groupAxis = 1, .scale = 64, .minLane = -1, .maxLane = 63, .bits = 20};
     return binding;
 }
 
@@ -475,6 +482,10 @@ CompiledVariant sampleVariant() {
     buffer.descriptorFormatted = true;
     buffer.formattedReadMask = 5u;
     buffer.typedAlignment = 2u;
+    buffer.storeBound.proved = true;
+    buffer.storeBound.termCount = 1;
+    buffer.storeBound.terms[0].index = {.group = {1, 0, 0}, .minLane = 0, .endLane = 63};
+    buffer.storeBound.terms[0].byte = {.uniform = 4, .minLane = 0, .endLane = 16};
     info.info.buffers = {buffer, BufferResource{}};
     ImageResource image{};
     image.source = 5;

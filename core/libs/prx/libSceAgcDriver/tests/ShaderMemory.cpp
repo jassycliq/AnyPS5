@@ -6668,6 +6668,7 @@ std::string ResultBindingDifference(const ShaderRecompiler::DescriptorBinding& a
         {"image flags", a.imageWritten == b.imageWritten && a.imageDepthCompare == b.imageDepthCompare && a.imageAtomic == b.imageAtomic && a.imageAtomic64 == b.imageAtomic64 && a.imageUintStorage == b.imageUintStorage && a.imageUnnormalized == b.imageUnnormalized && a.imageUnnormalizedBaseLevel == b.imageUnnormalizedBaseLevel},
         {"image samplers", a.imageSamplers == b.imageSamplers},
         {"image overwrites", a.imageOverwrites == b.imageOverwrites},
+        {"buffer store bounds", a.bufferStoreBounds == b.bufferStoreBounds},
         {"sampler flags", a.samplerDepthCompare == b.samplerDepthCompare && a.samplerUnnormalized == b.samplerUnnormalized && a.samplerIntegerBorder == b.samplerIntegerBorder && a.samplerCoordinatesIgnored == b.samplerCoordinatesIgnored},
         {"buffer flags", a.bufferAtomic == b.bufferAtomic && a.bufferWritten == b.bufferWritten && a.bufferRead == b.bufferRead && a.bufferExtent == b.bufferExtent && a.bufferReadBound == b.bufferReadBound},
     };
@@ -7073,6 +7074,7 @@ void verifyResultMemoDifference() {
         {"bufferExtent", [](DescriptorBinding& changed) { changed.bufferExtent.push_back(64u); }},
         {"bufferReadBound", [](DescriptorBinding& changed) { changed.bufferReadBound.push_back(64u); }},
         {"imageOverwrites", [](DescriptorBinding& changed) { changed.imageOverwrites.push_back({.proved = true}); }},
+        {"bufferStoreBounds", [](DescriptorBinding& changed) { changed.bufferStoreBounds.push_back({.proved = true}); }},
     };
     for (const auto& [field, change] : bindingChanges) {
         auto changed = full;

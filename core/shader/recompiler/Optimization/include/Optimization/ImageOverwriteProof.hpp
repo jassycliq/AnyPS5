@@ -8,6 +8,9 @@
 namespace ShaderRecompiler {
 
 void ProveImageOverwrites(IrProgram& program, const std::array<std::uint32_t, 3>& threads);
+// Fills each written buffer resource's storeBound (BufferStoreBound) for a compute program of
+// these workgroup dimensions; a resource whose writes cannot all be bounded keeps an unproved one.
+void ProveBufferStores(IrProgram& program, const std::array<std::uint32_t, 3>& threads);
 
 }
 

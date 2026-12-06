@@ -97,13 +97,13 @@ static_assert(sizeof(ShaderInvocation) == 240, "ShaderInvocation changed: update
 #if defined(__cpp_lib_atomic_shared_ptr)
 static_assert(sizeof(RecompileResult) == 616, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
-static_assert(sizeof(DescriptorBinding) == 968, "DescriptorBinding changed: update the binding encoder");
+static_assert(sizeof(DescriptorBinding) == 992, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
 static_assert(sizeof(CompiledShaderInfo) == 352, "CompiledShaderInfo changed: update the info encoder");
 static_assert(sizeof(ShaderInfo) == 232, "ShaderInfo changed: update the info encoder");
-static_assert(sizeof(BufferResource) == 36, "BufferResource changed: update the info encoder");
+static_assert(sizeof(BufferResource) == 512, "BufferResource changed: update the info encoder");
 static_assert(sizeof(ImageResource) == 244, "ImageResource changed: update the info encoder");
 static_assert(sizeof(SamplerResource) == 24, "SamplerResource changed: update the info encoder");
 static_assert(sizeof(SampledResourcePair) == 16, "SampledResourcePair changed: update the info encoder");
@@ -149,7 +149,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 14, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 15, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 54, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
@@ -506,6 +506,52 @@ void decodeOverwrite(Reader& in, ImageOverwrite& proof) {
     }
 }
 
+void encodeStoreForm(Writer& out, const BufferStoreForm& form) {
+    for (const auto coefficient : form.group) out.Value(coefficient);
+    out.Value(form.uniform);
+    out.Value(form.minLane);
+    out.Value(form.endLane);
+}
+
+void decodeStoreForm(Reader& in, BufferStoreForm& form) {
+    for (auto& coefficient : form.group) in.Value(coefficient);
+    in.Value(form.uniform);
+    in.Value(form.minLane);
+    in.Value(form.endLane);
+}
+
+void encodeStoreBound(Writer& out, const BufferStoreBound& proof) {
+    out.Value(proof.proved);
+    out.Value(proof.termCount);
+    for (const auto& term : proof.terms) {
+        encodeStoreForm(out, term.index);
+        encodeStoreForm(out, term.byte);
+    }
+    for (const auto& range : proof.ranges) {
+        out.Value(range.groupAxis);
+        out.Value(range.scale);
+        out.Value(range.minLane);
+        out.Value(range.maxLane);
+        out.Value(range.bits);
+    }
+}
+
+void decodeStoreBound(Reader& in, BufferStoreBound& proof) {
+    in.Value(proof.proved);
+    in.Value(proof.termCount);
+    for (auto& term : proof.terms) {
+        decodeStoreForm(in, term.index);
+        decodeStoreForm(in, term.byte);
+    }
+    for (auto& range : proof.ranges) {
+        in.Value(range.groupAxis);
+        in.Value(range.scale);
+        in.Value(range.minLane);
+        in.Value(range.maxLane);
+        in.Value(range.bits);
+    }
+}
+
 void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Value(binding.kind);
     writer.Value(binding.role);
@@ -535,6 +581,7 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Values(std::span<const std::uint32_t>(binding.bufferExtent));
     writer.Values(std::span<const std::uint32_t>(binding.bufferReadBound));
     writer.List(binding.imageOverwrites, [](Writer& out, const ImageOverwrite& proof) { encodeOverwrite(out, proof); });
+    writer.List(binding.bufferStoreBounds, [](Writer& out, const BufferStoreBound& proof) { encodeStoreBound(out, proof); });
 }
 
 void decodeBinding(Reader& reader, DescriptorBinding& binding) {
@@ -567,6 +614,7 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Values(binding.bufferExtent);
     reader.Values(binding.bufferReadBound);
     reader.List(binding.imageOverwrites, 133, [](Reader& in, ImageOverwrite& proof) { decodeOverwrite(in, proof); });
+    reader.List(binding.bufferStoreBounds, 437, [](Reader& in, BufferStoreBound& proof) { decodeStoreBound(in, proof); });
 }
 
 void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
@@ -878,6 +926,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.typedAlignment);
         out.Value(buffer.dynamicAccess);
         out.Value(buffer.staticReadExtent);
+        encodeStoreBound(out, buffer.storeBound);
     });
     writer.List(info.images, [](Writer& out, const ImageResource& image) {
         out.Value(image.source);
@@ -986,7 +1035,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
 void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.scratchDwords);
     reader.Value(info.sharedMemoryBytes);
-    reader.List(info.buffers, 32, [](Reader& in, BufferResource& buffer) {
+    reader.List(info.buffers, 469, [](Reader& in, BufferResource& buffer) {
         in.Value(buffer.source);
         in.Value(buffer.firstUsePc);
         in.Value(buffer.maxByteExtent);
@@ -1001,6 +1050,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.typedAlignment);
         in.Value(buffer.dynamicAccess);
         in.Value(buffer.staticReadExtent);
+        decodeStoreBound(in, buffer.storeBound);
     });
     reader.List(info.images, 236, [](Reader& in, ImageResource& image) {
         in.Value(image.source);

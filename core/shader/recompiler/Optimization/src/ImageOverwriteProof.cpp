@@ -613,6 +613,92 @@ std::optional<ImageOverwrite> ProveImage(const IrProgram& program, std::uint32_t
     return proof;
 }
 
+std::uint32_t BufferWriteBytes(IrOpcode opcode, const MemoryInfo& memory) {
+    if (BufferAccessOf(opcode) == BufferAccess::Atomic) return IrOpcodeName(opcode).ends_with("64") ? 8u : 4u;
+    // A formatted store writes at most four 32-bit components, whatever its format.
+    if (memory.formatted) return 16u;
+    switch (opcode) {
+    case IrOpcode::StoreBufferU8: return 1u;
+    case IrOpcode::StoreBufferU16: return 2u;
+    case IrOpcode::StoreBufferU32: return 4u;
+    case IrOpcode::StoreBufferU32x2: return 8u;
+    case IrOpcode::StoreBufferU32x3: return 12u;
+    case IrOpcode::StoreBufferU32x4: return 16u;
+    default: return 0u;
+    }
+}
+
+std::optional<BufferStoreForm> StoreForm(const Form& form, std::int64_t add, std::int64_t width) {
+    if (form.lane.empty()) return std::nullopt;
+    const auto [low, high] = std::minmax_element(form.lane.begin(), form.lane.end());
+    BufferStoreForm result;
+    result.group = form.group;
+    result.uniform = form.uniform;
+    result.minLane = *low + add;
+    result.endLane = *high + add + width;
+    return result;
+}
+
+// Two writes whose forms share group coefficients and registers fold into one term: the union of
+// their lane extremes bounds both, since the stride multiplying the index is never negative.
+bool FoldTerm(std::vector<BufferStoreTerm>& terms, const BufferStoreTerm& term) {
+    for (auto& existing : terms) {
+        if (existing.index.group != term.index.group || existing.index.uniform != term.index.uniform || existing.byte.group != term.byte.group || existing.byte.uniform != term.byte.uniform) continue;
+        existing.index.minLane = std::min(existing.index.minLane, term.index.minLane);
+        existing.index.endLane = std::max(existing.index.endLane, term.index.endLane);
+        existing.byte.minLane = std::min(existing.byte.minLane, term.byte.minLane);
+        existing.byte.endLane = std::max(existing.byte.endLane, term.byte.endLane);
+        return true;
+    }
+    if (terms.size() >= BufferStoreBound{}.terms.size()) return false;
+    terms.push_back(term);
+    return true;
+}
+
+std::optional<BufferStoreBound> ProveBuffer(const IrProgram& program, std::uint32_t buffer, const std::array<std::uint32_t, 3>& threads) {
+    const auto& resource = program.Resources().info.buffers[buffer];
+    if ((!resource.written && !resource.atomic) || resource.imageAlias != BufferResource::NoImageAlias) return std::nullopt;
+    Prover prover(threads);
+    if (prover.Lanes() == 0u || prover.Lanes() > MaxLanes) return std::nullopt;
+    const auto& memoryInfo = program.Resources().memoryInfo;
+    std::vector<BufferStoreTerm> terms;
+    for (const auto* block : program.BlockOrder()) {
+        for (const auto* inst : block->Instructions()) {
+            const auto access = BufferAccessOf(inst->Opcode());
+            if (access != BufferAccess::Write && access != BufferAccess::Atomic) continue;
+            const auto flags = inst->Flags<MemoryFlags>();
+            if (flags.index >= memoryInfo.size()) return std::nullopt;
+            const auto& memory = memoryInfo[flags.index];
+            // A write through a V# read at run time goes by address, not through a bound element.
+            if (memory.gpuDescriptor || memory.resource != buffer) continue;
+            if (memory.kind != ResourceKind::Buffer || memory.planningOnly || inst->ArgumentCount() < 4u) return std::nullopt;
+            const auto bytes = BufferWriteBytes(inst->Opcode(), memory);
+            if (bytes == 0u) return std::nullopt;
+            auto index = prover.Evaluate(inst->Argument(1));
+            auto offset = prover.Evaluate(inst->Argument(2));
+            const auto soffset = prover.Evaluate(inst->Argument(3));
+            if (!index || !offset || !soffset) return std::nullopt;
+            // offset + soffset as one form: at most one of them may hold a user-data register.
+            if (offset->uniform != NoRegister && soffset->uniform != NoRegister) return std::nullopt;
+            if (soffset->uniform != NoRegister) offset->uniform = soffset->uniform;
+            for (std::size_t axis = 0; axis < 3; ++axis) offset->group[axis] += soffset->group[axis];
+            for (std::size_t lane = 0; lane < prover.Lanes(); ++lane) offset->lane[lane] += soffset->lane[lane];
+            const auto indexForm = StoreForm(*index, 0, 0);
+            const auto byteForm = StoreForm(*offset, static_cast<std::int64_t>(memory.offset), bytes);
+            if (!indexForm || !byteForm) return std::nullopt;
+            if (!FoldTerm(terms, {*indexForm, *byteForm})) return std::nullopt;
+        }
+    }
+    if (terms.empty()) return std::nullopt;
+    if (prover.ranges.size() > BufferStoreBound{}.ranges.size()) return std::nullopt;
+    BufferStoreBound proof;
+    proof.termCount = static_cast<std::uint32_t>(terms.size());
+    std::copy(terms.begin(), terms.end(), proof.terms.begin());
+    std::copy(prover.ranges.begin(), prover.ranges.end(), proof.ranges.begin());
+    proof.proved = true;
+    return proof;
+}
+
 }
 
 void ProveImageOverwrites(IrProgram& program, const std::array<std::uint32_t, 3>& threads) {
@@ -621,6 +707,15 @@ void ProveImageOverwrites(IrProgram& program, const std::array<std::uint32_t, 3>
     if (info.usesDma || program.BlockOrder().empty() || program.BlockOrder().front() == nullptr || AnyCycle(program)) return;
     for (std::uint32_t image = 0; image < info.images.size(); ++image) {
         if (const auto proof = ProveImage(program, image, threads)) info.images[image].overwrite = *proof;
+    }
+}
+
+void ProveBufferStores(IrProgram& program, const std::array<std::uint32_t, 3>& threads) {
+    auto& info = program.Resources().info;
+    for (auto& buffer : info.buffers) buffer.storeBound = {};
+    if (program.BlockOrder().empty() || program.BlockOrder().front() == nullptr) return;
+    for (std::uint32_t buffer = 0; buffer < info.buffers.size(); ++buffer) {
+        if (const auto proof = ProveBuffer(program, buffer, threads)) info.buffers[buffer].storeBound = *proof;
     }
 }
 

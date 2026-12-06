@@ -1,6 +1,8 @@
 #include "Optimization/ImageOverwriteProof.hpp"
 #include "IntermediateRepresentation/IrMetadata.hpp"
 #include <array>
+#include <optional>
+#include <utility>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -89,6 +91,32 @@ struct Kernel {
     const ImageOverwrite& Prove(std::uint32_t image, std::array<std::uint32_t, 3> threads = {8, 8, 1}) {
         ProveImageOverwrites(program, threads);
         return program.Resources().info.images.at(image).overwrite;
+    }
+
+    std::uint32_t Buffer(bool written, bool atomic = false) {
+        BufferResource buffer;
+        buffer.written = written;
+        buffer.atomic = atomic;
+        program.Resources().info.buffers.push_back(buffer);
+        return static_cast<std::uint32_t>(program.Resources().info.buffers.size() - 1);
+    }
+
+    void StoreBuffer(std::uint32_t buffer, IrOpcode opcode, IrValue& index, IrValue& offset, IrValue& soffset, std::uint32_t immediate = 0, bool gpuDescriptor = false) {
+        MemoryInfo memory;
+        memory.kind = ResourceKind::Buffer;
+        memory.resource = buffer;
+        memory.offset = immediate;
+        memory.gpuDescriptor = gpuDescriptor;
+        program.Resources().memoryInfo.push_back(memory);
+        auto& resource = Emit(IrOpcode::GetBufferResource, IrType::Opaque, {&UserData(0)});
+        const bool atomic = opcode == IrOpcode::BufferAtomicIAdd32;
+        auto& store = Emit(opcode, atomic ? IrType::U32 : IrType::Void, {&resource, &index, &offset, &soffset, &Immediate(0), &Bool(true)});
+        store.SetFlags(MemoryFlags{static_cast<std::uint32_t>(program.Resources().memoryInfo.size() - 1), 0});
+    }
+
+    const BufferStoreBound& ProveStores(std::uint32_t buffer, std::array<std::uint32_t, 3> threads = {64, 1, 1}) {
+        ProveBufferStores(program, threads);
+        return program.Resources().info.buffers.at(buffer).storeBound;
     }
 };
 
@@ -343,6 +371,88 @@ void PackedCoordinates() {
     Require(!ImageOverwriteCovers(proof, Grid(8193, 113), 1600, 900), "packed coordinates past 65535 are accepted");
 }
 
+using StoreRange = std::optional<std::pair<std::uint64_t, std::uint64_t>>;
+
+StoreRange Range(std::uint64_t begin, std::uint64_t end) {
+    return std::pair{begin, end};
+}
+
+// offset = WorkgroupId.x * 256 + LocalInvocationId.x * 4: one dword per thread of a 64-thread group.
+IrValue& DwordPerThread(Kernel& kernel) {
+    auto& group = kernel.Emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&kernel.Builtin(StageInputKind::WorkgroupId, 0), &kernel.Immediate(8)});
+    auto& lane = kernel.Emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&kernel.Builtin(StageInputKind::LocalInvocationId, 0), &kernel.Immediate(2)});
+    return kernel.Emit(IrOpcode::IAdd32, IrType::U32, {&group, &lane});
+}
+
+void BufferOffsetStore() {
+    Kernel kernel;
+    const auto buffer = kernel.Buffer(true);
+    kernel.StoreBuffer(buffer, IrOpcode::StoreBufferU32, kernel.Immediate(0), DwordPerThread(kernel), kernel.Immediate(0), 16);
+    const auto& proof = kernel.ProveStores(buffer);
+    Require(proof.proved && proof.termCount == 1u, "a dword store at the global thread id is not proved");
+    Require(BufferStoreRange(proof, Grid(10, 1), 0) == Range(16, 2576), "10 groups of 64 dwords past a 16-byte offset do not span bytes 16 to 2576");
+    Require(BufferStoreRange(proof, Grid(10, 1), 32) == Range(16, 2576), "a zero index adds the stride");
+    Require(BufferStoreRange(proof, Grid(20000000, 1), 0) == std::nullopt, "a range past 4 GiB of the V# base is accepted");
+}
+
+void BufferUniformOffset() {
+    Kernel kernel;
+    const auto buffer = kernel.Buffer(true, true);
+    kernel.StoreBuffer(buffer, IrOpcode::BufferAtomicIAdd32, kernel.Immediate(0), DwordPerThread(kernel), kernel.UserData(4));
+    const auto& proof = kernel.ProveStores(buffer);
+    Require(proof.proved, "an atomic at a user-data offset is not proved");
+    auto dispatch = Grid(2, 1);
+    dispatch.userData[4] = 0x1000u;
+    Require(BufferStoreRange(proof, dispatch, 0) == Range(0x1000, 0x1200), "a user-data soffset of 0x1000 does not move the range");
+    dispatch.userCount = 4;
+    Require(BufferStoreRange(proof, dispatch, 0) == std::nullopt, "a user-data register the dispatch did not set is accepted");
+}
+
+void BufferIndexStore() {
+    Kernel kernel;
+    const auto buffer = kernel.Buffer(true);
+    kernel.StoreBuffer(buffer, IrOpcode::StoreBufferU32x2, kernel.Tiled(0, 6), kernel.Immediate(0), kernel.Immediate(0));
+    const auto& proof = kernel.ProveStores(buffer);
+    Require(proof.proved, "a store at a global index is not proved");
+    Require(BufferStoreRange(proof, Grid(10, 1), 32) == Range(0, 639 * 32 + 8), "640 records of 32 bytes with 8 written do not end at byte 20456");
+}
+
+void BufferUnknownOffset() {
+    Kernel kernel;
+    const auto buffer = kernel.Buffer(true);
+    auto& lane = kernel.Builtin(StageInputKind::LocalInvocationId, 0);
+    kernel.StoreBuffer(buffer, IrOpcode::StoreBufferU32, kernel.Immediate(0), kernel.Emit(IrOpcode::IMul32, IrType::U32, {&lane, &lane}), kernel.Immediate(0));
+    Require(!kernel.ProveStores(buffer).proved, "a store at a squared lane id is proved");
+}
+
+void BufferNegativeOffset() {
+    Kernel kernel;
+    const auto buffer = kernel.Buffer(true);
+    auto& offset = kernel.Emit(IrOpcode::ISub32, IrType::U32, {&DwordPerThread(kernel), &kernel.Immediate(4)});
+    kernel.StoreBuffer(buffer, IrOpcode::StoreBufferU32, kernel.Immediate(0), offset, kernel.Immediate(0));
+    const auto& proof = kernel.ProveStores(buffer);
+    Require(proof.proved, "a store one dword below the thread's slot is not proved");
+    Require(BufferStoreRange(proof, Grid(4, 1), 0) == std::nullopt, "a store that wraps below the V# base is accepted");
+}
+
+void BufferFoldedStores() {
+    Kernel kernel;
+    const auto buffer = kernel.Buffer(true);
+    auto& offset = DwordPerThread(kernel);
+    kernel.StoreBuffer(buffer, IrOpcode::StoreBufferU32, kernel.Immediate(0), offset, kernel.Immediate(0));
+    kernel.StoreBuffer(buffer, IrOpcode::StoreBufferU16, kernel.Immediate(0), offset, kernel.Immediate(0), 0x400);
+    kernel.StoreBuffer(buffer, IrOpcode::StoreBufferU32, kernel.Immediate(0), kernel.Builtin(StageInputKind::LocalInvocationId, 0), kernel.UserData(2), 0, true);
+    const auto& proof = kernel.ProveStores(buffer);
+    Require(proof.proved && proof.termCount == 1u, "two stores at one form are not folded, or a store through a run-time V# is counted");
+    Require(BufferStoreRange(proof, Grid(2, 1), 0) == Range(0, 0x400 + 252 + 256 + 2), "folded stores do not span from the first dword to the last halfword");
+}
+
+void BufferReadOnly() {
+    Kernel kernel;
+    const auto buffer = kernel.Buffer(false);
+    Require(!kernel.ProveStores(buffer).proved, "a buffer with no writes is proved");
+}
+
 }
 
 int main() {
@@ -367,6 +477,13 @@ int main() {
         EmptyGrid();
         FullGroupsPartialDispatch();
         ThreadLimitOnEveryAxis();
+        BufferOffsetStore();
+        BufferUniformOffset();
+        BufferIndexStore();
+        BufferUnknownOffset();
+        BufferNegativeOffset();
+        BufferFoldedStores();
+        BufferReadOnly();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "image overwrite proof: %s\n", error.what());
         return 1;

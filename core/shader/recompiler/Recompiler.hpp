@@ -773,6 +773,10 @@ struct DescriptorBinding {
     std::vector<std::uint32_t> bufferExtent;
     std::vector<std::uint32_t> bufferReadBound;
     std::vector<ImageOverwrite> imageOverwrites;
+    // Where a compute program's writes through each guest buffer element can land (one entry per
+    // element of a GuestBuffers binding, empty otherwise; see BufferStoreBound). A driver may
+    // narrow the element's pending-write note to BufferStoreRange of the dispatch.
+    std::vector<BufferStoreBound> bufferStoreBounds;
 };
 
 struct ImageTableEntryPoison {

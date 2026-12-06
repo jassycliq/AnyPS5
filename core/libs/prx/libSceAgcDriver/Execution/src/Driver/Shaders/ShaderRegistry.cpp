@@ -3338,6 +3338,26 @@ ShaderSnapshot PrepareStencilCopyPixelProgram(bool multisampled) {
     return copy;
 }
 
+void RequireShaderFields(const Shader& fields) {
+    require(fields.file_header == 0x34333231u && fields.version == 0x18u, "invalid shader header");
+    require(fields.header_size >= sizeof(Shader), "shader header is smaller than its fixed fields");
+    require(fields.shader_size != 0 && (fields.shader_size & 3u) == 0, "invalid shader size");
+}
+
+ShaderSnapshot SnapshotOfPlacedShader(const Shader& fields, const void* header) {
+    const auto* code = const_cast<const void*>(fields.code);
+    ShaderSnapshot snapshot{reinterpret_cast<std::uintptr_t>(code), reinterpret_cast<std::uintptr_t>(header), fields.type, {}, {}};
+    snapshot.code.resize(fields.shader_size / sizeof(std::uint32_t));
+    std::memcpy(snapshot.code.Mutable().data(), code, fields.shader_size);
+    snapshot.header.resize(fields.header_size);
+    std::memcpy(snapshot.header.data(), header, fields.header_size);
+    return snapshot;
+}
+
+std::shared_ptr<const RegisteredShaderState> DecodeRegistration(const ShaderSnapshot& snapshot) {
+    return std::make_shared<const RegisteredShaderState>(DecodeRegisteredState(snapshot));
+}
+
 std::shared_ptr<const ShaderRegistry> Driver::RegisteredShaders() {
     std::lock_guard lock(mutex);
     return shaders;
@@ -3352,18 +3372,12 @@ void Driver::RegisterShader(const Shader* shader) {
     GuestMemory::CheckRange(shader, sizeof(Shader), 1);
     Shader fields;
     std::memcpy(&fields, static_cast<const void*>(shader), sizeof(Shader));
-    require(fields.file_header == 0x34333231u && fields.version == 0x18u, "invalid shader header");
-    require(fields.header_size >= sizeof(Shader), "shader header is smaller than its fixed fields");
-    require(fields.shader_size != 0 && (fields.shader_size & 3u) == 0, "invalid shader size");
+    RequireShaderFields(fields);
     GuestMemory::CheckRange(shader, fields.header_size, 1);
     const auto* code = const_cast<const void*>(fields.code);
     GuestMemory::CheckRange(code, fields.shader_size, 256);
     require(!RawGraphicsDrawnIn(reinterpret_cast<std::uintptr_t>(code), reinterpret_cast<std::uintptr_t>(code) + fields.shader_size), "a shader was registered over a graphics program that was drawn without registration");
-    ShaderSnapshot snapshot{reinterpret_cast<std::uintptr_t>(code), reinterpret_cast<std::uintptr_t>(shader), fields.type, {}, {}};
-    snapshot.code.resize(fields.shader_size / sizeof(std::uint32_t));
-    std::memcpy(snapshot.code.Mutable().data(), code, fields.shader_size);
-    snapshot.header.resize(fields.header_size);
-    std::memcpy(snapshot.header.data(), static_cast<const void*>(shader), fields.header_size);
+    ShaderSnapshot snapshot = SnapshotOfPlacedShader(fields, static_cast<const void*>(shader));
 
     transaction.Hold();
     {
@@ -3390,7 +3404,7 @@ void Driver::RegisterShader(const Shader* shader) {
         if (device == nullptr) device = std::make_shared<VulkanDevice>();
         localDevice = device;
     }
-    snapshot.registeredState = std::make_shared<const RegisteredShaderState>(DecodeRegisteredState(snapshot));
+    snapshot.registeredState = DecodeRegistration(snapshot);
     {
         std::lock_guard lock(mutex);
         if (shaders != nullptr) {

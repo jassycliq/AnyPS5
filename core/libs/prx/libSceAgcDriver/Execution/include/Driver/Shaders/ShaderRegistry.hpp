@@ -326,6 +326,20 @@ bool VertexWorkgroupRequired(const QueueState& queue, const ShaderRegistry& regi
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnostics(const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::ShaderPreparationContext* preparation = nullptr);
 
+// The fixed-field checks a shader binary must pass before it is registered: header magic and
+// version, a header no smaller than its fixed fields, and a nonzero code size in whole words.
+void RequireShaderFields(const Shader& fields);
+// The registration snapshot of a shader binary placed at its code address: `fields` are its fixed
+// fields, its header_size header bytes are at `header` and its shader_size code bytes at
+// fields.code. Both are copied; the caller has checked they are readable.
+ShaderSnapshot SnapshotOfPlacedShader(const Shader& fields, const void* header);
+// The static register state a registered shader carries, decoded from its snapshot's header.
+std::shared_ptr<const RegisteredShaderState> DecodeRegistration(const ShaderSnapshot& snapshot);
+// The registration snapshot of a stored shader image: its fixed header with self-relative pointers
+// and a null code pointer, then its code at header_size. The image is placed in host memory as
+// sceAgcCreateShader places a binary, so the snapshot and its registered state are the ones
+// registering it would give, at a host code address. Throws on a malformed image.
+ShaderSnapshot SnapshotOfShaderImage(std::span<const std::byte> image);
 std::uint64_t NullPixelProgramAddress();
 ShaderSnapshot PrepareNullPixelProgram(const VulkanDevice& device);
 std::uint64_t DepthCopyPixelProgramAddress(bool multisampled);

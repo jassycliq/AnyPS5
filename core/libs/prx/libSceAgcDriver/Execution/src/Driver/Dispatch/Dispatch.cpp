@@ -1344,6 +1344,22 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         std::array<std::uint32_t, 3> counts{};
         if (localDevice->CheckColdIndirectArguments(indirectArguments, counts) == VulkanDevice::ColdIndirectResult::Empty) {
             noteColdIndirectSkip(address, compiledResult->spirv.size(), indirectArguments, counts);
+            // The skip spares the pipeline build only for this dispatch: the check itself waits
+            // for the arguments' producer under the GpuMutex, and a shader whose cold dispatches
+            // keep coming out empty would pay it at every dispatch, since nothing else builds its
+            // pipeline. So the first empty check starts the build in the background (once per
+            // pipeline: ComputePipelineAhead answers Start once); once it is built, the dispatch
+            // takes the GPU path, where empty arguments cost the GPU nothing.
+            if (localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start) {
+                try {
+                    SubmitComputePrebuild([localDevice, compiledResult, address] {
+                        try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
+                    });
+                } catch (...) {
+                    localDevice->AbandonComputePipelineAhead(*compiledResult);
+                    throw;
+                }
+            }
             auto& resolved = resolvedAhead();
             resolved.erase(currentPacketOffset());
             if (resolved.empty()) gateOpened() = true;

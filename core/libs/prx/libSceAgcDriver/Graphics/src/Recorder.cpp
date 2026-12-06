@@ -863,6 +863,10 @@ struct HookSyncOutcomes {
 struct HookSyncTotals {
     std::uint64_t count = 0;
     HookSyncOutcomes outcomes;
+    // Syncs whose target was the open batch (its work not submitted when the access came), and
+    // syncs that waited with the GpuMutex held (a nested acquisition, or APS5_HOOK_LOCKED_WAIT).
+    std::uint64_t openTargets = 0;
+    std::uint64_t lockedWaits = 0;
     std::uint64_t rangeBytes = 0;
     std::uint64_t accessBytes = 0;
     double waitedMs = 0;
@@ -1019,12 +1023,12 @@ void ReportHookSyncs(HookSyncStats& stats) {
         std::snprintf(text, sizeof(text), " 0x%llx+0x%llx: %llu/%.0fms u%llu", static_cast<unsigned long long>(ranges[i].first->first), static_cast<unsigned long long>(ranges[i].first->second - ranges[i].first->first), count(ranges[i].second->count), ranges[i].second->waitedMs, count(ranges[i].second->unrun));
         report += text;
     }
-    report += "; top by wait (queue packet site frames: count/ms, unchanged open/unsignaled/signaled, changed, stores, avg range/access):";
+    report += "; top by wait (queue packet site frames: count/ms, unchanged open/unsignaled/signaled, changed, stores, target open, waited locked, avg range/access):";
     for (std::size_t i = 0; i < hot.size() && i < 10; ++i) {
         const auto& key = *hot[i].first;
         const auto& totals = *hot[i].second;
         const auto& k = totals.outcomes;
-        std::snprintf(text, sizeof(text), " [0x%x %s %s +0x%llx/+0x%llx/+0x%llx/+0x%llx/+0x%llx/+0x%llx: %llu/%.0fms u%llu/%llu/%llu c%llu s%llu %.0fK/%.0fK]", key.queue, PacketName(key.opcode).c_str(), GuestMemory::ReadSiteName(key.site), key.frames[0], key.frames[1], key.frames[2], key.frames[3], key.frames[4], key.frames[5], count(totals.count), totals.waitedMs, count(k.unchangedOpen), count(k.unchangedPending), count(k.unchangedSignaled), count(k.changed), count(k.stores), totals.rangeBytes / 1024.0 / totals.count, totals.accessBytes / 1024.0 / totals.count);
+        std::snprintf(text, sizeof(text), " [0x%x %s %s +0x%llx/+0x%llx/+0x%llx/+0x%llx/+0x%llx/+0x%llx: %llu/%.0fms u%llu/%llu/%llu c%llu s%llu o%llu l%llu %.0fK/%.0fK]", key.queue, PacketName(key.opcode).c_str(), GuestMemory::ReadSiteName(key.site), key.frames[0], key.frames[1], key.frames[2], key.frames[3], key.frames[4], key.frames[5], count(totals.count), totals.waitedMs, count(k.unchangedOpen), count(k.unchangedPending), count(k.unchangedSignaled), count(k.changed), count(k.stores), count(totals.openTargets), count(totals.lockedWaits), totals.rangeBytes / 1024.0 / totals.count, totals.accessBytes / 1024.0 / totals.count);
         report += text;
     }
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", report.c_str());
@@ -1051,6 +1055,8 @@ public:
             before.resize(bytes);
             std::memcpy(before.data(), reinterpret_cast<const void*>(address), bytes);
         }
+        // The hook's wait drops the mutex only from the outermost acquisition (SyncThrough).
+        locked = HookLockedWait() || GuestMemory::GpuMutex().DepthOnThisThread() != 1;
         start = std::chrono::steady_clock::now();
     }
     ~HookSyncScope() {
@@ -1061,6 +1067,8 @@ public:
         auto& totals = stats.byKey[key];
         ++totals.count;
         totals.waitedMs += ms;
+        if (locked) ++totals.lockedWaits;
+        if (info.has_value() && info->open) ++totals.openTargets;
         totals.accessBytes += bytes;
         ++stats.count;
         stats.waitedMs += ms;
@@ -1119,6 +1127,7 @@ private:
     HookSyncKey key{};
     std::vector<std::byte> before;
     std::chrono::steady_clock::time_point start;
+    bool locked = false;
 };
 
 // Attribution of the hook's recorded-store syncs (source 2: a pending image's write-back or a unit

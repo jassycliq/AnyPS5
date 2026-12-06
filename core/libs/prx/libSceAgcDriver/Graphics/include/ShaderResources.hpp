@@ -106,6 +106,24 @@ public:
 private:
     const ShaderRecompiler::ImageOverwriteDispatch* previous;
 };
+// The direct dispatch being recorded on this thread, for the store bounds of its written buffers
+// (ShaderRecompiler::BufferStoreRange): set by the dispatch packet around its synchronous work and
+// by its queued item, and used only by a recorded dispatch of the same program and grid.
+struct StoreBoundDispatch {
+    std::uint64_t program = 0;
+    ShaderRecompiler::ImageOverwriteDispatch facts{};
+};
+const StoreBoundDispatch*& CurrentStoreBoundDispatch();
+class StoreBoundDispatchScope {
+public:
+    explicit StoreBoundDispatchScope(const StoreBoundDispatch* dispatch) : previous(CurrentStoreBoundDispatch()) { CurrentStoreBoundDispatch() = dispatch; }
+    ~StoreBoundDispatchScope() { CurrentStoreBoundDispatch() = previous; }
+    StoreBoundDispatchScope(const StoreBoundDispatchScope&) = delete;
+    StoreBoundDispatchScope& operator=(const StoreBoundDispatchScope&) = delete;
+
+private:
+    const StoreBoundDispatch* previous;
+};
 std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, const GuestTextureResource& resource, std::uint32_t firstLayer, std::uint32_t layerCount);
 // Whether `image` is still the storage cache's image of its surface (what CachedStorageSurface
 // would return); a true answer counts as a use for the cache's eviction order, as a lookup would.
@@ -307,7 +325,10 @@ public:
     // once the work completed.
     // storeKey names the use for the store-reach narrowing when program is 0 (a draw's
     // DrawStoreKey, given only when the draw registers a completion that learns it).
-    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0, std::uint64_t storeKey = 0, const DrawBindings* bindings = nullptr);
+    // storeFacts: the direct dispatch this use records, when its grid and user data are known; the
+    // pending-write notes of written elements with proved store bounds then cover only the bytes
+    // the dispatch can store (see storeBounds).
+    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0, std::uint64_t storeKey = 0, const DrawBindings* bindings = nullptr, const ShaderRecompiler::ImageOverwriteDispatch* storeFacts = nullptr);
     void WatchSynchronousUse();
     void WriteBackBuffers();
     // After CheckFaults or WriteBackBuffers of a dispatch of program: teaches the store-reach
@@ -825,6 +846,16 @@ private:
     // Guest buffer elements bound read-only: each use of this object skips that many pending-write
     // notes (counted in MarkGpuWrites for the [buffers] line).
     std::size_t readOnlyBuffers = 0;
+    // Written guest buffer elements whose stores the recompiler bounded (bufferStoreBounds), with
+    // the V#'s base, bound size and stride; swizzled and ADD_TID V#s are left out.
+    struct StoreBoundElement {
+        std::uint64_t address = 0;
+        std::size_t size = 0;
+        std::uint32_t stride = 0;
+        ShaderRecompiler::BufferStoreBound proof{};
+    };
+    std::vector<StoreBoundElement> storeBounds;
+    bool narrowProvenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, const ShaderRecompiler::ImageOverwriteDispatch& facts, std::vector<std::pair<std::uint64_t, std::uint64_t>>& narrowed) const;
     std::chrono::steady_clock::time_point lastFullWalk = std::chrono::steady_clock::now();
     std::uint64_t walkImportGeneration = HostImportSetGeneration();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writeOnlyRanges;

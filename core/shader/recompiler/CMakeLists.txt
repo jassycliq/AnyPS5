@@ -263,6 +263,7 @@ function(add_shader_recompiler target runtimeTarget)
     set(shaderCacheReviewedNames
             BdaAbi::OtherFaults
             BdaAbi::RangesOrdered
+            BufferStoreRange
             BuildBarycentricGeometryShader
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey

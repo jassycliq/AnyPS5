@@ -7399,7 +7399,11 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     }
     {
         const Graphics::Recorder::WriterProgramScope writer(record.programAddress, record.indirect);
-        resources.MarkGpuWrites(recorder, record.programAddress, static_cast<std::uint32_t>(faultToken));
+        // The grid and user data of this direct dispatch, when the packet that recorded it set them
+        // for this program and grid (see StoreBoundDispatch).
+        const ShaderRecompiler::ImageOverwriteDispatch* storeFacts = nullptr;
+        if (const auto* bound = Graphics::CurrentStoreBoundDispatch(); bound != nullptr && !record.indirect && bound->program == record.programAddress && bound->facts.groups == std::array<std::uint32_t, 3>{record.x, record.y, record.z}) storeFacts = &bound->facts;
+        resources.MarkGpuWrites(recorder, record.programAddress, static_cast<std::uint32_t>(faultToken), 0, nullptr, storeFacts);
     }
     if (record.htileClear.has_value()) {
         Graphics::QueueHtileDepthClear(*htileDispatch, record.htileClear->first, record.htileClear->second);

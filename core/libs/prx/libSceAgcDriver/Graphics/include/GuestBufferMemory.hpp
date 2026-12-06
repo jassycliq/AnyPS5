@@ -537,6 +537,9 @@ public:
     std::size_t DeclaredWriteCount() const { return addressStores ? declaredWrites : writes.size(); }
     // Whether any written range lives in a copied buffer, so a write-back must run once the GPU is done.
     bool HasCopiedWrites() const;
+    // Whether [begin, end) lies in one region served in place by a host import, so the GPU stores
+    // there and nothing is copied or written back.
+    bool WrittenInPlace(std::uint64_t begin, std::uint64_t end) const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
     void MarkDirectWrites() const;

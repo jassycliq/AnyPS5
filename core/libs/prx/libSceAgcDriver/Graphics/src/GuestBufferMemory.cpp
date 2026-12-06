@@ -12125,6 +12125,11 @@ bool GuestBufferMemory::HasCopiedWrites() const {
     return false;
 }
 
+bool GuestBufferMemory::WrittenInPlace(std::uint64_t begin, std::uint64_t end) const {
+    const auto* found = owner(begin, end);
+    return found != nullptr && found->direct != nullptr && found->begin <= begin && end <= found->end;
+}
+
 bool GuestBufferMemory::CopiedWritesOverlap(std::uint64_t address, std::size_t bytes) const {
     if (bytes == 0) return false;
     for (const auto& [begin, end] : writes) {

@@ -1400,6 +1400,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         overwriteDispatch->userCount = static_cast<std::uint32_t>(std::min<std::size_t>(userData.size(), overwriteDispatch->userData.size()));
     }
     const Graphics::OverwriteDispatchScope overwriteScope(overwriteDispatch ? &*overwriteDispatch : nullptr);
+    std::optional<Graphics::StoreBoundDispatch> storeBound;
+    if (overwriteDispatch) storeBound.emplace(Graphics::StoreBoundDispatch{address, *overwriteDispatch});
+    const Graphics::StoreBoundDispatchScope storeBoundScope(storeBound ? &*storeBound : nullptr);
     static const bool traceIo = std::getenv("APS5_TRACE_DISPATCH_IO") != nullptr;
     if (traceIo) {
 
@@ -1489,7 +1492,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         } catch (const std::bad_alloc&) {
         }
         itemCommits.fetch_add(1, std::memory_order_relaxed);
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader] {
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader, storeBound] {
+            // Every queued dispatch sets its own facts (or none), so a drain that runs it inside
+            // another packet's scope never borrows that packet's grid or user data.
+            const Graphics::StoreBoundDispatchScope storeBoundScope(storeBound ? &*storeBound : nullptr);
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(0x15, queueId);
             if (const auto hook = dispatchItemHook.load(std::memory_order_acquire)) hook(snapshots);

@@ -2338,6 +2338,11 @@ const ShaderRecompiler::ImageOverwriteDispatch*& OverwriteDispatch() {
     return dispatch;
 }
 
+const StoreBoundDispatch*& CurrentStoreBoundDispatch() {
+    thread_local const StoreBoundDispatch* dispatch = nullptr;
+    return dispatch;
+}
+
 std::shared_ptr<StorageTexture> CachedStorageSurface(const Context& context, const GuestTextureResource& resource) {
     return cachedStorageTexture(context, {}, resource, 0);
 }
@@ -2630,6 +2635,15 @@ struct BufferWriteCounters {
     std::atomic<std::uint64_t> elements{0};
     std::atomic<std::uint64_t> readOnly{0};
     std::atomic<std::uint64_t> notesSkipped{0};
+    // Store bounds (narrowProvenWrites): written-element notes cut to the bytes the dispatch can
+    // store, the bytes cut, and the notes kept whole by reason.
+    std::atomic<std::uint64_t> boundNarrowed{0};
+    std::atomic<std::uint64_t> boundBytesCut{0};
+    std::atomic<std::uint64_t> boundNoFacts{0};
+    std::atomic<std::uint64_t> boundAddressStores{0};
+    std::atomic<std::uint64_t> boundRangeRefused{0};
+    std::atomic<std::uint64_t> boundShared{0};
+    std::atomic<std::uint64_t> boundNotInPlace{0};
     std::atomic<std::int64_t> lastReport{0};
 };
 
@@ -3082,6 +3096,12 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                         const std::uint32_t readBound = element < binding.bufferReadBound.size() ? binding.bufferReadBound[element] : 0u;
                         const auto index = addGuestBuffer(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4), target, indexAddress, indexBytes, written, atomic, read, extent, readBound, noteWritten);
                         allocations[index].program = shader.programAddress;
+                        if (element < binding.bufferStoreBounds.size() && binding.bufferStoreBounds[element].proved && allocations[index].guest && allocations[index].written) {
+                            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4);
+                            const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+                            // A swizzled or ADD_TID V# addresses bytes the affine bound does not model.
+                            if (!descriptor.SwizzleEnabled() && !descriptor.AddTid()) storeBounds.push_back({allocations[index].address, allocations[index].size, descriptor.Stride(), binding.bufferStoreBounds[element]});
+                        }
                         traceWideDescriptor(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4), allocations[index].size, shader.programAddress, binding.binding, element, written, read, atomic, readBound, extent);
                         const bool classified = element < binding.bufferWritten.size() && element < binding.bufferRead.size() && element < binding.bufferAtomic.size();
                         allocations[index].writeOnly = classified && allocations[index].guest && allocations[index].written && binding.bufferWritten[element] && !read && !atomic;
@@ -8926,7 +8946,67 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftI
     return reads;
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token, std::uint64_t storeKey, const DrawBindings* bindings) {
+bool ShaderResources::narrowProvenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, const ShaderRecompiler::ImageOverwriteDispatch& facts, std::vector<std::pair<std::uint64_t, std::uint64_t>>& narrowed) const {
+    // One entry per bound range: the union of its proved elements' store ranges. A range is cut
+    // only when every declared write of exactly that range comes from a proved element (another
+    // element or descriptor may bind the same bytes unproved) and the GPU stores it in place, so
+    // no copy-back or write-back can touch the bytes left out.
+    struct Cut {
+        std::uint64_t begin;
+        std::uint64_t end;
+        std::uint64_t low = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t high = 0;
+        std::size_t proved = 0;
+        bool refused = false;
+    };
+    std::vector<Cut> cuts;
+    for (const auto& element : storeBounds) {
+        const std::uint64_t begin = element.address;
+        const std::uint64_t end = element.address + element.size;
+        auto found = std::find_if(cuts.begin(), cuts.end(), [&](const Cut& cut) { return cut.begin == begin && cut.end == end; });
+        if (found == cuts.end()) found = cuts.insert(cuts.end(), Cut{begin, end});
+        ++found->proved;
+        const auto range = ShaderRecompiler::BufferStoreRange(element.proof, facts, element.stride);
+        if (!range) {
+            found->refused = true;
+            continue;
+        }
+        // Whole 16-byte granules: a narrow store may be done as a wider read-modify-write.
+        const std::uint64_t low = std::max(begin, (begin + range->first) & ~std::uint64_t{15});
+        const std::uint64_t high = std::min(end, (begin + range->second + 15u) & ~std::uint64_t{15});
+        if (low >= high) continue;
+        found->low = std::min(found->low, low);
+        found->high = std::max(found->high, high);
+    }
+    const bool profiled = BuildProfiled();
+    auto& counters = BufferWrites();
+    bool changed = false;
+    narrowed.assign(declared.begin(), declared.end());
+    for (const auto& cut : cuts) {
+        const auto same = static_cast<std::size_t>(std::count_if(declared.begin(), declared.end(), [&](const auto& write) { return write.first == cut.begin && write.second == cut.end; }));
+        if (same == 0) continue;
+        const char* refusal = cut.refused ? "range" : same != cut.proved ? "shared" : !guestMemory.WrittenInPlace(cut.begin, cut.end) ? "copied" : nullptr;
+        if (refusal != nullptr) {
+            if (profiled) (refusal[0] == 'r' ? counters.boundRangeRefused : refusal[0] == 's' ? counters.boundShared : counters.boundNotInPlace).fetch_add(same, std::memory_order_relaxed);
+            continue;
+        }
+        // No store can land in the range at all (every store out of bounds): note nothing for it.
+        const bool none = cut.low >= cut.high;
+        for (auto& write : narrowed) {
+            if (write.first != cut.begin || write.second != cut.end) continue;
+            write = none ? std::pair<std::uint64_t, std::uint64_t>{cut.begin, cut.begin} : std::pair<std::uint64_t, std::uint64_t>{cut.low, cut.high};
+        }
+        if (profiled) {
+            counters.boundNarrowed.fetch_add(same, std::memory_order_relaxed);
+            counters.boundBytesCut.fetch_add(same * ((cut.end - cut.begin) - (none ? 0 : cut.high - cut.low)), std::memory_order_relaxed);
+        }
+        changed = true;
+    }
+    if (changed) std::erase_if(narrowed, [](const auto& write) { return write.second <= write.first; });
+    return changed;
+}
+
+void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token, std::uint64_t storeKey, const DrawBindings* bindings, const ShaderRecompiler::ImageOverwriteDispatch* storeFacts) {
     std::optional<WriteWatch::OriginScope> watchScope;
     if (WriteWatch::Tracking()) watchScope.emplace(watchUse(recorder.OpenSerial(), program, token, nullptr));
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
@@ -8970,13 +9050,26 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     const auto& writes = guestMemory.Writes();
     const auto declared = guestMemory.DeclaredWriteCount();
+    // The pending-write notes of proved written elements cover only the bytes this dispatch can
+    // store; the direct-write marks below stay whole. A use that also stores through addresses
+    // keeps them whole too: an address store may land anywhere in its reach.
+    std::span<const std::pair<std::uint64_t, std::uint64_t>> noted = std::span(writes).first(declared);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> narrowed;
+    if (!storeBounds.empty()) {
+        const bool addressStores = usesBda && !bdaReadOnly;
+        if (storeFacts != nullptr && !addressStores) {
+            if (narrowProvenWrites(noted, *storeFacts, narrowed)) noted = narrowed;
+        } else if (BuildProfiled()) {
+            (addressStores ? BufferWrites().boundAddressStores : BufferWrites().boundNoFacts).fetch_add(storeBounds.size(), std::memory_order_relaxed);
+        }
+    }
     if (StoreReach::ModeSetting() != StoreReach::Mode::Off && declared < writes.size()) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> spans(writes.begin() + static_cast<std::ptrdiff_t>(declared), writes.end());
         StoreReach::ClipMirrorSpans(program != 0 ? program : storeKey, NeedsCompletion(), spans);
-        recorder.NotePendingWrites(std::span(writes).first(declared));
+        recorder.NotePendingWrites(noted);
         recorder.NotePendingMirrorSpans(spans);
     } else {
-        recorder.NotePendingWrites(std::span(writes).first(declared));
+        recorder.NotePendingWrites(noted);
         recorder.NotePendingMirrorSpans(std::span(writes).subspan(declared));
     }
     if (usesBda && !bdaReadOnly) {
@@ -9004,6 +9097,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
     const auto readOnly = counters.readOnly.load();
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] descriptor elements bound (cumulative): %llu total, %llu written, %llu read-only; %llu pending-write notes skipped\n", static_cast<unsigned long long>(elements), static_cast<unsigned long long>(elements - readOnly), static_cast<unsigned long long>(readOnly), static_cast<unsigned long long>(counters.notesSkipped.load()));
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] moved read-only elements under a recorded GPU write (cumulative): %llu read in place on a cached set, %llu refused and rebuilt\n", static_cast<unsigned long long>(MovedInPlace().taken.load()), static_cast<unsigned long long>(MovedInPlace().refused.load()));
+    AgcDriver::ProfilePrint_nid_no_patch("[buffers] store bounds (cumulative): %llu written-element notes cut to the dispatch's stores, %.1f MiB left out; kept whole: %llu no direct grid, %llu address stores, %llu grid refused, %llu range shared, %llu not in place\n", static_cast<unsigned long long>(counters.boundNarrowed.load()), static_cast<double>(counters.boundBytesCut.load()) / 1048576.0, static_cast<unsigned long long>(counters.boundNoFacts.load()), static_cast<unsigned long long>(counters.boundAddressStores.load()), static_cast<unsigned long long>(counters.boundRangeRefused.load()), static_cast<unsigned long long>(counters.boundShared.load()), static_cast<unsigned long long>(counters.boundNotInPlace.load()));
 }
 
 void ShaderResources::CheckFaults() const {

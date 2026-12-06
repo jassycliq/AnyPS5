@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Retranslate.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PrewarmGate.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TranslationRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -13,11 +14,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <span>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -553,6 +557,117 @@ VerifySummary VerifyExisting(const VulkanDevice& device, const std::filesystem::
             if (printed++ < 20u) std::printf("verify: %s at 0x%llx failed: %s\n", stageName(record->stage).c_str(), static_cast<unsigned long long>(record->entryAddress), error.what());
         }
     }
+    return summary;
+}
+
+namespace {
+
+// Requests planned from images are translated after every request the title met.
+constexpr std::uint64_t ImportedImageFirstUse = std::uint64_t{1} << 40u;
+
+// Calls `visit` with the path and bytes of each stored shader image under `folder`, at any depth:
+// a file that starts with the shader header magic and version. `visit` returns false to stop.
+// Returns how many other files were met.
+template<typename TVisit>
+std::uint64_t forEachImage(const std::filesystem::path& folder, TVisit&& visit) {
+    constexpr std::uint64_t LargestImage = std::uint64_t{64} << 20u;
+    std::uint64_t others = 0;
+    std::error_code error;
+    for (std::filesystem::recursive_directory_iterator item(folder, std::filesystem::directory_options::skip_permission_denied, error), end; !error && item != end; item.increment(error)) {
+        std::error_code fileError;
+        if (!item->is_regular_file(fileError) || fileError) continue;
+        const auto size = item->file_size(fileError);
+        std::ifstream file(item->path(), std::ios::binary);
+        std::array<std::uint32_t, 2> head{};
+        if (fileError || size < sizeof(head) || size > LargestImage || !file.read(reinterpret_cast<char*>(head.data()), sizeof(head)) || head[0] != 0x34333231u || head[1] != 0x18u) {
+            ++others;
+            continue;
+        }
+        std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+        std::memcpy(bytes.data(), head.data(), sizeof(head));
+        if (!file.read(reinterpret_cast<char*>(bytes.data() + sizeof(head)), static_cast<std::streamsize>(size - sizeof(head)))) {
+            ++others;
+            continue;
+        }
+        if (!visit(std::span<const std::byte>(bytes))) break;
+    }
+    return others;
+}
+
+// A refusal reason with its addresses and numbers taken out, so refusals group by kind.
+std::string reasonKey(std::string_view prefix, std::string_view text) {
+    std::string key(prefix);
+    for (std::size_t index = 0; index < text.size() && key.size() < 120u; ++index) {
+        if (std::isdigit(static_cast<unsigned char>(text[index]))) {
+            key += '#';
+            while (index + 1 < text.size() && (std::isxdigit(static_cast<unsigned char>(text[index + 1])) || text[index + 1] == 'x')) ++index;
+            continue;
+        }
+        key += text[index];
+    }
+    return key;
+}
+
+}
+
+ImageImportSummary ImportImages(const VulkanDevice& device, const std::filesystem::path& folder, const std::filesystem::path& store) {
+    ImageImportSummary summary;
+    const auto contents = Store::Read(store, Store::ReadMode::Index);
+    const auto tool = TranslationRecorder::DeviceTargetRecord(device, Store::ProcessKind::Tool);
+    ensureTarget(store, contents, tool);
+    std::unordered_set<Store::RequestId, Store::RequestIdHash> known;
+    for (const auto& request : contents.requests) known.insert(request.id);
+    std::unordered_set<Store::CodeId, Store::CodeIdHash> knownCode;
+    for (const auto& [code, location] : contents.code) knownCode.insert(code);
+    const auto current = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    std::vector<Store::Record> records;
+    const auto flush = [&] {
+        if (records.empty()) return;
+        if (!Store::Append(store, records)) summary.storeFailed = true;
+        records.clear();
+    };
+    summary.otherFiles = forEachImage(folder, [&](std::span<const std::byte> bytes) {
+        ++summary.images;
+        std::optional<DriverDetail::ShaderSnapshot> snapshot;
+        try {
+            snapshot.emplace(DriverDetail::SnapshotOfShaderImage(bytes));
+        } catch (const std::exception& error) {
+            ++summary.refused[reasonKey("unreadable image: ", error.what())];
+            return true;
+        }
+        ++summary.imagesByType[std::min<std::size_t>(snapshot->type, summary.imagesByType.size() - 1u)];
+        const auto planned = DriverDetail::PlanRegistrationRequests(*snapshot, device);
+        if (planned.requests.empty()) {
+            ++summary.refused[reasonKey(planned.deferred ? "deferred: " : "", planned.refusal)];
+            return true;
+        }
+        ++summary.planned;
+        for (const auto& request : planned.requests) {
+            std::vector<std::byte> key;
+            ShaderRecompiler::ShaderDiskCache::BuildKey(request, ShaderRecompiler::HostSubgroupSizeOf(request), key);
+            const auto id = Store::RequestIdOf(key);
+            if (known.contains(id)) {
+                ++summary.alreadyStored;
+                continue;
+            }
+            const auto address = request.shader.codeAddress;
+            auto record = requestRecord(request, id, current, tool.targetId, Store::Origin::ImportedImage, address, address, ImportedImageFirstUse, 0u);
+            record.flags = Store::AddressFromRequest;
+            const auto decoded = Store::DecodeCompactRequest(record.compact, Store::CompactCodecVersion, request.shader.code, address, request.target);
+            if (decoded == nullptr || !ShaderRecompiler::ShaderDiskCache::RebuildsKey(decoded->request, key)) {
+                ++summary.refused["request: does not rebuild its key from its record"];
+                continue;
+            }
+            if (knownCode.insert(record.code).second) records.push_back(Store::EncodeCode(record.code, request.shader.code));
+            records.push_back(Store::Encode(record));
+            known.insert(id);
+            ++summary.imported;
+            ++summary.importedByStage[std::min<std::size_t>(record.stage, 7u)];
+            if (records.size() >= AppendBatch) flush();
+        }
+        return true;
+    });
+    flush();
     return summary;
 }
 

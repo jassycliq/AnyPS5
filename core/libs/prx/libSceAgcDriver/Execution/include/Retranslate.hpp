@@ -38,6 +38,25 @@ struct ImportSummary {
 // entry with an address has its request in the store.
 [[nodiscard]] std::optional<ImportSummary> ImportFolder(const VulkanDevice& device, const std::filesystem::path& folder, const std::filesystem::path& store, bool markCaptured);
 
+struct ImageImportSummary {
+    std::uint64_t images = 0;
+    std::uint64_t otherFiles = 0;
+    std::uint64_t planned = 0;
+    std::uint64_t imported = 0;
+    std::uint64_t alreadyStored = 0;
+    std::array<std::uint64_t, 16> imagesByType{};
+    std::array<std::uint64_t, 8> importedByStage{};
+    // Images whose registration plans nothing, and requests not imported, by reason.
+    std::map<std::string, std::uint64_t> refused;
+    bool storeFailed = false;
+};
+
+// Imports into `store` the translation requests that registering each stored shader image under
+// `folder` would prepare: files that start with the shader header magic and version, at any depth.
+// Each request is planned as the title's registration plans it, at a host code address, and kept
+// only when its record rebuilds its disk key; requests whose ids the store holds are skipped.
+[[nodiscard]] ImageImportSummary ImportImages(const VulkanDevice& device, const std::filesystem::path& folder, const std::filesystem::path& store);
+
 struct PassOptions {
     std::filesystem::path store;
     std::uint32_t workers = 1;

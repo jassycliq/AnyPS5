@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Retranslate.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TranslationRecorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TranslationRequestStore.hpp"
 #include "ShaderDiskCache.hpp"
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <set>
 #include <iostream>
@@ -241,6 +243,49 @@ int CheckImageRequests(const std::filesystem::path& store) {
     return 0;
 }
 
+void WriteFile(const std::filesystem::path& path, std::span<const std::byte> bytes) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    Require(static_cast<bool>(file), "cannot write a test image file");
+}
+
+// Imports a folder holding the image, a truncated image and an unrelated file: the registration's
+// store already holds both requests, a fresh store gets them once, as imported-image records.
+int CheckImageImport(const std::filesystem::path& store) {
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    const auto folder = store.parent_path() / "images";
+    const auto bytes = ImageBytes(StoredCompute());
+    WriteFile(folder / "nested" / "compute.bin", bytes);
+    auto truncated = bytes;
+    truncated.pop_back();
+    WriteFile(folder / "truncated.bin", truncated);
+    const std::array<std::byte, 16> unrelated{};
+    WriteFile(folder / "unrelated.bin", unrelated);
+    const auto planned = AgcDriver::DriverDetail::PlanRegistrationRequests(AgcDriver::DriverDetail::SnapshotOfShaderImage(bytes), *device);
+    const auto ids = IdsOf(planned);
+
+    const auto known = AgcDriver::Retranslate::ImportImages(*device, folder, store);
+    Require(known.images == 2u && known.otherFiles == 1u && known.planned == 1u, "the image folder was not walked as two images and one other file");
+    Require(known.imported == 0u && known.alreadyStored == 2u && !known.storeFailed, "requests the registration recorded were imported again");
+    Require(known.refused.size() == 1u && known.refused.begin()->first.starts_with("unreadable image: ") && known.refused.begin()->second == 1u, "the truncated image was not refused as unreadable");
+
+    const auto fresh = store.parent_path() / "fresh" / std::string(Store::FileName);
+    std::filesystem::create_directories(fresh.parent_path());
+    const auto first = AgcDriver::Retranslate::ImportImages(*device, folder, fresh);
+    Require(first.imported == 2u && first.importedByStage[0] == 2u && first.alreadyStored == 0u && !first.storeFailed, "the image's requests were not imported into a fresh store");
+    const auto again = AgcDriver::Retranslate::ImportImages(*device, folder, fresh);
+    Require(again.imported == 0u && again.alreadyStored == 2u, "importing the same images twice stored their requests twice");
+    std::set<Store::RequestId> imported;
+    for (const auto& record : Store::Read(fresh, Store::ReadMode::Full).requests) {
+        if (record.origin == Store::Origin::ImportedImage) imported.insert(record.id);
+    }
+    Require(imported == ids, "the fresh store's imported-image records are not the image's requests");
+    std::cout << "image folder import stores the image's requests once\n";
+    return 0;
+}
+
 void SetEnvironment(const char* name, const std::string& value) {
 #ifdef _WIN32
     Require(_putenv_s(name, value.c_str()) == 0, "cannot set a test environment variable");
@@ -294,6 +339,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string_view(argv[1]) == "--register") return RecordRegistration(argv[2]);
         if (argc == 3 && std::string_view(argv[1]) == "--image") return CheckImageRequests(argv[2]);
+        if (argc == 3 && std::string_view(argv[1]) == "--import") return CheckImageImport(argv[2]);
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
         SnapshotMatchesRegistration();
         MalformedImagesRefused();
@@ -305,6 +351,7 @@ int main(int argc, char** argv) {
         const auto store = directory / std::string(Store::FileName);
         Require(RunSelf(argv[0], "--register", store) == 0, "the registering process failed");
         Require(RunSelf(argv[0], "--image", store) == 0, "the image process failed");
+        Require(RunSelf(argv[0], "--import", store) == 0, "the image import process failed");
         std::filesystem::remove_all(directory);
         std::cout << "shader image import checked\n";
         return 0;

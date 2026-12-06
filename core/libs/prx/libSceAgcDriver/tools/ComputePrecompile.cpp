@@ -57,11 +57,12 @@ struct Options {
     std::uint64_t minFreeGigabytes = 20;
     std::optional<std::filesystem::path> store;
     std::optional<std::uint64_t> verifyExisting;
+    std::optional<std::filesystem::path> importImages;
     std::vector<std::string> arguments;
 };
 
 [[noreturn]] void Usage(const std::string& problem) {
-    std::fprintf(stderr, "agc_compute_precompile: %s\nusage: agc_compute_precompile [--cache-dir DIR] [--env-file FILE]... [--busy-file FILE]... [--busy-process EXE]... [--expect-version HEX] [--workers N] [--reserve-mb M] [--until-present N] [--import-versions K] [--no-import] [--import-only] [--list [--json]] [--retranslate | --retranslate-only] [--translate-workers N] [--min-free-gb G] [--store PATH] [--no-busy-check] [--verify-existing N]\n", problem.c_str());
+    std::fprintf(stderr, "agc_compute_precompile: %s\nusage: agc_compute_precompile [--cache-dir DIR] [--env-file FILE]... [--busy-file FILE]... [--busy-process EXE]... [--expect-version HEX] [--workers N] [--reserve-mb M] [--until-present N] [--import-versions K] [--no-import] [--import-only] [--list [--json]] [--retranslate | --retranslate-only] [--translate-workers N] [--min-free-gb G] [--store PATH] [--no-busy-check] [--verify-existing N] [--import-images DIR]\n", problem.c_str());
     std::exit(2);
 }
 
@@ -135,9 +136,10 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--min-free-gb") options.minFreeGigabytes = Number(value(), 10, "--min-free-gb");
         else if (argument == "--store") options.store = std::filesystem::path(value());
         else if (argument == "--verify-existing") options.verifyExisting = Number(value(), 10, "--verify-existing");
+        else if (argument == "--import-images") options.importImages = std::filesystem::path(value());
         else Usage("unknown option " + std::string(argument));
     }
-    if ((options.retranslate || options.retranslateOnly) && options.busyFiles.empty() && options.busyProcesses.empty() && !options.noBusyCheck) Usage("the translation pass needs --busy-file or --busy-process, so it never runs while the title does (or --no-busy-check)");
+    if ((options.retranslate || options.retranslateOnly || options.importImages.has_value()) && options.busyFiles.empty() && options.busyProcesses.empty() && !options.noBusyCheck) Usage("the translation pass needs --busy-file or --busy-process, so it never runs while the title does (or --no-busy-check)");
     if (options.retranslateOnly && options.list && options.json) Usage("--json lists the pipeline predictions, not the translation pass");
     if (options.json && !options.list) Usage("--json needs --list");
     if (options.importOnly && !options.import) Usage("--import-only and --no-import exclude each other");
@@ -278,6 +280,28 @@ void PrintImport(const std::filesystem::path& folder, const AgcDriver::Retransla
     std::printf("translation import %s: %llu variant entries, %llu imported (%s), %llu already stored, refused: %s%s%s in %.1f s\n", folder.filename().string().c_str(), static_cast<unsigned long long>(summary.variants), static_cast<unsigned long long>(summary.imported), stages.empty() ? "none" : stages.c_str(), static_cast<unsigned long long>(summary.alreadyStored), refused.empty() ? "none" : refused.c_str(), summary.captured ? "; marked captured" : "", summary.storeFailed ? "; WRITING THE STORE FAILED" : "", seconds);
 }
 
+void PrintImageImport(const std::filesystem::path& folder, const AgcDriver::Retranslate::ImageImportSummary& summary, double seconds) {
+    static constexpr std::array<const char*, 8> names{"compute", "vertex", "hull", "domain", "geometry", "pixel", "local", "mesh"};
+    std::string types;
+    for (std::size_t type = 0; type < summary.imagesByType.size(); ++type) {
+        if (summary.imagesByType[type] != 0u) types += (types.empty() ? "" : ", ") + std::to_string(summary.imagesByType[type]) + " type " + std::to_string(type);
+    }
+    std::string stages;
+    for (std::size_t stage = 0; stage < names.size(); ++stage) {
+        if (summary.importedByStage[stage] != 0u) stages += (stages.empty() ? "" : ", ") + std::to_string(summary.importedByStage[stage]) + " " + names[stage];
+    }
+    std::printf("image import %s: %llu shader images (%s), %llu other files skipped; %llu images planned requests; %llu requests imported (%s), %llu already stored%s in %.1f s\n", folder.string().c_str(), static_cast<unsigned long long>(summary.images), types.empty() ? "none" : types.c_str(), static_cast<unsigned long long>(summary.otherFiles), static_cast<unsigned long long>(summary.planned), static_cast<unsigned long long>(summary.imported), stages.empty() ? "none" : stages.c_str(), static_cast<unsigned long long>(summary.alreadyStored), summary.storeFailed ? "; WRITING THE STORE FAILED" : "", seconds);
+    std::vector<std::pair<std::uint64_t, std::string>> refused;
+    for (const auto& [reason, count] : summary.refused) refused.emplace_back(count, reason);
+    std::sort(refused.begin(), refused.end(), [](const auto& left, const auto& right) { return left.first != right.first ? left.first > right.first : left.second < right.second; });
+    std::uint64_t rest = 0;
+    for (std::size_t index = 0; index < refused.size(); ++index) {
+        if (index < 12u) std::printf("  not imported: %llu %s\n", static_cast<unsigned long long>(refused[index].first), refused[index].second.c_str());
+        else rest += refused[index].first;
+    }
+    if (rest != 0u) std::printf("  not imported: %llu for %zu other reasons\n", static_cast<unsigned long long>(rest), refused.size() - 12u);
+}
+
 int RunTranslationPass(const Options& options, const std::filesystem::path& root, std::uint64_t version, const std::function<std::optional<std::string>()>& busy) {
     namespace Retranslate = AgcDriver::Retranslate;
     const auto store = options.store.value_or(AgcDriver::Graphics::TranslationStore::DefaultPath());
@@ -303,6 +327,16 @@ int RunTranslationPass(const Options& options, const std::filesystem::path& root
             }
             PrintImport(folder, *summary, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         }
+    }
+    if (options.importImages.has_value()) {
+        if (const auto reason = busy()) {
+            std::fprintf(stderr, "agc_compute_precompile: stopped before importing shader images: %s\n", reason->c_str());
+            return 3;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        const auto summary = Retranslate::ImportImages(device, *options.importImages, store);
+        PrintImageImport(*options.importImages, summary, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+        if (summary.storeFailed) return 1;
     }
     if (options.importOnly) return 0;
     Retranslate::PassOptions pass;
@@ -388,7 +422,7 @@ int Run(const char* self, const Options& options) {
         return 4;
     }
     int status = 0;
-    if (options.retranslateOnly || options.verifyExisting.has_value()) {
+    if (options.retranslateOnly || options.verifyExisting.has_value() || options.importImages.has_value()) {
         status = RunTranslationPass(options, root, version, busy);
         ShaderRecompiler::ShaderDiskCache::Flush();
         ShaderRecompiler::ShaderDiskCache::Shutdown();

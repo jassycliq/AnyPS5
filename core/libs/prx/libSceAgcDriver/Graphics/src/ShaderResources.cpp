@@ -5070,17 +5070,17 @@ ShaderResources::IndexOutcome ShaderResources::indexRevalidate(std::span<const C
     auto& bumped = ShaderRecompiler::ThreadOwned(bumpedSlot);
     thread_local std::vector<std::size_t>* lookedSlot = nullptr;
     auto& looked = ShaderRecompiler::ThreadOwned(lookedSlot);
-    thread_local std::vector<std::uint64_t>* blocksSlot = nullptr;
+    thread_local std::vector<GuestMemory::BlockRange>* blocksSlot = nullptr;
     auto& blocks = ShaderRecompiler::ThreadOwned(blocksSlot);
-    thread_local std::vector<std::uint64_t>* lookupBlocksSlot = nullptr;
+    thread_local std::vector<GuestMemory::BlockRange>* lookupBlocksSlot = nullptr;
     auto& lookupBlocks = ShaderRecompiler::ThreadOwned(lookupBlocksSlot);
     check = perElementTextures;
     bumped.clear();
     looked.clear();
-    const auto elementsOf = [&](const std::vector<std::uint64_t>& from, std::vector<std::size_t>& into) {
-        for (const auto block : from) {
-            auto entry = std::lower_bound(subscribedBlocks.begin(), subscribedBlocks.end(), std::pair<std::uint64_t, std::size_t>{block, 0});
-            for (; entry != subscribedBlocks.end() && entry->first == block; ++entry) {
+    const auto elementsOf = [&](const std::vector<GuestMemory::BlockRange>& from, std::vector<std::size_t>& into) {
+        for (const auto& range : from) {
+            auto entry = std::lower_bound(subscribedBlocks.begin(), subscribedBlocks.end(), std::pair<std::uint64_t, std::size_t>{range.first, 0});
+            for (; entry != subscribedBlocks.end() && entry->first <= range.last; ++entry) {
                 if (entry->second == TableSpanElement) return false;
                 into.push_back(entry->second);
             }

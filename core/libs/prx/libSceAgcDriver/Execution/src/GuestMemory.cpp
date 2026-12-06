@@ -114,22 +114,33 @@ std::uintptr_t userAddressLimit() {
 
 }
 
+// Inclusive ranges of 64 KiB write index blocks keyed by their first block, each with the newest
+// bump generation over it: disjoint, adjacent ranges of one generation merged.
+using BlockGenerations = std::map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>;
+
 struct WriteSubscription {
     std::atomic<std::uint64_t> generation{1};
-    std::vector<std::uint64_t> blocks;
+    // The subscribed blocks as sorted, disjoint, non-adjacent inclusive block ranges.
+    std::vector<BlockRange> blockRanges;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     struct Bump {
         std::uint64_t generation;
-        std::uint64_t block;
-        bool plain;
+        std::uint64_t first;
+        std::uint64_t last;
         bool lookup;
     };
     std::vector<Bump> bumps;
     std::uint64_t overflowedAt = 0;
     bool deduplicated = false;
-    std::vector<std::uint64_t> latest;
-    std::vector<std::uint64_t> latestLookup;
+    // A deduplicated subscription keeps no history: only the newest bump generation of each bumped
+    // block, for plain and for lookup bumps. Ranges at or below `trimmed` are dropped.
+    BlockGenerations latest;
+    BlockGenerations latestLookup;
     std::uint64_t trimmed = 0;
+    // The bump that last took a generation from this subscription: one bump over several index
+    // segments takes one generation, and records one range where its pieces are adjacent.
+    std::uint64_t bumpSerial = 0;
+    std::uint64_t bumpGeneration = 0;
 };
 
 namespace {
@@ -141,10 +152,16 @@ constexpr std::uint64_t SpanGapBytes = std::uint64_t{1} << 20;
 struct WriteIndex {
     AgcDriver::Mutex mutex;
     std::atomic<std::uint64_t> live{0};
-    // Ordered by block, so a bump visits only the subscribed blocks inside its range: one search for
-    // the range's first subscribed block, then the subscribed blocks in order (a bump over gigabytes
-    // that overlaps no subscription costs one search, not a lookup per 64 KiB block).
-    std::map<std::uint64_t, std::vector<WriteSubscription*>> byBlock;
+    // Subscribed blocks as disjoint segments keyed by their first block, each with the subscriptions
+    // that cover all of it (sorted by address); neighbours with the same subscribers are merged. A
+    // bump costs one search plus one visit per segment it overlaps, however many 64 KiB blocks the
+    // segments hold, and records one block range per subscription and segment.
+    struct Segment {
+        std::uint64_t last;
+        std::vector<WriteSubscription*> subscribers;
+    };
+    std::map<std::uint64_t, Segment> segments;
+    std::uint64_t bumpSerial = 0;
     std::atomic<std::uint64_t> subscriptions{0};
     std::atomic<std::uint64_t> blocks{0};
     std::atomic<std::uint64_t> bumps{0};
@@ -176,8 +193,111 @@ bool brokenSource(WriteBumpSource source) {
 
 std::atomic<WriteNoticeListener> noticeListener{nullptr};
 
-std::size_t blockPosition(const WriteSubscription& subscription, std::uint64_t block) {
-    return static_cast<std::size_t>(std::lower_bound(subscription.blocks.begin(), subscription.blocks.end(), block) - subscription.blocks.begin());
+// Sets every block of [first, last] to `generation`, splitting the ranges it cuts.
+void assignBlocks(BlockGenerations& ranges, std::uint64_t first, std::uint64_t last, std::uint64_t generation) {
+    auto at = ranges.upper_bound(first);
+    if (at != ranges.begin()) {
+        const auto before = std::prev(at);
+        const auto [end, value] = before->second;
+        if (end >= first) {
+            if (before->first < first) before->second.first = first - 1;
+            else ranges.erase(before);
+            if (end > last) ranges.emplace(last + 1, std::pair{end, value});
+        }
+    }
+    for (at = ranges.lower_bound(first); at != ranges.end() && at->first <= last;) {
+        const auto [end, value] = at->second;
+        at = ranges.erase(at);
+        if (end > last) ranges.emplace(last + 1, std::pair{end, value});
+    }
+    at = ranges.emplace(first, std::pair{last, generation}).first;
+    if (at != ranges.begin()) {
+        const auto before = std::prev(at);
+        if (before->second.first + 1 == first && before->second.second == generation) {
+            before->second.first = last;
+            ranges.erase(at);
+            at = before;
+        }
+    }
+    const auto after = std::next(at);
+    if (after != ranges.end() && after->first == at->second.first + 1 && after->second.second == generation) {
+        at->second.first = after->second.first;
+        ranges.erase(after);
+    }
+}
+
+void appendRange(std::vector<BlockRange>& out, std::uint64_t first, std::uint64_t last) {
+    out.push_back({first, last});
+}
+
+void mergeRanges(std::vector<BlockRange>& ranges) {
+    std::sort(ranges.begin(), ranges.end(), [](const BlockRange& left, const BlockRange& right) { return left.first < right.first; });
+    std::size_t kept = 0;
+    for (const auto& range : ranges) {
+        if (kept != 0 && range.first <= ranges[kept - 1].last + 1) {
+            ranges[kept - 1].last = std::max(ranges[kept - 1].last, range.last);
+            continue;
+        }
+        ranges[kept++] = range;
+    }
+    ranges.resize(kept);
+}
+
+// Starts a segment at `block` when a segment runs across it.
+void splitSegment(WriteIndex& index, std::uint64_t block) {
+    auto at = index.segments.upper_bound(block);
+    if (at == index.segments.begin()) return;
+    const auto before = std::prev(at);
+    if (before->first == block || before->second.last < block) return;
+    index.segments.emplace_hint(at, block, WriteIndex::Segment{before->second.last, before->second.subscribers});
+    before->second.last = block - 1;
+}
+
+// Merges adjacent segments with the same subscribers from the segment before `first` through the
+// segment after `last`.
+void mergeSegments(WriteIndex& index, std::uint64_t first, std::uint64_t last) {
+    auto at = index.segments.lower_bound(first);
+    if (at != index.segments.begin()) --at;
+    while (at != index.segments.end() && at->first <= last + 1) {
+        const auto next = std::next(at);
+        if (next != index.segments.end() && at->second.last + 1 == next->first && at->second.subscribers == next->second.subscribers) {
+            at->second.last = next->second.last;
+            index.segments.erase(next);
+            continue;
+        }
+        at = next;
+    }
+}
+
+void addSegments(WriteIndex& index, WriteSubscription* subscription, const BlockRange& range) {
+    splitSegment(index, range.first);
+    splitSegment(index, range.last + 1);
+    auto cursor = range.first;
+    auto at = index.segments.lower_bound(range.first);
+    while (cursor <= range.last) {
+        if (at == index.segments.end() || at->first > cursor) {
+            const auto end = at == index.segments.end() ? range.last : std::min(range.last, at->first - 1);
+            at = std::next(index.segments.emplace_hint(at, cursor, WriteIndex::Segment{end, {subscription}}));
+            cursor = end + 1;
+            continue;
+        }
+        auto& subscribers = at->second.subscribers;
+        subscribers.insert(std::upper_bound(subscribers.begin(), subscribers.end(), subscription, std::less<WriteSubscription*>{}), subscription);
+        cursor = at->second.last + 1;
+        ++at;
+    }
+    mergeSegments(index, range.first, range.last);
+}
+
+void removeSegments(WriteIndex& index, WriteSubscription* subscription, const BlockRange& range) {
+    auto at = index.segments.upper_bound(range.first);
+    if (at != index.segments.begin() && std::prev(at)->second.last >= range.first) --at;
+    while (at != index.segments.end() && at->first <= range.last) {
+        auto& subscribers = at->second.subscribers;
+        subscribers.erase(std::remove(subscribers.begin(), subscribers.end(), subscription), subscribers.end());
+        at = subscribers.empty() ? index.segments.erase(at) : std::next(at);
+    }
+    mergeSegments(index, range.first, range.last);
 }
 
 void bumpIndex(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
@@ -194,27 +314,44 @@ void bumpIndex(std::uint64_t address, std::uint64_t bytes, WriteBumpSource sourc
     std::uint64_t overflowed = 0;
     {
         std::lock_guard lock(index.mutex);
-        const auto visit = [&](std::uint64_t block, const std::vector<WriteSubscription*>& subscribers) {
-            for (auto* subscription : subscribers) {
-                const auto generation = subscription->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (subscription->deduplicated) {
-                    const auto position = blockPosition(*subscription, block);
-                    const bool listed = std::max(subscription->latest[position], subscription->latestLookup[position]) > subscription->trimmed;
-                    (lookup ? subscription->latestLookup : subscription->latest)[position] = generation;
-                    if (!listed) subscription->bumps.push_back({generation, block, !lookup, lookup});
-                } else if (!subscription->bumps.empty() && subscription->bumps.back().block == block && subscription->bumps.back().lookup == lookup) subscription->bumps.back().generation = generation;
-                else if (subscription->bumps.size() < MaxRecordedBumps) subscription->bumps.push_back({generation, block, !lookup, lookup});
-                else if (subscription->overflowedAt == 0) {
-                    subscription->overflowedAt = generation;
-                    ++overflowed;
-                }
+        const auto serial = ++index.bumpSerial;
+        const auto record = [&](WriteSubscription& subscription, std::uint64_t pieceFirst, std::uint64_t pieceLast) {
+            if (subscription.bumpSerial != serial) {
+                subscription.bumpSerial = serial;
+                subscription.bumpGeneration = subscription.generation.fetch_add(1, std::memory_order_acq_rel) + 1;
                 ++bumped;
+            }
+            const auto generation = subscription.bumpGeneration;
+            if (subscription.deduplicated) {
+                assignBlocks(lookup ? subscription.latestLookup : subscription.latest, pieceFirst, pieceLast, generation);
+                return;
+            }
+            auto& bumps = subscription.bumps;
+            if (!bumps.empty() && bumps.back().lookup == lookup) {
+                auto& back = bumps.back();
+                if (back.generation == generation && back.last + 1 == pieceFirst) {
+                    back.last = pieceLast;
+                    return;
+                }
+                if (back.first == pieceFirst && back.last == pieceLast) {
+                    back.generation = generation;
+                    return;
+                }
+            }
+            if (bumps.size() < MaxRecordedBumps) bumps.push_back({generation, pieceFirst, pieceLast, lookup});
+            else if (subscription.overflowedAt == 0) {
+                subscription.overflowedAt = generation;
+                ++overflowed;
             }
         };
         ++lookups;
-        for (auto found = index.byBlock.lower_bound(first); found != index.byBlock.end() && found->first <= last; ++found) {
+        auto at = index.segments.upper_bound(first);
+        if (at != index.segments.begin() && std::prev(at)->second.last >= first) --at;
+        for (; at != index.segments.end() && at->first <= last; ++at) {
             ++lookups;
-            visit(found->first, found->second);
+            const auto pieceFirst = std::max(first, at->first);
+            const auto pieceLast = std::min(last, at->second.last);
+            for (auto* subscription : at->second.subscribers) record(*subscription, pieceFirst, pieceLast);
         }
     }
     index.lookups.fetch_add(lookups, std::memory_order_relaxed);
@@ -236,13 +373,7 @@ void releaseSubscription(WriteSubscription* subscription) {
     auto& index = Index();
     {
         std::lock_guard lock(index.mutex);
-        for (const auto block : subscription->blocks) {
-            const auto found = index.byBlock.find(block);
-            if (found == index.byBlock.end()) continue;
-            auto& subscribers = found->second;
-            subscribers.erase(std::remove(subscribers.begin(), subscribers.end(), subscription), subscribers.end());
-            if (subscribers.empty()) index.byBlock.erase(found);
-        }
+        for (const auto& range : subscription->blockRanges) removeSegments(index, subscription, range);
         index.live.fetch_sub(1, std::memory_order_acq_rel);
     }
     delete subscription;
@@ -274,28 +405,26 @@ std::span<const std::pair<std::uint64_t, std::uint64_t>> SubscriptionSpans(const
     return subscription.spans;
 }
 
-bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t generation, std::vector<std::uint64_t>& blocks, std::vector<std::uint64_t>& lookupBlocks) {
+bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t generation, std::vector<BlockRange>& blocks, std::vector<BlockRange>& lookupBlocks) {
     blocks.clear();
     lookupBlocks.clear();
     auto& index = Index();
     std::lock_guard lock(index.mutex);
     if (subscription.overflowedAt != 0) return false;
-    require(!subscription.deduplicated || generation >= subscription.trimmed, "a deduplicated write subscription was asked for its bumps since a generation it already trimmed");
-    for (const auto& bump : subscription.bumps) {
-        if (subscription.deduplicated) {
-            const auto position = blockPosition(subscription, bump.block);
-            if (subscription.latest[position] > generation) blocks.push_back(bump.block);
-            if (subscription.latestLookup[position] > generation) lookupBlocks.push_back(bump.block);
-            continue;
+    if (subscription.deduplicated) {
+        require(generation >= subscription.trimmed, "a deduplicated write subscription was asked for its bumps since a generation it already trimmed");
+        for (const auto& [from, into] : {std::pair{&subscription.latest, &blocks}, std::pair{&subscription.latestLookup, &lookupBlocks}}) {
+            for (const auto& [first, entry] : *from) {
+                if (entry.second > generation) appendRange(*into, first, entry.first);
+            }
         }
-        if (bump.generation <= generation) continue;
-        if (bump.plain) blocks.push_back(bump.block);
-        if (bump.lookup) lookupBlocks.push_back(bump.block);
+    } else {
+        for (const auto& bump : subscription.bumps) {
+            if (bump.generation > generation) appendRange(bump.lookup ? lookupBlocks : blocks, bump.first, bump.last);
+        }
     }
-    for (auto* list : {&blocks, &lookupBlocks}) {
-        std::sort(list->begin(), list->end());
-        list->erase(std::unique(list->begin(), list->end()), list->end());
-    }
+    mergeRanges(blocks);
+    mergeRanges(lookupBlocks);
     return true;
 }
 
@@ -309,19 +438,18 @@ void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t genera
     }
     if (subscription.deduplicated) {
         subscription.trimmed = std::max(subscription.trimmed, generation);
-        subscription.bumps.erase(std::remove_if(subscription.bumps.begin(), subscription.bumps.end(), [&](const auto& bump) {
-            const auto position = blockPosition(subscription, bump.block);
-            return std::max(subscription.latest[position], subscription.latestLookup[position]) <= generation;
-        }), subscription.bumps.end());
+        for (auto* ranges : {&subscription.latest, &subscription.latestLookup}) std::erase_if(*ranges, [&](const auto& entry) { return entry.second.second <= generation; });
         return;
     }
-    subscription.bumps.erase(std::remove_if(subscription.bumps.begin(), subscription.bumps.end(), [generation](const auto& bump) { return bump.generation <= generation; }), subscription.bumps.end());
+    std::erase_if(subscription.bumps, [generation](const auto& bump) { return bump.generation <= generation; });
 }
 
 std::uint64_t RestartSubscription(WriteSubscription& subscription) {
     auto& index = Index();
     std::lock_guard lock(index.mutex);
     subscription.bumps.clear();
+    subscription.latest.clear();
+    subscription.latestLookup.clear();
     subscription.overflowedAt = 0;
     subscription.trimmed = subscription.generation.load(std::memory_order_acquire);
     return subscription.trimmed;
@@ -3371,18 +3499,15 @@ std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std
     constexpr std::uint64_t page = 4096;
     for (const auto& [begin, end] : ranges) {
         if (end <= begin) continue;
-        for (auto block = begin / IndexBlockBytes; block <= (end - 1) / IndexBlockBytes; ++block) subscription->blocks.push_back(block);
+        subscription->blockRanges.push_back({begin / IndexBlockBytes, (end - 1) / IndexBlockBytes});
         const auto first = begin & ~(page - 1);
         const auto stop = (end + page - 1) & ~(page - 1);
         if (Watched(first, static_cast<std::size_t>(stop - first))) watched.emplace_back(first, stop);
     }
-    std::sort(subscription->blocks.begin(), subscription->blocks.end());
-    subscription->blocks.erase(std::unique(subscription->blocks.begin(), subscription->blocks.end()), subscription->blocks.end());
-    if (deduplicated) {
-        subscription->deduplicated = true;
-        subscription->latest.assign(subscription->blocks.size(), 0);
-        subscription->latestLookup.assign(subscription->blocks.size(), 0);
-    }
+    mergeRanges(subscription->blockRanges);
+    subscription->deduplicated = deduplicated;
+    std::uint64_t subscribedBlocks = 0;
+    for (const auto& range : subscription->blockRanges) subscribedBlocks += range.last - range.first + 1;
     std::sort(watched.begin(), watched.end());
     for (const auto& range : watched) {
         auto& spans = subscription->spans;
@@ -3398,11 +3523,11 @@ std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std
     auto& index = Index();
     {
         std::lock_guard lock(index.mutex);
-        for (const auto block : subscription->blocks) index.byBlock[block].push_back(subscription);
+        for (const auto& range : subscription->blockRanges) addSegments(index, subscription, range);
         index.live.fetch_add(1, std::memory_order_acq_rel);
     }
     index.subscriptions.fetch_add(1, std::memory_order_relaxed);
-    index.blocks.fetch_add(subscription->blocks.size(), std::memory_order_relaxed);
+    index.blocks.fetch_add(subscribedBlocks, std::memory_order_relaxed);
     return std::shared_ptr<WriteSubscription>(subscription, &releaseSubscription);
 }
 

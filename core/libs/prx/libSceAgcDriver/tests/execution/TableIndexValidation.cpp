@@ -511,6 +511,15 @@ void ArraySlices(AgcDriver::VulkanDevice& device) {
     Settle(device, scene, "array (after)", 0u);
 }
 
+// The blocks a subscription's bump ranges list, one by one.
+std::vector<std::uint64_t> Blocks(const std::vector<GuestMemory::BlockRange>& ranges) {
+    std::vector<std::uint64_t> blocks;
+    for (const auto& range : ranges) {
+        for (auto block = range.first; block <= range.last; ++block) blocks.push_back(block);
+    }
+    return blocks;
+}
+
 void OverflowedHistory(AgcDriver::VulkanDevice& device) {
     static_cast<void>(device);
     GuestBlocks blocks(3u * BlockBytes);
@@ -518,8 +527,8 @@ void OverflowedHistory(AgcDriver::VulkanDevice& device) {
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{base, base + 3u * BlockBytes}}};
     const auto subscription = GuestMemory::SubscribeWrites(ranges);
     const auto bump = [&](std::uint64_t block) { GuestMemory::NoteGpuPending(base + block * BlockBytes, 4u); };
-    std::vector<std::uint64_t> plain;
-    std::vector<std::uint64_t> lookup;
+    std::vector<GuestMemory::BlockRange> plain;
+    std::vector<GuestMemory::BlockRange> lookup;
     const auto receipt = GuestMemory::SubscriptionGeneration(*subscription);
     const auto overflowsBefore = GuestMemory::WriteIndexCounted().overflows;
     for (std::uint64_t round = 0; round < 4096u && GuestMemory::WriteIndexCounted().overflows == overflowsBefore; ++round) bump(round % 2u);
@@ -527,12 +536,12 @@ void OverflowedHistory(AgcDriver::VulkanDevice& device) {
     const auto baseline = GuestMemory::SubscriptionGeneration(*subscription);
     bump(2u);
     GuestMemory::TrimSubscriptionBumps(*subscription, baseline);
-    Require(!GuestMemory::SubscriptionBumpsSince(*subscription, baseline, plain, lookup), "overflow: trimming the overflowed history at the fallback's baseline forgot the unrecorded bump of block 2 after it, so the next proof would check " + std::to_string(plain.size()) + " changed blocks instead of falling back");
+    Require(!GuestMemory::SubscriptionBumpsSince(*subscription, baseline, plain, lookup), "overflow: trimming the overflowed history at the fallback's baseline forgot the unrecorded bump of block 2 after it, so the next proof would check " + std::to_string(Blocks(plain).size()) + " changed blocks instead of falling back");
     const auto settled = GuestMemory::SubscriptionGeneration(*subscription);
     GuestMemory::TrimSubscriptionBumps(*subscription, settled);
     Require(GuestMemory::SubscriptionBumpsSince(*subscription, settled, plain, lookup) && plain.empty() && lookup.empty(), "overflow: a trim at the subscription's current generation did not clear the overflow");
     bump(2u);
-    Require(GuestMemory::SubscriptionBumpsSince(*subscription, settled, plain, lookup) && plain == std::vector<std::uint64_t>{GuestMemory::WriteBlockOf(base + 2u * BlockBytes)} && lookup.empty(), "overflow: after the overflow cleared, a new bump of block 2 was not listed by itself");
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, settled, plain, lookup) && Blocks(plain) == std::vector<std::uint64_t>{GuestMemory::WriteBlockOf(base + 2u * BlockBytes)} && lookup.empty(), "overflow: after the overflow cleared, a new bump of block 2 was not listed by itself");
 }
 
 void DeduplicatedHistory(AgcDriver::VulkanDevice& device) {
@@ -543,16 +552,16 @@ void DeduplicatedHistory(AgcDriver::VulkanDevice& device) {
     const auto subscription = GuestMemory::SubscribeWrites(ranges, true);
     const auto bump = [&](std::uint64_t block) { GuestMemory::NoteGpuPending(base + block * BlockBytes, 4u); };
     const auto blockAt = [&](std::uint64_t block) { return GuestMemory::WriteBlockOf(base + block * BlockBytes); };
-    std::vector<std::uint64_t> plain;
-    std::vector<std::uint64_t> lookup;
+    std::vector<GuestMemory::BlockRange> plain;
+    std::vector<GuestMemory::BlockRange> lookup;
     const auto receipt = GuestMemory::SubscriptionGeneration(*subscription);
     for (std::uint64_t round = 0; round < 4096u; ++round) bump(round % 2u);
-    Require(GuestMemory::SubscriptionBumpsSince(*subscription, receipt, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(0), blockAt(1)} && lookup.empty(), "deduplicated: 4,096 alternating bumps over two blocks were not listed as exactly those two blocks (" + std::to_string(plain.size()) + " listed)");
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, receipt, plain, lookup) && Blocks(plain) == std::vector<std::uint64_t>{blockAt(0), blockAt(1)} && lookup.empty(), "deduplicated: 4,096 alternating bumps over two blocks were not listed as exactly those two blocks (" + std::to_string(Blocks(plain).size()) + " listed)");
     const auto mark = GuestMemory::SubscriptionGeneration(*subscription);
     bump(1u);
-    Require(GuestMemory::SubscriptionBumpsSince(*subscription, mark, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(1)}, "deduplicated: a block bumped again after a mark was not listed by itself since the mark (" + std::to_string(plain.size()) + " listed)");
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, mark, plain, lookup) && Blocks(plain) == std::vector<std::uint64_t>{blockAt(1)}, "deduplicated: a block bumped again after a mark was not listed by itself since the mark (" + std::to_string(Blocks(plain).size()) + " listed)");
     GuestMemory::TrimSubscriptionBumps(*subscription, mark);
-    Require(GuestMemory::SubscriptionBumpsSince(*subscription, mark, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(1)}, "deduplicated: a trim at the mark dropped the block bumped after it (" + std::to_string(plain.size()) + " listed)");
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, mark, plain, lookup) && Blocks(plain) == std::vector<std::uint64_t>{blockAt(1)}, "deduplicated: a trim at the mark dropped the block bumped after it (" + std::to_string(Blocks(plain).size()) + " listed)");
     bool refused = false;
     try {
         static_cast<void>(GuestMemory::SubscriptionBumpsSince(*subscription, receipt, plain, lookup));
@@ -561,12 +570,12 @@ void DeduplicatedHistory(AgcDriver::VulkanDevice& device) {
     }
     Require(refused, "deduplicated: asking for the bumps since a generation the subscription already trimmed was answered, though the trimmed blocks are no longer listed");
     bump(0u);
-    Require(GuestMemory::SubscriptionBumpsSince(*subscription, mark, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(0), blockAt(1)}, "deduplicated: a block trimmed away and bumped again was not listed again (" + std::to_string(plain.size()) + " listed)");
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, mark, plain, lookup) && Blocks(plain) == std::vector<std::uint64_t>{blockAt(0), blockAt(1)}, "deduplicated: a block trimmed away and bumped again was not listed again (" + std::to_string(Blocks(plain).size()) + " listed)");
     const auto restarted = GuestMemory::RestartSubscription(*subscription);
     Require(restarted == GuestMemory::SubscriptionGeneration(*subscription) && GuestMemory::SubscriptionBumpsSince(*subscription, restarted, plain, lookup) && plain.empty() && lookup.empty(), "deduplicated: a restart kept listed blocks");
     bump(2u);
     bump(2u);
-    Require(GuestMemory::SubscriptionBumpsSince(*subscription, restarted, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(2)} && lookup.empty(), "deduplicated: after a restart, two bumps of block 2 were not listed as block 2 alone");
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, restarted, plain, lookup) && Blocks(plain) == std::vector<std::uint64_t>{blockAt(2)} && lookup.empty(), "deduplicated: after a restart, two bumps of block 2 were not listed as block 2 alone");
 }
 
 
@@ -580,8 +589,8 @@ void WideBump(AgcDriver::VulkanDevice& device) {
     const auto subscription = GuestMemory::SubscribeWrites(ranges, true);
     const auto blockAt = [&](std::uint64_t block) { return GuestMemory::WriteBlockOf(base + block * BlockBytes); };
     constexpr std::uint64_t Wide = std::uint64_t{1} << 30;
-    std::vector<std::uint64_t> plain;
-    std::vector<std::uint64_t> lookup;
+    std::vector<GuestMemory::BlockRange> plain;
+    std::vector<GuestMemory::BlockRange> lookup;
     const auto receipt = GuestMemory::SubscriptionGeneration(*subscription);
     auto before = GuestMemory::WriteIndexCounted().lookups;
     GuestMemory::NoteGpuPending(base + 3u * BlockBytes + (std::uint64_t{1} << 34), static_cast<std::size_t>(Wide));
@@ -591,8 +600,67 @@ void WideBump(AgcDriver::VulkanDevice& device) {
     before = GuestMemory::WriteIndexCounted().lookups;
     GuestMemory::NoteGpuPending(base + BlockBytes + 8u, static_cast<std::size_t>(Wide));
     const auto overLookups = GuestMemory::WriteIndexCounted().lookups - before;
-    Require(GuestMemory::SubscriptionBumpsSince(*subscription, receipt, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(1), blockAt(2)} && lookup.empty(), "wide: a 1 GiB bump starting in block 1 did not list exactly blocks 1 and 2 (" + std::to_string(plain.size()) + " listed)");
-    Require(overLookups < 1024u, "wide: a 1 GiB bump over two subscribed blocks cost " + std::to_string(overLookups) + " index lookups");
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, receipt, plain, lookup) && Blocks(plain) == std::vector<std::uint64_t>{blockAt(1), blockAt(2)} && lookup.empty(), "wide: a 1 GiB bump starting in block 1 did not list exactly blocks 1 and 2 (" + std::to_string(Blocks(plain).size()) + " listed)");
+    Require(overLookups <= 2u, "wide: a 1 GiB bump over two subscribed blocks cost " + std::to_string(overLookups) + " index lookups instead of one search and one segment");
+}
+
+// Overlapping subscriptions split the index into segments by who covers them, not into 64 KiB
+// blocks: a bump over all of them visits each segment once, takes one generation per subscription
+// and lists each subscription's part as one range. A released subscription's segments merge back.
+void IntervalSegments(AgcDriver::VulkanDevice& device) {
+    static_cast<void>(device);
+    constexpr std::uint64_t Count = 256;
+    GuestBlocks blocks(Count * BlockBytes);
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(blocks.base));
+    const auto blockAt = [&](std::uint64_t block) { return GuestMemory::WriteBlockOf(base + block * BlockBytes); };
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> whole{{{base, base + Count * BlockBytes}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> middle{{{base + 100u * BlockBytes, base + 200u * BlockBytes}}};
+    const auto outer = GuestMemory::SubscribeWrites(whole, true);
+    const auto history = GuestMemory::SubscribeWrites(whole);
+    auto inner = GuestMemory::SubscribeWrites(middle, true);
+    std::vector<GuestMemory::BlockRange> plain;
+    std::vector<GuestMemory::BlockRange> lookup;
+    const auto outerBefore = GuestMemory::SubscriptionGeneration(*outer);
+    const auto historyBefore = GuestMemory::SubscriptionGeneration(*history);
+    const auto innerBefore = GuestMemory::SubscriptionGeneration(*inner);
+    auto before = GuestMemory::WriteIndexCounted().lookups;
+    GuestMemory::NoteGpuPending(base, static_cast<std::size_t>(Count * BlockBytes));
+    auto lookups = GuestMemory::WriteIndexCounted().lookups - before;
+    Require(lookups <= 4u, "intervals: a bump over 256 blocks under three subscriptions cost " + std::to_string(lookups) + " index lookups instead of one search and three segments");
+    Require(GuestMemory::SubscriptionGeneration(*outer) == outerBefore + 1u && GuestMemory::SubscriptionGeneration(*inner) == innerBefore + 1u && GuestMemory::SubscriptionGeneration(*history) == historyBefore + 1u, "intervals: one bump over several segments took more than one generation from a subscription");
+    Require(GuestMemory::SubscriptionBumpsSince(*outer, outerBefore, plain, lookup) && plain == std::vector<GuestMemory::BlockRange>{{blockAt(0), blockAt(Count - 1u)}} && lookup.empty(), "intervals: the outer subscription did not list the bump as one range over all its blocks (" + std::to_string(plain.size()) + " ranges)");
+    Require(GuestMemory::SubscriptionBumpsSince(*history, historyBefore, plain, lookup) && plain == std::vector<GuestMemory::BlockRange>{{blockAt(0), blockAt(Count - 1u)}}, "intervals: the subscription with a history did not record the bump as one range (" + std::to_string(plain.size()) + " ranges)");
+    Require(GuestMemory::SubscriptionBumpsSince(*inner, innerBefore, plain, lookup) && plain == std::vector<GuestMemory::BlockRange>{{blockAt(100), blockAt(199)}}, "intervals: the inner subscription did not list exactly its own blocks");
+    const auto mark = GuestMemory::SubscriptionGeneration(*outer);
+    GuestMemory::NoteGpuPending(base + 150u * BlockBytes + 8u, 4u);
+    Require(GuestMemory::SubscriptionBumpsSince(*outer, mark, plain, lookup) && plain == std::vector<GuestMemory::BlockRange>{{blockAt(150), blockAt(150)}}, "intervals: a one-block bump inside the merged range was not listed by itself since the mark");
+    Require(GuestMemory::SubscriptionBumpsSince(*outer, outerBefore, plain, lookup) && plain == std::vector<GuestMemory::BlockRange>{{blockAt(0), blockAt(Count - 1u)}}, "intervals: a one-block bump split the outer subscription's earlier range");
+    inner.reset();
+    before = GuestMemory::WriteIndexCounted().lookups;
+    GuestMemory::NoteGpuPending(base, static_cast<std::size_t>(Count * BlockBytes));
+    lookups = GuestMemory::WriteIndexCounted().lookups - before;
+    Require(lookups <= 2u, "intervals: after the inner subscription was released, a bump over its old blocks cost " + std::to_string(lookups) + " index lookups, so its segments did not merge back");
+
+    // Adjacent subscriptions keep their own segments and each lists only its own blocks. Releasing
+    // the right one leaves its blocks with the same subscribers as the left neighbour's after the
+    // left one went first, so both releases must merge across the shared edge.
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> lower{{{base, base + 100u * BlockBytes}}};
+    auto left = GuestMemory::SubscribeWrites(lower, true);
+    auto right = GuestMemory::SubscribeWrites(middle, true);
+    const auto leftBefore = GuestMemory::SubscriptionGeneration(*left);
+    const auto rightBefore = GuestMemory::SubscriptionGeneration(*right);
+    before = GuestMemory::WriteIndexCounted().lookups;
+    GuestMemory::NoteGpuPending(base, static_cast<std::size_t>(Count * BlockBytes));
+    lookups = GuestMemory::WriteIndexCounted().lookups - before;
+    Require(lookups <= 4u, "intervals: a bump over two adjacent subscriptions and the rest of the outer one cost " + std::to_string(lookups) + " index lookups instead of one search and three segments");
+    Require(GuestMemory::SubscriptionBumpsSince(*left, leftBefore, plain, lookup) && plain == std::vector<GuestMemory::BlockRange>{{blockAt(0), blockAt(99)}}, "intervals: the left of two adjacent subscriptions did not list exactly its own blocks");
+    Require(GuestMemory::SubscriptionBumpsSince(*right, rightBefore, plain, lookup) && plain == std::vector<GuestMemory::BlockRange>{{blockAt(100), blockAt(199)}}, "intervals: the right of two adjacent subscriptions did not list exactly its own blocks");
+    left.reset();
+    right.reset();
+    before = GuestMemory::WriteIndexCounted().lookups;
+    GuestMemory::NoteGpuPending(base, static_cast<std::size_t>(Count * BlockBytes));
+    lookups = GuestMemory::WriteIndexCounted().lookups - before;
+    Require(lookups <= 2u, "intervals: after two adjacent subscriptions were released, a bump over their blocks cost " + std::to_string(lookups) + " index lookups, so the segment left of the released range did not merge with it");
 }
 
 }
@@ -619,7 +687,7 @@ int main(int argc, char** argv) {
         TargetBytes = AgcDriver::Graphics::ColorTargetLayout(TargetWidth, TargetHeight, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4).Bytes();
         GuestBlocks target((TargetBytes + BlockBytes - 1) / BlockBytes * BlockBytes);
         Target = &target;
-        const std::array<std::pair<const char*, std::function<void(AgcDriver::VulkanDevice&)>>, 14> cases{{{"cpu", &CpuWrite}, {"table", &TableWord}, {"pending", &PendingWrite}, {"remap", &Remap}, {"compared", &Compared}, {"driver", &DriverStore}, {"unwatch", &UnwatchRange}, {"release", &Released}, {"import", &Imported}, {"rebound", &ReboundWithoutSnapshot}, {"array", &ArraySlices}, {"overflow", &OverflowedHistory}, {"deduplicated", &DeduplicatedHistory}, {"wide", &WideBump}}};
+        const std::array<std::pair<const char*, std::function<void(AgcDriver::VulkanDevice&)>>, 15> cases{{{"cpu", &CpuWrite}, {"table", &TableWord}, {"pending", &PendingWrite}, {"remap", &Remap}, {"compared", &Compared}, {"driver", &DriverStore}, {"unwatch", &UnwatchRange}, {"release", &Released}, {"import", &Imported}, {"rebound", &ReboundWithoutSnapshot}, {"array", &ArraySlices}, {"overflow", &OverflowedHistory}, {"deduplicated", &DeduplicatedHistory}, {"wide", &WideBump}, {"intervals", &IntervalSegments}}};
         for (const auto& [name, run] : cases) {
             if (!args.empty() && std::find(args.begin(), args.end(), name) == args.end()) continue;
             run(*device);

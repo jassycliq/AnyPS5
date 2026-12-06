@@ -5896,11 +5896,11 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
             std::vector<std::size_t> todo;
             GuestMemory::CollectWritesEach(watch.ranges, todo);
             if (sample) lap(HeapRefreshStep::Sweep);
-            std::vector<std::uint64_t> bumpedBlocks;
-            std::vector<std::uint64_t> lookupBlocks;
+            std::vector<GuestMemory::BlockRange> bumpedBlocks;
+            std::vector<GuestMemory::BlockRange> lookupBlocks;
             const auto bumpedRuns = [&](std::size_t minIndex, std::vector<std::size_t>& out) {
                 for (const auto* list : {&bumpedBlocks, &lookupBlocks}) {
-                    for (const auto block : *list) heapRunsOverlapping(space, block * HeapWatchBlockBytes, (block + 1) * HeapWatchBlockBytes, minIndex, out);
+                    for (const auto& range : *list) heapRunsOverlapping(space, range.first * HeapWatchBlockBytes, (range.last + 1) * HeapWatchBlockBytes, minIndex, out);
                 }
             };
             if (!GuestMemory::SubscriptionBumpsSince(subscription, watch.baseline, bumpedBlocks, lookupBlocks)) {
@@ -6026,14 +6026,14 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
             // (another thread's walk while this refresh ran, possibly over a run already visited) is
             // in the scan below, and its runs are revisited.
             outcome->generation = GuestMemory::SubscriptionGeneration(*watch.subscription);
-            std::vector<std::uint64_t> bumpedBlocks;
-            std::vector<std::uint64_t> lookupBlocks;
+            std::vector<GuestMemory::BlockRange> bumpedBlocks;
+            std::vector<GuestMemory::BlockRange> lookupBlocks;
             if (!GuestMemory::SubscriptionBumpsSince(*watch.subscription, watch.baseline, bumpedBlocks, lookupBlocks)) {
                 outcome->unarmed = SpaceMemoUnarmed::BumpsLost;
             } else {
                 std::vector<std::size_t> bumped;
                 for (const auto* list : {&bumpedBlocks, &lookupBlocks}) {
-                    for (const auto block : *list) heapRunsOverlapping(space, block * HeapWatchBlockBytes, (block + 1) * HeapWatchBlockBytes, 0, bumped);
+                    for (const auto& range : *list) heapRunsOverlapping(space, range.first * HeapWatchBlockBytes, (range.last + 1) * HeapWatchBlockBytes, 0, bumped);
                 }
                 const auto sortUnique = [](std::vector<std::size_t>& list) {
                     std::sort(list.begin(), list.end());

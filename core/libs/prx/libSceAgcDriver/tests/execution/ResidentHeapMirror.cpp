@@ -396,9 +396,12 @@ void StorageImageTests(AgcDriver::VulkanDevice& device, bool published, bool cop
             Require(StorageTexture::AnyPending(), mode + "the address-based build left no storage results pending");
             Require(StorageTexture::MirrorPublishTotals().published > before.published, mode + "the address-based build published nothing into the heap mirror");
             const auto first = StorageTexture::MirrorPublishTotals();
+            const auto flagsBefore = AgcDriver::Graphics::MirrorCounters();
             Dispatch(device, heap, written, output);
             const auto again = StorageTexture::MirrorPublishTotals();
+            const auto flagsAfter = AgcDriver::Graphics::MirrorCounters();
             Require(output.Data()[0] == Stored, mode + "an unchanged second build read " + Hex(output.Data()[0]));
+            Require(flagsAfter.heapRunImageFlags == flagsBefore.heapRunImageFlags, mode + "an unchanged second build flagged " + std::to_string(flagsAfter.heapRunImageFlags - flagsBefore.heapRunImageFlags) + " heap runs for a storage image already published into their mirror (" + std::to_string(flagsAfter.heapRunImagesHeld - flagsBefore.heapRunImagesHeld) + " runs went unflagged)");
             Require(again.published == first.published && again.skipped > first.skipped, mode + "an unchanged second build published the image again (" + std::to_string(again.published - first.published) + " publishes, " + std::to_string(again.skipped - first.skipped) + " skips)");
             StoreImage(device, heap.Address());
             Dispatch(device, heap, written, output);

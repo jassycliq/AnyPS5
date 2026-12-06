@@ -7485,6 +7485,18 @@ bool StorageTexture::MirrorPublishCurrent(const MirrorTarget& target, std::uint6
     return current;
 }
 
+bool StorageTexture::MirrorPublishHeld(const MirrorTarget& target, std::uint64_t begin, std::uint64_t end) const {
+    if (mirrorPublishRefusal().has_value()) return false;
+    return std::any_of(mirrorMemos.begin(), mirrorMemos.end(), [&](const MirrorPublishMemo& memo) { return memo.mirror == target.serial && memo.begin == begin && memo.end == end && memo.version == version && memo.uploads == target.uploads && GuestMemory::UnchangedSince(begin, static_cast<std::size_t>(end - begin), memo.tracker); });
+}
+
+bool StorageTexture::PendingPublishedInMirrors(std::uint64_t address, std::size_t bytes, const std::function<bool(const StorageTexture&)>& current) {
+    const auto overlapping = overlappingPending(address, bytes);
+    if (overlapping.empty()) return true;
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    return std::all_of(overlapping.begin(), overlapping.end(), [&](const std::shared_ptr<StorageTexture>& texture) { return current(*texture); });
+}
+
 std::uint64_t StorageTexture::PublishIntoMirror(const MirrorTarget& target, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t begin, std::uint64_t end) {
     GuestMemory::AssertGpuLockHeld("StorageTexture::PublishIntoMirror");
     auto* recorder = recorderFor(context);

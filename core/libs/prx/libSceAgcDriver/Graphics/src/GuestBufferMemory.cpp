@@ -5297,6 +5297,48 @@ std::array<std::atomic<std::uint64_t>, 5>& HeapRunFlagSources() {
     return counts;
 }
 
+// Runs that only pending storage images overlapped and that went the unflagged way because their
+// images are already published into the run's mirrors (imagesPublished).
+std::atomic<std::uint64_t>& HeapRunImageFlagsServed() {
+    static std::atomic<std::uint64_t> count{0};
+    return count;
+}
+
+// Whether a refresh sync of [begin, end) would do no storage-image work. The sync's image work is
+// the listing FlushPending takes (pending images with a pending unit inside the range): inside a
+// build each listed image is deferred and published into the run's mirrors, and the publish is
+// skipped when the image's memo for that mirror is current (same image version, same mirror
+// serial and upload serial, guest bytes unchanged since). So the sync has no image work when every
+// listed image is current in every one of the run's mirrors it overlaps, or nothing is listed.
+// Outside a build (no publishing list) the sync stores the images to guest memory instead, so the
+// run stays flagged. Read under the device lock, as the publish writes the memos.
+// Whether publishing image into mirror would be skipped: the image's memo for the mirror's overlap
+// is current. Overlapping is the caller's check.
+bool publishHeld(const StorageTexture& image, const ImageMirror& mirror) {
+    const auto imageBegin = image.Descriptor().baseAddress;
+    const auto from = std::max(imageBegin, mirror.base);
+    const auto to = std::min(imageBegin + image.GuestBytes(), mirror.base + mirror.bytes);
+    const auto& resident = mirror.resident;
+    if (from >= to || !mirror.listed || resident == nullptr) return false;
+    const StorageTexture::MirrorTarget target{resident->Handle(), resident->Origin(), mirror.serial, resident->UploadSerial(from, to), {}};
+    return image.MirrorPublishHeld(target, from, to);
+}
+
+bool imagesPublished(std::uint64_t begin, std::uint64_t end, std::span<ImageMirror* const> mirrors) {
+    if (publishing == nullptr || !StorageTexture::MirrorPublishEnabled() || mirrors.empty()) return false;
+    return StorageTexture::PendingPublishedInMirrors(begin, static_cast<std::size_t>(end - begin), [&](const StorageTexture& image) {
+        const auto imageBegin = image.Descriptor().baseAddress;
+        const auto imageEnd = imageBegin + image.GuestBytes();
+        bool covered = false;
+        for (const auto* mirror : mirrors) {
+            if (imageEnd <= mirror->base || mirror->base + mirror->bytes <= imageBegin) continue;
+            if (!publishHeld(image, *mirror)) return false;
+            covered = true;
+        }
+        return covered;
+    });
+}
+
 struct HeapRunSources {
     std::shared_ptr<const HeapRunRanges> writes;
     std::shared_ptr<const HeapRunRanges> recorded;
@@ -5333,21 +5375,37 @@ struct HeapRunSources {
         return active != recorder || (active != nullptr && active->WriteNoteCount() != writeNotes);
     }
 
-    bool flagged(std::uint64_t begin, std::uint64_t end) {
+    // Whether the run [begin, end) has a pending result its refresh sync must act on. A run only
+    // the storage image list overlaps is flagged only while its images still have work for the
+    // sync (imagesPublished): an image already published into the run's mirrors at its current
+    // version leaves the sync nothing to do.
+    bool flagged(std::uint64_t begin, std::uint64_t end, std::span<ImageMirror* const> mirrors) {
+        constexpr std::size_t imageList = 2;
         if (begin < lastBegin) cursor.fill(0);
         lastBegin = begin;
         const std::array<const HeapRunRanges*, 5> lists{writes.get(), recorded.get(), images.get(), units.get(), &own};
+        bool imageHit = false;
         for (std::size_t list = 0; list < lists.size(); ++list) {
             const auto* ranges = lists[list];
             if (ranges == nullptr) continue;
             auto& at = cursor[list];
             while (at < ranges->size() && (*ranges)[at].second <= begin) ++at;
             if (at < ranges->size() && (*ranges)[at].first < end) {
+                if (list == imageList) {
+                    imageHit = true;
+                    continue;
+                }
                 HeapRunFlagSources()[list].fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
         }
-        return false;
+        if (!imageHit) return false;
+        if (imagesPublished(begin, end, mirrors)) {
+            HeapRunImageFlagsServed().fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        HeapRunFlagSources()[imageList].fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
     template <typename Each>
@@ -5609,7 +5667,19 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
         const auto before = probeHeapRun();
         perRun(index);
         ++call.verifiedRuns;
-        const auto after = probeHeapRun();
+        auto after = probeHeapRun();
+        // Publish entries the publish will skip (memo current) are no work: an image-only run
+        // goes the unflagged way exactly when all of its entries are such.
+        if (after.publishes > before.publishes) {
+            const auto mirrors = runMirrors(index);
+            std::lock_guard gpu(GuestMemory::GpuMutex());
+            std::size_t held = 0;
+            for (auto entry = publishing->begin() + static_cast<std::ptrdiff_t>(before.publishes); entry != publishing->end(); ++entry) {
+                const auto mirror = std::find_if(mirrors.begin(), mirrors.end(), [&](const ImageMirror* candidate) { return candidate->base == entry->base && candidate->serial == entry->serial; });
+                if (mirror != mirrors.end() && publishHeld(*entry->image, **mirror)) ++held;
+            }
+            after.publishes -= held;
+        }
         if (after == before) return;
         if (StorageTexture::PendingVersion() != version) {
             ++call.races;
@@ -5646,7 +5716,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
                 sources.build();
                 ++call.builds;
             }
-            const bool flagged = sources.flagged(run.begin, run.begin + run.bytes);
+            const bool flagged = sources.flagged(run.begin, run.begin + run.bytes, runMirrors(index));
             if (sample) lap(HeapRefreshStep::Flags);
             if (flagged) {
                 ++call.flagged;
@@ -5708,7 +5778,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
                     ++call.builds;
                 }
                 const auto& run = space.heapRuns[index];
-                if (sources->flagged(run.begin, run.begin + run.bytes)) {
+                if (sources->flagged(run.begin, run.begin + run.bytes, runMirrors(index))) {
                     ++stillFlagged;
                 } else {
                     ++unflagged;
@@ -5864,7 +5934,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
                         ++call.visited;
                         unvisited = index + 1;
                         const auto& run = space.heapRuns[index];
-                        const bool flagged = sources.flagged(run.begin, run.begin + run.bytes);
+                        const bool flagged = sources.flagged(run.begin, run.begin + run.bytes, runMirrors(index));
                         if (sample) lap(HeapRefreshStep::Flags);
                         if (!flagged) {
                             batchedRun(index);
@@ -6470,7 +6540,7 @@ void reportMirrors() {
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space refresh memo (cumulative): heap refresh skipped on %llu hits (%llu runs revisited), refreshed on %llu (%s); armed after %llu refreshes (%llu with nothing to revisit), not armed after %llu (%s); armed memos revisit: recheck %llu unwatched + %llu changed, %llu flagged (%llu syncs found work), %llu bumped meanwhile\n", u(state.spaceMemoServed), u(state.spaceRevisitRuns), u(std::accumulate(state.spaceMemoMissed.begin(), state.spaceMemoMissed.end(), std::uint64_t{0})), missed.empty() ? "none" : missed.c_str(), u(state.spaceMemoArmed), u(state.spaceRevisitArmsEmpty), u(std::accumulate(state.spaceMemoUnarmed.begin(), state.spaceMemoUnarmed.end(), std::uint64_t{0})), unarmed.c_str(), u(state.spaceRevisitRecheckUnwatched), u(state.spaceRevisitRecheckChanged), u(state.spaceRevisitFlagged), u(state.spaceRevisitSyncsFound), u(state.spaceRevisitBumped));
         if (revisitPrune()) AgcDriver::ProfilePrint_nid_no_patch("[buffers] space revisit prune (cumulative): quiet-hit revisits kept %llu runs with work (flagged, changed or unwatched), pruned %llu found unchanged; %llu prunes skipped (memo re-armed meanwhile)\n", u(state.spaceRevisitKept), u(state.spaceRevisitPruned), u(state.spaceRevisitPruneStale));
         const auto& flagSources = HeapRunFlagSources();
-        AgcDriver::ProfilePrint_nid_no_patch("[buffers] heap run flags by source (cumulative): pending writes %llu, open batch cover %llu, storage images %llu, unit shadows %llu, queued labels %llu\n", u(flagSources[0].load(std::memory_order_relaxed)), u(flagSources[1].load(std::memory_order_relaxed)), u(flagSources[2].load(std::memory_order_relaxed)), u(flagSources[3].load(std::memory_order_relaxed)), u(flagSources[4].load(std::memory_order_relaxed)));
+        AgcDriver::ProfilePrint_nid_no_patch("[buffers] heap run flags by source (cumulative): pending writes %llu, open batch cover %llu, storage images %llu, unit shadows %llu, queued labels %llu; storage image runs already published %llu\n", u(flagSources[0].load(std::memory_order_relaxed)), u(flagSources[1].load(std::memory_order_relaxed)), u(flagSources[2].load(std::memory_order_relaxed)), u(flagSources[3].load(std::memory_order_relaxed)), u(flagSources[4].load(std::memory_order_relaxed)), u(HeapRunImageFlagsServed().load(std::memory_order_relaxed)));
         if (revisitReflag()) AgcDriver::ProfilePrint_nid_no_patch("[buffers] space revisit reflag (cumulative): runs flagged at arming, on quiet hits: %llu still flagged (synced), %llu flag cleared (refreshed unflagged)\n", u(state.spaceRevisitStillFlagged), u(state.spaceRevisitUnflagged));
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] space mirror memo (cumulative): writable mirror ranges %llu served by the space check, %llu checked one by one; hits %llu quiet, missed (%s); armed after %llu hits (%llu with a revisit list of pending ranges), %llu left a prepared range pending; %llu pending ranges revisited on quiet hits\n", u(state.spaceMemoMirrorsServed), u(state.spaceMemoMirrorsChecked), u(state.spaceMirrorServedHits), mirrorMissed.c_str(), u(state.spaceMirrorArmed), u(state.spaceMirrorArmedRevisit), u(state.spaceMirrorLeftPending), u(state.spaceMirrorRevisited));
     }
@@ -6841,6 +6911,8 @@ MirrorStats MirrorCounters() {
     stats.heapRunWatchFull = state.heapRunWatchFull;
     stats.heapRunWatchVerified = state.heapRunWatchVerified;
     stats.heapRunWatchRaces = state.heapRunWatchRaces;
+    stats.heapRunImageFlags = HeapRunFlagSources()[2].load(std::memory_order_relaxed);
+    stats.heapRunImagesHeld = HeapRunImageFlagsServed().load(std::memory_order_relaxed);
     for (const auto& [base, mirror] : state.entries) {
         stats.heapMirrors += mirror->heap ? 1 : 0;
         stats.rangeMirrors += mirror->heap ? 0 : 1;

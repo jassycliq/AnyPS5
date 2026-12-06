@@ -481,6 +481,13 @@ public:
         std::shared_ptr<void> keep;
     };
     bool MirrorPublishCurrent(const MirrorTarget& target, std::uint64_t begin, std::uint64_t end) const;
+    // MirrorPublishCurrent without counting a skip, and false when the image could not be published
+    // now (mirrorPublishRefusal): whether a publish of [begin, end) into the target would do nothing.
+    bool MirrorPublishHeld(const MirrorTarget& target, std::uint64_t begin, std::uint64_t end) const;
+    // Whether every pending image FlushPending would list for [address, address + bytes) passes
+    // `current` (true when none is listed). Takes the device lock, as the publish memos are written
+    // under it.
+    static bool PendingPublishedInMirrors(std::uint64_t address, std::size_t bytes, const std::function<bool(const StorageTexture&)>& current);
     std::uint64_t PublishIntoMirror(const MirrorTarget& target, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t begin, std::uint64_t end);
     enum class MirrorFallback : std::uint8_t { ReadTrap, DccKeys, DrawnRect, Unwatched, NoGeneration, Copied, Written, Untracked, NoRecorder, Count };
     static constexpr std::size_t MirrorFallbackReasons = static_cast<std::size_t>(MirrorFallback::Count);

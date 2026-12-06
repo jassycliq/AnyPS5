@@ -369,6 +369,10 @@ struct MirrorStats {
     std::uint64_t heapRunWatchFull = 0;
     std::uint64_t heapRunWatchVerified = 0;
     std::uint64_t heapRunWatchRaces = 0;
+    // Heap runs flagged only by pending storage images, and such runs that went unflagged because
+    // the images are already published into the run's mirrors at their current version.
+    std::uint64_t heapRunImageFlags = 0;
+    std::uint64_t heapRunImagesHeld = 0;
 };
 MirrorStats MirrorCounters();
 struct AddressStoreStats {

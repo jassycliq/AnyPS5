@@ -487,21 +487,26 @@ BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
     }
 }
 
+bool TextureService::readWords(const BindlessTableRegistration& registration, std::vector<std::uint32_t>& words) {
+    words.assign(static_cast<std::size_t>(registration.records) * Abi::DescriptorWords, 0u);
+    if (registration.dwords == Abi::DescriptorWords && registration.stride == Abi::DescriptorWords * 4u && memory->Read(registration.base, words)) return true;
+    std::fill(words.begin(), words.end(), 0u);
+    bool mapped = false;
+    for (std::uint32_t record = 0; record < registration.records; ++record) {
+        const auto slot = std::span<std::uint32_t>(words).subspan(static_cast<std::size_t>(record) * Abi::DescriptorWords, registration.dwords);
+        if (memory->Read(registration.base + static_cast<std::uint64_t>(record) * registration.stride, slot)) mapped = true;
+        else std::fill(slot.begin(), slot.end(), 0u);
+    }
+    return mapped;
+}
+
 void TextureService::readTable(Tracked& tracked) {
     const auto started = std::chrono::steady_clock::now();
     const auto& registration = tracked.registration;
     const auto pages = static_cast<std::size_t>((registration.base + tracked.span - tracked.firstPage + PageBytes - 1u) / PageBytes);
-    std::vector<std::uint32_t> words(static_cast<std::size_t>(registration.records) * Abi::DescriptorWords, 0u);
+    std::vector<std::uint32_t> words;
     const auto generation = memory->Collect(registration.base, static_cast<std::size_t>(tracked.span));
-    bool mapped = registration.dwords == Abi::DescriptorWords && registration.stride == Abi::DescriptorWords * 4u && memory->Read(registration.base, words);
-    if (!mapped) {
-        std::fill(words.begin(), words.end(), 0u);
-        for (std::uint32_t record = 0; record < registration.records; ++record) {
-            const auto slot = std::span<std::uint32_t>(words).subspan(static_cast<std::size_t>(record) * Abi::DescriptorWords, registration.dwords);
-            if (memory->Read(registration.base + static_cast<std::uint64_t>(record) * registration.stride, slot)) mapped = true;
-            else std::fill(slot.begin(), slot.end(), 0u);
-        }
-    }
+    const bool mapped = readWords(registration, words);
     Tracked shape;
     shape.registration = registration;
     shape.words = std::move(words);
@@ -1208,6 +1213,32 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     return true;
 }
 
+void TextureService::stampUnreadUses(std::uint64_t idleBefore, Lock& lock) {
+    std::vector<std::pair<BindlessTableRegistration, std::uint64_t>> unread;
+    for (const auto& [id, tracked] : tables) {
+        if (tracked.lastUsed >= idleBefore && tracked.words.empty()) unread.emplace_back(tracked.registration, tracked.lastUsed);
+    }
+    if (unread.empty()) return;
+    lock.unlock();
+    std::map<DeviceImageKeys::Key, std::uint64_t> used;
+    for (const auto& [registration, lastUsed] : unread) {
+        Tracked shape;
+        shape.registration = registration;
+        static_cast<void>(readWords(registration, shape.words));
+        for (std::uint32_t record = 0; record < registration.records; ++record) {
+            for (const auto& key : recordKeys(shape, record)) {
+                auto& serial = used[key];
+                serial = std::max(serial, lastUsed);
+            }
+        }
+    }
+    lock.lock();
+    for (const auto& [key, serial] : used) {
+        const auto found = entries.find(key);
+        if (found != entries.end()) found->second.lastUsed = std::max(found->second.lastUsed, serial);
+    }
+}
+
 void TextureService::retireNow(Recorder& recorder) {
     if (retiring.empty()) return;
     const auto dropped = table.Retire([&](const DeviceImageKeys::Key& key, const DeviceImageValue&) { return retiring.contains(key); });
@@ -1421,8 +1452,9 @@ void TextureService::Revalidate(Recorder& recorder) {
     const auto open = recorder.OpenSerial();
     const auto idleBefore = open > options.idleSubmits ? open - options.idleSubmits : 0u;
     const auto budget = currentBudget();
-    if (budget != 0 && pinnedBytes > budget) {
-        if (idleBefore != 0) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u);
+    if (budget != 0 && pinnedBytes > budget && idleBefore != 0) {
+        stampUnreadUses(idleBefore, lock);
+        if (pinnedBytes > budget) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u);
     }
     if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables && idleBefore != 0) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reclaimable;

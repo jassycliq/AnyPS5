@@ -1119,13 +1119,13 @@ void budgetTests(const Device& device) {
     std::cout << "budget eviction: " << counts.evicted << " idle entries evicted to " << counts.pinnedBytes / TextureService::PageBytes << " pinned surfaces\n";
 }
 
-void lazyBudgetTests(const Device& device) {
+void lazyBudgetTests(const Device& device, bool worker) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     TextureService::Options options;
     options.lazy = true;
-    options.worker = false;
+    options.worker = worker;
     options.budgetBytes = 24u * TextureService::PageBytes;
     options.idleSubmits = 1u;
     options.idlePresents = 2u;
@@ -1147,14 +1147,17 @@ void lazyBudgetTests(const Device& device) {
     Require(service.Totals().created == 32u && service.Totals().pinnedBytes == 32u * TextureService::PageBytes && service.Totals().evicted == 0u, "the lazy tables did not create one entry per record they read");
     frame(drawn, 15u, 0xc02u);
     Require(service.Totals().evicted == 0u, "budget eviction took entries drawn within the last two presents, more submits ago than the submit window: " + std::to_string(service.Totals().evicted) + " evicted");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (service.Totals().useScans == 0u && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(service.Totals().useScans == 1u && service.Totals().evicted == 0u, "the heap over its budget did not scan the drawn lazy tables once before evicting");
     frame(drawn, 15u, 0xc03u);
     const auto evicted = service.Totals();
     Require(evicted.evicted == 14u && evicted.pinnedBytes == 18u * TextureService::PageBytes, "budget eviction did not drop the idle table's entries down to three quarters of the budget: " + std::to_string(evicted.evicted) + " evicted, " + std::to_string(evicted.pinnedBytes) + " bytes pinned");
     frame(drawn, 15u, 0xc04u);
-    Require(service.Totals().reMissed == 0u && service.Totals().misses == evicted.misses && fixture.Check("lazy budget after eviction", [](std::uint32_t) { return true; }) == 0u, "budget eviction took entries the drawn lazy table still points to: " + std::to_string(service.Totals().misses - evicted.misses) + " misses on the next frame");
+    Require(service.Totals().useScans == 1u && service.Totals().reMissed == 0u && service.Totals().misses == evicted.misses && fixture.Check("lazy budget after eviction", [](std::uint32_t) { return true; }) == 0u, "budget eviction took entries the drawn lazy table still points to: " + std::to_string(service.Totals().misses - evicted.misses) + " misses on the next frame");
     recorder.Sync();
     service.Publish(recorder);
-    std::cout << "lazy budget eviction: " << evicted.evicted << " entries of the idle table evicted, the drawn table's older entries kept and exact\n";
+    std::cout << "lazy budget eviction" << (worker ? " (worker scan)" : "") << ": " << evicted.evicted << " entries of the idle table evicted, the drawn table's older entries kept and exact\n";
 }
 
 void liveBudgetTests(const Device& device) {
@@ -2060,7 +2063,8 @@ int main(int argc, char** argv) {
         fullTests(*device);
         perUseTests(*device);
         budgetTests(*device);
-        lazyBudgetTests(*device);
+        lazyBudgetTests(*device, false);
+        lazyBudgetTests(*device, true);
         liveBudgetTests(*device);
         rejectionCapTests(*device);
         stateConsistencyTests(*device);

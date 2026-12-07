@@ -21,7 +21,9 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -158,6 +160,8 @@ public:
         std::uint64_t evicted = 0;
         std::uint64_t fullEvictions = 0;
         std::uint64_t reMissed = 0;
+        std::uint64_t useScans = 0;
+        std::uint64_t useScanNanoseconds = 0;
         std::uint64_t serves = 0;
         std::uint64_t serveNanoseconds = 0;
         std::uint64_t presentWaits = 0;
@@ -296,6 +300,11 @@ private:
         std::size_t operator()(const DeviceImageKeys::Key& key) const noexcept;
     };
     using Lock = std::unique_lock<std::mutex>;
+    struct UseScan {
+        std::vector<std::tuple<std::uint64_t, std::uint64_t, BindlessTableRegistration>> tables;
+        std::unordered_set<DeviceImageKeys::Key, KeyHash> candidates;
+        std::unordered_map<DeviceImageKeys::Key, std::pair<std::uint64_t, std::uint64_t>, KeyHash> used;
+    };
 
     void workerLoop();
     void readTable(Tracked& table);
@@ -317,7 +326,9 @@ private:
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes);
-    void stampUnreadUses(std::uint64_t idleBefore, Lock& lock);
+    UseScan collectScan(std::uint64_t idleBefore) const;
+    void runScan(UseScan& scan);
+    void applyScan(const UseScan& scan);
     std::uint64_t idleBoundary(Recorder& recorder) const;
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
@@ -377,6 +388,10 @@ private:
     std::uint64_t frame = 0;
     std::deque<std::uint64_t> presentSerials;
     std::unordered_map<DeviceImageKeys::Key, std::uint64_t, KeyHash> evictedAt;
+    std::optional<UseScan> scanWanted;
+    std::optional<UseScan> scanDone;
+    bool scanning = false;
+    std::uint64_t scanFrame = 0;
     Counts totals;
     Counts reported;
     std::uint64_t reportedOldPath = 0;

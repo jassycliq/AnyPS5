@@ -1,5 +1,6 @@
 #include "BdaTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ImportHeat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -17,6 +18,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1474,6 +1476,27 @@ void importHeatReportTests(const Context& context) {
     }
 }
 
+void importHotTierTests(const Context& context) {
+    WindowedRange range(context, 2 * WindowedRange::piece, 4);
+    const auto first = range.First();
+    SetHostImportHotTier(WindowedRange::piece / 2);
+    SetHostImportBudget(HostImportLiveBytes() + range.bytes);
+    const auto build = [&] {
+        GuestBufferMemory leased(range.importing);
+        leased.AcquireRegistered();
+        leased.AddReadable(first + range.bytes - 64, 32);
+        leased.Upload(true);
+        leased.WriteBack();
+    };
+    build();
+    Require(ExistingHostImportFor(range.importing, first, range.bytes) == nullptr, "a whole range over the normal import line was imported before builds needed it twice");
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    build();
+    build();
+    Require(ExistingHostImportFor(range.importing, first, range.bytes) != nullptr, "a refused range two builds copied 100 ms apart was not imported into the hot tier");
+    SetHostImportHotTier(0);
+}
+
 void importPiecesOverAllocationLimitTests(const Context& context) {
     WindowedRange range(context, 2 * WindowedRange::piece, 5);
     const auto first = range.First();
@@ -2733,6 +2756,8 @@ void importDeviceBudgetTests() {
     Require(HostImportBudgetWith(5888 * MiB, false, unreported, true, 0) == 5888 * MiB, "a device without a memory budget report changed the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 4480 * MiB, true, 3000 * MiB) == 3000 * MiB, "the ceiling below a host heap report did not hold the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 0, true, 0) != 0, "a host heap report that leaves imports no room made the default import budget 0, which the refusal memory reads as no budget");
+    Require(ImportHeat::HotReserve(11 * GiB, 64 * MiB) == 64 * MiB && ImportHeat::HotReserve(GiB, 64 * MiB) == 64 * MiB, "a budget of at least 16 times the hot tier did not keep it");
+    Require(ImportHeat::HotReserve(GiB - MiB, 64 * MiB) == 0 && ImportHeat::HotReserve(128 * 1024, 64 * MiB) == 0, "a budget under 16 times the hot tier kept it");
 }
 
 void importAllocationErrorTests(const Context& context, VkResult failure, bool nearBudget) {
@@ -6150,6 +6175,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     importStaleProbeTests(context, access);
     importRefusedWholeRangeTests(context);
     importHeatReportTests(context);
+    importHotTierTests(context);
     importPartlyCommittedWindowTests(context);
     importPiecesOverAllocationLimitTests(context);
     importNeighbouringEdgesTests(context);

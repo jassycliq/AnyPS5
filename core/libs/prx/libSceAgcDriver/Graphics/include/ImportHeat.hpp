@@ -217,11 +217,8 @@ inline RunHeatTotals SumRuns(std::map<std::uint64_t, RunHeat>& runs, std::uint64
     return out;
 }
 
-// Hot reserve: the top `reserve` bytes of the host import budget take only refused runs builds keep needing. Normal
-// imports stop at budget - reserve; a promoted run may fill up to the whole budget. A single watermark, so whenever
-// pinned falls below the normal line the top reopens for the next promoted runs. Never more than a quarter of it.
 inline std::uint64_t HotReserve(std::uint64_t budget, std::uint64_t reserve) {
-    return std::min(reserve, budget / 4);
+    return reserve != 0 && budget / 16 >= reserve ? reserve : 0;
 }
 
 // Needs of one remembered refusal: at most one per `gap` ns, so the sub-ranges one build binds inside the same run

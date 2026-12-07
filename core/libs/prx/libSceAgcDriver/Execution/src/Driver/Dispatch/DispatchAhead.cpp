@@ -54,6 +54,10 @@ std::uint64_t Driver::DispatchesRejectedAhead() const {
     return dispatchesRejectedAhead.load(std::memory_order_relaxed);
 }
 
+std::uint64_t Driver::DispatchesRelocated() const {
+    return dispatchesRelocated.load(std::memory_order_relaxed);
+}
+
 void Driver::SetAheadAdoptHook(void (*hook)()) {
     aheadAdoptHook.store(hook, std::memory_order_release);
 }
@@ -390,7 +394,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     std::array<double, DriverPhaseCount> phaseMs{};
                     auto phaseLap = lap;
                     DispatchPhaseTiming phaseTiming{profile, lap, phaseMs, phaseLap};
-                    insertDispatch(found->second.address, found->second.key, found->second.noDispatchCache, profile, found->second.registeredShader, found->second.forgetAtCapture, memory, found->second.shaderMemory, found->second.captured, found->second.capture, found->second.compiledResult, found->second.missedEntry, found->second.missedDiffering, found->second.attachVariant, phaseTiming, found->second.linking);
+                    insertDispatch(found->second.address, found->second.key, found->second.noDispatchCache, profile, found->second.registeredShader, found->second.forgetAtCapture, memory, found->second.shaderMemory, found->second.captured, found->second.capture, found->second.compiledResult, found->second.missedEntry, found->second.missedDiffering, found->second.attachVariant, phaseTiming, found->second.linking, found->second.userData, found->second.aliasSeed);
                 }
                 bool bounded = false;
                 const auto itemWrites = DispatchWriteRanges(*found->second.compiledResult, bounded);

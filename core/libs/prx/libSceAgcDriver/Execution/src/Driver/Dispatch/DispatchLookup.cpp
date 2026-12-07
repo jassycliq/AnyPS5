@@ -1,11 +1,136 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include <algorithm>
 #include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
 
-void Driver::lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering) {
+bool Driver::relocateDispatch(std::uint64_t address, const Submission& submission, std::span<const std::uint32_t> userData, std::uint64_t aliasSeed, std::span<const ShaderRecompiler::MemoryRegion> memory, std::unique_lock<AgcDriver::Mutex>& cacheLock, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit) {
+    if (!cacheLock.owns_lock()) cacheLock.lock();
+    const auto shape = dispatchShapes.find(address);
+    if (shape == dispatchShapes.end()) return false;
+    const auto movable = shape->second.movable & ~shape->second.banned;
+    if (movable == 0) return false;
+    auto& counters = entryCounters;
+    ++counters.relocationLookups;
+    const auto alias = dispatchAliases.find(DispatchAliasKey(aliasSeed, userData, movable));
+    if (alias == dispatchAliases.end()) return false;
+    const auto donorKey = alias->second;
+    const auto found = dispatchCache.find(donorKey);
+    if (found == dispatchCache.end()) {
+        dispatchAliases.erase(alias);
+        return false;
+    }
+    const auto donor = found->second;
+    if (donor->userData.size() != userData.size()) return false;
+    struct Move {
+        std::uint32_t index, from, to;
+    };
+    std::vector<Move> moves;
+    for (std::uint32_t index = 0; index < userData.size(); ++index) {
+        if (donor->userData[index] != userData[index]) moves.push_back({index, donor->userData[index], userData[index]});
+    }
+    if (moves.empty()) return false;
+    ++counters.relocationDonors;
+    cacheLock.unlock();
+
+    std::uint64_t imagesFlushed = 0, runsSynced = 0, refused = 0;
+    std::vector<ShaderRecompiler::MemoryRegion> regions;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
+    std::shared_ptr<DispatchVariant> hit, source;
+    {
+        const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
+        std::optional<SampledReadScope> sampling;
+        for (const auto& variant : donor->variants) {
+            if (variant->compiled == nullptr || variant->linking != nullptr) continue;
+            if (variant->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variant->registeredViews)) continue;
+            const bool allowed = std::all_of(moves.begin(), moves.end(), [&](const Move& move) {
+                if (move.index >= ShaderRecompiler::SrtUserDataUse::TrackedWords || (variant->movableWords >> move.index & 1u) == 0) return false;
+                return (variant->relocatableWords >> move.index & 1u) == 0 || (move.from != 0 && move.to != 0 && ((move.from ^ move.to) & 3u) == 0);
+            });
+            if (!allowed) {
+                ++refused;
+                continue;
+            }
+            auto copy = std::make_shared<DispatchVariant>();
+            copy->runs = variant->runs;
+            copy->runBases = variant->runBases;
+            copy->relocatableWords = variant->relocatableWords;
+            copy->userWordsWalked = variant->userWordsWalked;
+            copy->movableWords = variant->movableWords;
+            copy->donor = variant->donor != nullptr ? variant->donor : variant;
+            copy->forgetSerial = variant->forgetSerial;
+            copy->compiled = variant->compiled;
+            copy->registeredViews = variant->registeredViews;
+            copy->shader = variant->shader;
+            copy->dataPositions = variant->dataPositions;
+            copy->dataSlots = variant->dataSlots;
+            copy->flatBinding = variant->flatBinding;
+            copy->pushOffset = variant->pushOffset;
+            const auto& forwarded = variant->compiled->shaderDataUserWords;
+            for (const auto& move : moves) {
+                if ((variant->relocatableWords >> move.index & 1u) != 0) {
+                    const auto delta = static_cast<std::uint64_t>(move.to & ~std::uint32_t {3}) - static_cast<std::uint64_t>(move.from & ~std::uint32_t {3});
+                    for (std::size_t run = 0; run < copy->runs.size() && run < copy->runBases.size(); ++run) {
+                        if (copy->runBases[run] != static_cast<std::int8_t>(move.index)) continue;
+                        copy->runs[run].first += delta;
+                        copy->runs[run].second += delta;
+                    }
+                }
+                for (std::uint32_t slot = 0; slot < forwarded.size(); ++slot) {
+                    if (forwarded[slot] == move.index) copy->shaderDataPatches.emplace_back(slot, move.to);
+                }
+            }
+            regions.clear();
+            appendEntryRegions(*copy, regions, &variant->words);
+            auto result = validateVariant(address, submission.queue, *copy, regions, imagesFlushed, runsSynced, sampling, &liveData);
+            if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) result = validateVariant(address, submission.queue, *copy, regions, imagesFlushed, runsSynced, sampling, &liveData);
+            if (result != EntryOutcome::Equal && result != EntryOutcome::EqualData) continue;
+            hit = std::move(copy);
+            source = variant;
+            dataHit = result == EntryOutcome::EqualData;
+            break;
+        }
+    }
+    if (hit != nullptr) applyShaderDataPatches(*hit);
+    cacheLock.lock();
+    counters.relocationRefused += refused;
+    counters.imagesFlushed += imagesFlushed;
+    counters.runsSynced += runsSynced;
+    if (hit == nullptr) {
+        dataHit = false;
+        return false;
+    }
+    compiledResult = hit->compiled;
+    if (dataHit) {
+        liveWords = source->words;
+        for (const auto& [position, value] : liveData) liveWords[position] = value;
+        regions.clear();
+        appendEntryRegions(*hit, regions, &liveWords);
+        compiledResult = patchDataWords(*hit, liveWords);
+        ++counters.dataHits;
+        counters.dataWordsRefreshed += liveData.size();
+    } else if (verifyDataHits()) {
+        liveWords = source->words;
+    }
+    captured.reserve(memory.size() + regions.size());
+    captured.assign(memory.begin(), memory.end());
+    captured.insert(captured.end(), regions.begin(), regions.end());
+    keepVariant = std::move(hit);
+    ++counters.relocationHits;
+    ++dispatchCacheHits;
+    dispatchesRelocated.fetch_add(1, std::memory_order_relaxed);
+    const auto again = dispatchCache.find(donorKey);
+    if (again != dispatchCache.end() && dispatchCacheHits - again->second->touched > dispatchCacheEntries() / 8) {
+        dispatchOrder.splice(dispatchOrder.begin(), dispatchOrder, again->second->order);
+        again->second->touched = dispatchCacheHits;
+        ++counters.touches;
+    }
+    return true;
+}
+
+void Driver::lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering, std::span<const std::uint32_t> userData, std::uint64_t aliasSeed, bool* relocated) {
     if (!noDispatchCache) {
 
         static const bool validateUnlocked = std::getenv("APS5_NO_UNLOCKED_VALIDATE") == nullptr;
@@ -166,6 +291,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                             if (i != rank) rotated->variants.push_back(variants[i]);
                         }
                         rotated->touched = entry->touched;
+                        rotated->userData = entry->userData;
                         rotated->order = entry->order;
                         again->second = std::move(rotated);
                     }
@@ -188,6 +314,11 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 reportDispatchCache(counters);
             }
             phaseTiming.Phase(PhaseRelock);
+        } else if (aliasSeed != 0 && relocateDispatch(address, submission, userData, aliasSeed, memory, cacheLock, compiledResult, keepVariant, captured, liveWords, dataHit)) {
+            if (relocated != nullptr) *relocated = true;
+            validated = true;
+            cached = true;
+            phaseTiming.Phase(PhaseValidate);
         }
     }
 }

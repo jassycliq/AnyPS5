@@ -239,6 +239,10 @@ extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().DispatchesRejectedAhead();
 }
 
+extern "C" std::uint64_t AgcDriverDispatchesRelocated_nid_postfix() {
+    return AgcDriver::DriverDetail::Driver::Get().DispatchesRelocated();
+}
+
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)()) {
     AgcDriver::DriverDetail::Driver::Get().SetAheadAdoptHook(hook);
 }

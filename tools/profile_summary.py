@@ -10,12 +10,14 @@ stderr log, or aps5-profile.jsonl in the trace directory). Every profile line th
 its tag, its format string and the values it printed, so a metric is read by position in the format, not by parsing
 the text. Records are grouped into 10 s windows by their time; a metric that appears on several lines in one window
 (one per thread or queue) is summed. Counters printed as totals since start-up are turned into per-window
-differences. The report gives each metric's median over the last windows and over the whole run."""
+differences. The report gives each metric's median over the last windows and over the whole run. A present report
+closes at the first present 10 s or more after the previous one, so a report's frame time is the time since the
+previous report divided by its presents, and the headline takes their median like the other metrics."""
 
 SPEC = re.compile(r"%(?:%|[-+ #'0-9.]*(?:hh|h|ll|l|j|z|t|L|q)?[diouxXeEfFgGcspn])")
 
 METRICS = (
-    ("presents per 10 s", "[present] ", "before", " presents over 10 s", "sum", ""),
+    ("presents per report", "[present] ", "before", " presents over ", "sum", ""),
     ("GPU busy per frame", "[present] ", "after", "GPU busy ", "last", "ms"),
     ("GPU idle gaps per frame", "[present] ", "after", "idle gaps ", "last", "ms"),
     ("GPU time", "[gputime] ", "before", " ms of GPU time", "last", "ms"),
@@ -114,6 +116,21 @@ def window_values(records, window_seconds):
     return windows
 
 
+def present_spans(records):
+    spans, previous = [], None
+    for record in records:
+        fmt, values = record.get("format", ""), record.get("v")
+        if not fmt.startswith("[present] ") or values is None:
+            continue
+        index = spec_index(fmt, " presents over ", "before")
+        if index is None or index >= len(values) or number(values[index]) is None:
+            continue
+        if previous is not None:
+            spans.append((record["t"] - previous, values[index]))
+        previous = record["t"]
+    return spans
+
+
 def summarize(records, last, window_seconds=10.0):
     windows = window_values(records, window_seconds)
     ordered = sorted(windows)
@@ -126,10 +143,8 @@ def summarize(records, last, window_seconds=10.0):
             continue
         rows.append({"metric": name, "unit": units[name], "last": statistics.median(series[-last:]),
                      "run": statistics.median(series), "max": max(series), "windows": len(series)})
-    presents = [windows[window]["presents per 10 s"] for window in ordered if windows[window].get("presents per 10 s")]
-    frame = None
-    if presents:
-        frame = {"last": window_seconds / statistics.median(presents[-last:]), "run": window_seconds / statistics.median(presents)}
+    frames = [seconds / presents for seconds, presents in present_spans(records) if presents > 0]
+    frame = {"last": statistics.median(frames[-last:]), "run": statistics.median(frames)} if frames else None
     return {"windows": len(ordered), "seconds": records[-1]["t"] if records else 0.0, "frame_seconds": frame, "metrics": rows}
 
 
@@ -176,7 +191,7 @@ def main(argv=None):
         return 0
     print(f"{summary['windows']} windows of 10 s over {summary['seconds']:.0f} s; medians of the last {args.last} windows and of the run")
     if summary["frame_seconds"]:
-        print(f"  {'frame time (10 s / presents)':38} {summary['frame_seconds']['last']:10.3f} {summary['frame_seconds']['run']:10.3f}  s")
+        print(f"  {'frame time (report time / presents)':38} {summary['frame_seconds']['last']:10.3f} {summary['frame_seconds']['run']:10.3f}  s")
     for row in summary["metrics"]:
         print(f"  {row['metric']:38} {row['last']:10.1f} {row['run']:10.1f}  {row['unit']:3} (max {row['max']:.1f}, {row['windows']} windows)")
     return 0

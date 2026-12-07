@@ -52,7 +52,7 @@ def run(writer, windows=5):
 
 class ProfileSummaryTest(unittest.TestCase):
     def test_spec_index_counts_positions_in_the_format(self):
-        self.assertEqual(profile_summary.spec_index(PRESENT, " presents over 10 s", "before"), 0)
+        self.assertEqual(profile_summary.spec_index(PRESENT, " presents over ", "before"), 0)
         self.assertEqual(profile_summary.spec_index(PRESENT, "GPU busy ", "after"), 8)
         self.assertEqual(profile_summary.spec_index(BUDGET, "at refusals (10 s): ", "after"), 3)
         self.assertEqual(profile_summary.spec_index("a 100%% %d b %d", " b ", "after"), 1)
@@ -65,14 +65,25 @@ class ProfileSummaryTest(unittest.TestCase):
         summary = profile_summary.summarize(records, last=2)
         rows = {row["metric"]: row for row in summary["metrics"]}
         self.assertEqual(summary["windows"], 5)
-        self.assertEqual(rows["presents per 10 s"]["last"], 7.5)
-        self.assertAlmostEqual(summary["frame_seconds"]["last"], 10 / 7.5)
+        self.assertEqual(rows["presents per report"]["last"], 7.5)
+        self.assertAlmostEqual(summary["frame_seconds"]["last"], (10 / 7 + 10 / 8) / 2)
         self.assertEqual(rows["GPU idle gaps per frame"]["last"], 1365.0)
         self.assertEqual(rows["GPU mutex waits"]["run"], 42.0)
         self.assertEqual(rows["recorder GPU syncs"]["windows"], 4)
         self.assertEqual(rows["recorder GPU sync time"]["last"], 2.5)
         self.assertEqual(rows["import refusals"]["last"], 3003.5)
         self.assertEqual(rows["hook pending-write sync time"]["run"], 302.0)
+
+    def test_frame_time_follows_the_time_between_present_reports(self):
+        writer = Writer()
+        for t, presents in ((20.0, 70), (32.0, 3), (43.5, 3), (55.5, 3), (67.5, 3), (78.0, 3)):
+            writer.add(t, PRESENT, [presents, 0, 1, "inflight_wait", 0.0, 0.1, 0.2, presents, 1450.0, 1900.0, 300],
+                       f"[present] {presents} presents over 10 s ...")
+        with tempfile.TemporaryDirectory() as directory:
+            records = profile_summary.read_records(writer.write(directory))
+        summary = profile_summary.summarize(records, last=2)
+        self.assertAlmostEqual(summary["frame_seconds"]["last"], 3.75)
+        self.assertAlmostEqual(summary["frame_seconds"]["run"], 4.0)
 
     def test_cut_off_last_line_is_skipped(self):
         with tempfile.TemporaryDirectory() as directory:

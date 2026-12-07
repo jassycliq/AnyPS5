@@ -2483,10 +2483,17 @@ void importRefusalMemoryTests(const Context& context) {
         GuestAllocations::Mutation mutation;
         mutation.Remove(at(0));
     }
+    SetHostImportBudget(budget - piece);
+    before = after;
+    rebuild();
+    after = counted(ImportRequester::Build);
+    Require(after.made == before.made && tries(after) == tries(before), "a retired import with the budget lowered by as much tried " + std::to_string(tries(after) - tries(before)) + " remembered refusals again although none had room");
+    SetHostImportBudget(budget);
     before = after;
     rebuild();
     after = counted(ImportRequester::Build);
     Require(after.made - before.made == 1 && HostImportCovers(importing, reinterpret_cast<std::uintptr_t>(at(fitting)), piece), "the budget a retired import freed was not used for a remembered refusal: " + std::to_string(after.made - before.made) + " made");
+    Require(tries(after) == tries(before), "room for one remembered refusal had " + std::to_string(tries(after) - tries(before)) + " others tried again although none fit");
     SetHostImportBudget(budget + piece);
     before = after;
     rebuild();

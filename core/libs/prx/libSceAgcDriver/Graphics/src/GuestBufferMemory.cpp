@@ -2035,7 +2035,10 @@ constexpr std::uint64_t HotNeedSpanNs = 60'000'000'000;
 constexpr std::size_t HotNeedsHeld = 4096;
 
 bool stillRefused(const HostImports& state, const ImportRefusal* refusal, std::uint64_t budget) {
-    return refusal != nullptr && budget != 0 && budget <= refusal->budget && pinnedTotal(state) >= refusal->pinnedBytes;
+    if (refusal == nullptr || budget == 0) return false;
+    const auto pinned = pinnedTotal(state);
+    const bool moved = budget > refusal->budget || pinned < refusal->pinnedBytes;
+    return !moved || pinned + refusal->bytes > budget;
 }
 
 void noteHotNeed(HostImports& state, std::pair<std::uint64_t, std::uint64_t> key) {
@@ -8100,7 +8103,7 @@ ImportHeatSnapshot snapshotImportHeat(HostImports& state, std::uint64_t recent, 
     for (const auto& [key, refusal] : state.refusals) {
         out.held.push_back(refusal.bytes);
         if (refusal.bytes <= out.open) ++out.heldFit;
-        if (out.pinned < refusal.pinnedBytes || (room.budget != 0 && room.budget > refusal.budget)) ++out.heldDue;
+        if ((out.pinned < refusal.pinnedBytes || (room.budget != 0 && room.budget > refusal.budget)) && refusal.bytes <= out.open) ++out.heldDue;
     }
     out.evicting = state.evictingRefusals.size();
     out.hot = state.hot;

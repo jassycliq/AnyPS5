@@ -5027,6 +5027,56 @@ AgcDriver::ShaderMemory::PendingWrite RacingTableWrite(std::uint64_t address, st
     return AgcDriver::ShaderMemory::PendingWrite::None;
 }
 
+void verifyBufferTableLayoutOnly() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    constexpr std::uint32_t Records = 2u * Abi::MaxKeys;
+    constexpr std::size_t Bytes = std::size_t{Records} * 32u;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto* table = AllocateWatchedTable(Bytes);
+    struct Release {
+        void* pointer;
+        ~Release() { GuestArena::GuestArenaRelease_nid_postfix(pointer, Bytes); }
+    } release{table};
+    std::memset(table, 0, Bytes);
+    for (std::uint32_t entry = 0; entry < 4u; ++entry) {
+        const auto words = TableT(textures[entry & 1u].bytes.data(), TableFormat8888UNorm, TableType2D);
+        std::copy(words.begin(), words.end(), table + std::size_t{entry} * 8u);
+    }
+    guest.materials = {{{0u, 1u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 2u, 0u, 0u}}};
+    FillTableSrt(guest, table, 32u, Records);
+    auto request = TableRequest(TableWholeCode, TableUserData(guest));
+    request.target.bindlessImages = true;
+    struct Taken {
+        ImageTableColumnSnapshot column;
+        std::uint64_t wordsRead = 0;
+        std::uint64_t layoutShared = 0;
+    };
+    const auto capture = [&] {
+        const auto before = ResourceMaterializer::TableReuse();
+        AgcDriver::ShaderMemory memory({});
+        const auto captured = memory.Capture(request);
+        const auto after = ResourceMaterializer::TableReuse();
+        require(captured->snapshot.tables.tables.size() == 1u, "buffer table layout: the capture holds no single table column");
+        return Taken{captured->snapshot.tables.tables[0], after.wordsRead - before.wordsRead, after.layoutShared - before.layoutShared};
+    };
+    const auto first = capture();
+    require(first.column.records == Records && first.column.keys == Abi::MaxKeys && first.column.outside, "buffer table layout: the buffer column was not cut at the key cap");
+    require(first.wordsRead == 0u, "buffer table layout: the capture read the record words of a capped buffer column that only bindless images read");
+    require(first.layoutShared == 0u, "buffer table layout: the first capture reused a layout");
+    const auto second = capture();
+    require(second.wordsRead == 0u && second.layoutShared == 1u && second.column.codes == first.column.codes, "buffer table layout: a second capture of an unchanged buffer column did not reuse its layout");
+    const auto unmappedCode = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped));
+    const auto hidden = reinterpret_cast<std::uintptr_t>(table) + 8u * 4096u;
+    ProtectTablePage(hidden, 0x01u);
+    const auto unmapped = capture();
+    ProtectTablePage(hidden, 0x04u);
+    require(unmapped.layoutShared == 0u && unmapped.column.codes.at(1023u) != unmappedCode && unmapped.column.codes.at(1024u) == unmappedCode && unmapped.column.codes.at(1151u) == unmappedCode && unmapped.column.codes.at(1152u) != unmappedCode, "buffer table layout: an unreadable page of the buffer did not walk the layout again with its records unmapped");
+    const auto back = capture();
+    require(back.layoutShared == 0u && back.column.codes.at(1024u) != unmappedCode, "buffer table layout: the page coming back reused the layout taken while it was unreadable");
+}
+
 void verifyTableStampRace() {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Records = 4096;
@@ -16527,6 +16577,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--nested-parent-scan-budget") {
             verifyNestedParentScanBudget();
             std::cout << "Nested parent records are charged once per scan, other heaps still share the budget\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--buffer-table-layout-only") {
+            verifyBufferTableLayoutOnly();
+            std::cout << "A capped buffer column that only bindless images read keeps its layout, reuses it, and walks it again when a page's readability changes\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-snapshot-reuse") {

@@ -1276,7 +1276,7 @@ private:
     }
 
     bool LayoutOnlyColumn(const TableColumn& column, std::uint32_t source) const {
-        if (!runtime.bindlessImages || !BindlessLayoutOnly() || !column.address || column.buffer || column.sampler || column.indirect) return false;
+        if (!runtime.bindlessImages || !BindlessLayoutOnly() || column.buffer || column.sampler || column.indirect) return false;
         bool used = false;
         for (std::uint32_t resource = 0; resource < plan.info.images.size(); ++resource) {
             if (plan.info.images[resource].source != source) continue;
@@ -1457,6 +1457,7 @@ private:
             if ((address & ~(PageBytes - 1u)) != checkedPage) {
                 checkedPage = address & ~(PageBytes - 1u);
                 checkedAccessible = PageAccessible(address, records.base, end);
+                if (checks != nullptr) checks->pages.emplace_back(checkedPage, checkedAccessible);
             }
             return checkedAccessible;
         };
@@ -1571,7 +1572,7 @@ private:
         LayoutChecks checks;
         const auto walk = WalkColumn(column, records, &checks);
         IndexRecords(column, records, walk, nullptr);
-        const bool ranged = walk.low < walk.high;
+        const bool ranged = column.address && walk.low < walk.high;
         if (ranged) tables.ranges.emplace_back(walk.low, walk.high - walk.low);
         MergeReadRanges(records);
         Seal(records);
@@ -1579,8 +1580,9 @@ private:
     }
 
     bool LayoutHolds(const LayoutMemo& memo) {
+        const auto end = memo.key.base + memo.key.size;
         for (const auto& [page, accessible] : memo.pages) {
-            if (WholePageAccessible(page) != accessible) return false;
+            if ((memo.key.address ? WholePageAccessible(page) : PageAccessible(page, memo.key.base, end)) != accessible) return false;
         }
         for (const auto& [address, accessible] : memo.words) {
             if (Accessible(address, sizeof(std::uint32_t)) != accessible) return false;

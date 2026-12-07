@@ -2762,7 +2762,9 @@ void importDeviceBudgetTests() {
     Require(line == 13 * GiB, "9 GiB pinned with 5 GiB free of 32 GiB did not put the free memory line 1 GiB short of the free memory: " + text(line));
     Require(HostImportFreeMemoryLine(9 * GiB + 100 * MiB, 5 * GiB, 32 * GiB, unknown, false) == 13 * GiB, "the free memory line was not rounded down to 256 MiB");
     const auto dropped = HostImportFreeMemoryLine(11 * GiB, 512 * MiB, 32 * GiB, 13 * GiB, false);
-    Require(dropped == 10 * GiB + 512 * MiB, "free memory under the floor did not lower the line under what is pinned at once: " + text(dropped));
+    Require(dropped == 11 * GiB, "free memory under the floor did not stop the line at what is pinned at once: " + text(dropped));
+    Require(HostImportFreeMemoryLine(11 * GiB + 100 * MiB, 512 * MiB, 32 * GiB, 13 * GiB, false) == 11 * GiB + 100 * MiB, "free memory under the floor put the line under what is pinned");
+    Require(HostImportFreeMemoryLine(11 * GiB + 100 * MiB, GiB + 64 * MiB, 32 * GiB, 13 * GiB, false) == 11 * GiB + 100 * MiB, "rounding put the free memory line under what is pinned");
     Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 12 * GiB, false) == 12 * GiB, "the free memory line rose before it may");
     Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 13 * GiB - 128 * MiB, true) == 13 * GiB - 128 * MiB, "the free memory line rose by less than a 256 MiB step");
     Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 12 * GiB, true) == 13 * GiB, "the free memory line did not rise once it may");

@@ -1453,7 +1453,12 @@ static bool WritableRun(std::uintptr_t address, std::uintptr_t* end) {
     if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
         (memory.Protect & PAGE_GUARD) != 0) return false;
     *end = std::min(*end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
-    return (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 || WatchedWritable(address, end);
+    if ((memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) return true;
+    if (GuestWriteWatch::GuestWriteWatchWritesArmed_nid_postfix(address, 1)) {
+        *end = std::min<std::uintptr_t>(*end, (address | 0xfffu) + 1u);
+        return true;
+    }
+    return WatchedWritable(address, end);
 #elif defined(__linux__)
     const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
     if (!mapping) return false;

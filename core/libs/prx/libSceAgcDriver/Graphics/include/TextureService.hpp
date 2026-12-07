@@ -392,6 +392,8 @@ private:
     std::optional<UseScan> scanDone;
     bool scanning = false;
     std::uint64_t scanFrame = 0;
+    std::uint64_t scanInterval = 0;
+    std::uint64_t scanPinned = 0;
     Counts totals;
     Counts reported;
     std::uint64_t reportedOldPath = 0;

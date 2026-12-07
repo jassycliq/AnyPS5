@@ -1494,16 +1494,20 @@ void TextureService::Revalidate(Recorder& recorder) {
     const auto budget = currentBudget();
     if (budget == 0 || pinnedBytes <= budget || idleBefore == 0) {
         scanDone.reset();
+        scanInterval = 0;
     } else if (scanDone) {
         applyScan(*scanDone);
         scanDone.reset();
         if (pinnedBytes > budget) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u);
+        const auto interval = std::max(scanInterval, options.idlePresents);
+        scanInterval = pinnedBytes > budget ? std::min(interval * 2u, options.idlePresents * 8u) : 0u;
     } else if (!scanWanted && !scanning) {
         const bool unread = std::any_of(tables.begin(), tables.end(), [&](const auto& item) { return item.second.lastUsed >= idleBefore && item.second.words.empty(); });
         if (!unread) {
             evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u);
-        } else if (scanFrame == 0 || frame - scanFrame >= options.idlePresents) {
+        } else if (scanFrame == 0 || frame - scanFrame >= std::max(scanInterval, options.idlePresents) || pinnedBytes >= scanPinned + budget / 8u) {
             scanFrame = frame;
+            scanPinned = pinnedBytes;
             auto scan = collectScan(idleBefore);
             if (worker.joinable()) {
                 scanWanted = std::move(scan);

@@ -1160,6 +1160,33 @@ void lazyBudgetTests(const Device& device, bool worker) {
     std::cout << "lazy budget eviction" << (worker ? " (worker scan)" : "") << ": " << evicted.evicted << " entries of the idle table evicted, the drawn table's older entries kept and exact\n";
 }
 
+void lazyBudgetBackoffTests(const Device& device) {
+    Fixture fixture(device);
+    fixture.mask = 15u;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.lazy = true;
+    options.worker = false;
+    options.budgetBytes = 8u * TextureService::PageBytes;
+    options.idleSubmits = 1u;
+    options.idlePresents = 2u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> drawn{service.Register(fixture.Registration(0u, 16u))};
+    for (std::uint32_t frame = 0; frame < 20u; ++frame) {
+        service.Serve(drawn, recorder);
+        fixture.Dispatch(recorder, 0xe00u + frame);
+        Advance(recorder);
+        Present(service, recorder);
+    }
+    const auto counts = service.Totals();
+    Require(counts.evicted == 0u && counts.created == 16u && counts.useScans == 3u, "a heap over its budget with every entry drawn did not back off its scans: " + std::to_string(counts.useScans) + " scans, " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.created) + " created");
+    recorder.Sync();
+    service.Publish(recorder);
+    std::cout << "lazy budget backoff: " << counts.useScans << " scans over 20 presents with every entry drawn, none evicted\n";
+}
+
 void liveBudgetTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -2065,6 +2092,7 @@ int main(int argc, char** argv) {
         budgetTests(*device);
         lazyBudgetTests(*device, false);
         lazyBudgetTests(*device, true);
+        lazyBudgetBackoffTests(*device);
         liveBudgetTests(*device);
         rejectionCapTests(*device);
         stateConsistencyTests(*device);

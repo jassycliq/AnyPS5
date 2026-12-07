@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TraceFile.hpp"
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -47,8 +48,9 @@ std::string Shown(const std::filesystem::path& path) {
     return std::string(text.begin(), text.end());
 }
 
-std::filesystem::path RecordPath() {
+std::optional<std::filesystem::path> RecordPath() {
     if (auto log = StderrFile()) return log->replace_extension(".profile.jsonl");
+    if (std::getenv("APS5_TRACE_DIR") == nullptr) return std::nullopt;
     return TraceFile::Directory() / "aps5-profile.jsonl";
 }
 
@@ -65,12 +67,16 @@ std::function<void(std::string_view)> RecordWriter() {
         if (!state->opened) {
             state->opened = true;
             const auto path = RecordPath();
+            if (!path) {
+                ProfileOutput_nid_no_patch().Print("[profile-output] stderr is not a file and APS5_TRACE_DIR is not set, so this run writes no JSON records\n");
+                return;
+            }
 #ifdef _WIN32
-            state->file = ::_wfopen(path.c_str(), L"wb");
+            state->file = ::_wfopen(path->c_str(), L"wb");
 #else
-            state->file = std::fopen(path.c_str(), "wb");
+            state->file = std::fopen(path->c_str(), "wb");
 #endif
-            ProfileOutput_nid_no_patch().Print(state->file != nullptr ? "[profile-output] JSON records of the profile lines go to %s\n" : "[profile-output] could not open %s, so this run writes no JSON records\n", Shown(path).c_str());
+            ProfileOutput_nid_no_patch().Print(state->file != nullptr ? "[profile-output] JSON records of the profile lines go to %s\n" : "[profile-output] could not open %s, so this run writes no JSON records\n", Shown(*path).c_str());
         }
         if (state->file == nullptr) return;
         if (std::fwrite(text.data(), 1, text.size(), state->file) != text.size() || std::fflush(state->file) != 0) {

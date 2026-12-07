@@ -104,8 +104,8 @@ Use the interval digest without a thread filter for `aps5-summary.jsonl`.
 Every profile line (`[present]`, `[import-heat]`, `[hooksync]` and the other periodic reports) is also written as one
 JSON record: its time in seconds since the first report, its tag, its format string and the values it printed. When
 stderr is redirected to a file the records go beside it as `<log stem>.profile.jsonl`; otherwise they go to
-`aps5-profile.jsonl` in `APS5_TRACE_DIR` or the working directory. The text log is unchanged apart from one
-`[profile-output]` line naming the file.
+`aps5-profile.jsonl` in `APS5_TRACE_DIR` when it is set, and without either no records are written. The text log is
+unchanged apart from one `[profile-output]` line naming the file.
 
 ```sh
 python tools/profile_summary.py stderr.profile.jsonl            # headline medians, last minute and whole run

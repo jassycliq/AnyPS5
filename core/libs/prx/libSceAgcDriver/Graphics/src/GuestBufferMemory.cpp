@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -8001,6 +8002,7 @@ constexpr double MiB(std::uint64_t bytes) {
 
 // Imports of this size or more that keep cold chunks are counted as giant imports with a hot sub-range.
 constexpr std::uint64_t GiantImportBytes = 64ull << 20u;
+constexpr std::size_t HeldRangesTyped = 8192;
 
 // useCounter values 10 s and 60 s ago, from samples taken by each report (under the Imports lock).
 std::pair<std::uint64_t, std::uint64_t> useWindows(const HostImports& state) {
@@ -8045,6 +8047,8 @@ struct ImportHeatSnapshot {
     std::uint64_t reserve = 0;
     std::size_t hotNeeds = 0;
     std::size_t hotReady = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> liveRanges;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> heldRanges;
 };
 
 // Uses of `entry` in the 60 s window that were not direct: an address space it belongs to, or a stamp inside a space
@@ -8100,7 +8104,10 @@ ImportHeatSnapshot snapshotImportHeat(HostImports& state, std::uint64_t recent, 
     out.pinned = pinnedTotal(state);
     out.open = room.budget > out.pinned ? room.budget - out.pinned : 0;
     out.held.reserve(state.refusals.size());
+    out.liveRanges.reserve(state.imports.size());
+    for (const auto& [base, entry] : state.imports) out.liveRanges.emplace_back(base, entry.pinnedBytes);
     for (const auto& [key, refusal] : state.refusals) {
+        if (out.heldRanges.size() < HeldRangesTyped) out.heldRanges.emplace_back(refusal.base, refusal.bytes);
         out.held.push_back(refusal.bytes);
         if (refusal.bytes <= out.open) ++out.heldFit;
         if ((out.pinned < refusal.pinnedBytes || (room.budget != 0 && room.budget > refusal.budget)) && refusal.bytes <= out.open) ++out.heldDue;
@@ -8130,7 +8137,27 @@ ImportHeatSnapshot snapshotImportHeat(HostImports& state, std::uint64_t recent, 
     return out;
 }
 
+std::string bytesByMemoryType(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    std::map<int, std::uint64_t> byType;
+    for (const auto& [base, bytes] : ranges) {
+        VirtualQueryInfo info{};
+        const bool direct = sceKernelVirtualQuery(reinterpret_cast<const void*>(base), 0, &info, sizeof(info)) == 0 && info.is_direct != 0;
+        byType[direct ? info.memory_type : -1] += bytes;
+    }
+    std::string text;
+    for (const auto& [type, bytes] : byType) {
+        char item[64];
+        if (type < 0) std::snprintf(item, sizeof(item), "%snot direct %.1f MiB", text.empty() ? "" : ", ", MiB(bytes));
+        else std::snprintf(item, sizeof(item), "%stype %d %.1f MiB", text.empty() ? "" : ", ", type, MiB(bytes));
+        text += item;
+    }
+    return text.empty() ? std::string("none") : text;
+}
+
 void printImportHeat(ImportHeatSnapshot snapshot, ImportHeatCounts& counts) {
+    const auto liveTypes = bytesByMemoryType(snapshot.liveRanges);
+    const auto heldTypes = bytesByMemoryType(snapshot.heldRanges);
+    AgcDriver::ProfilePrint_nid_no_patch("[import-heat] direct memory types: %zu imports pinned by type: %s; %zu of %zu remembered refusals by type: %s\n", snapshot.liveRanges.size(), liveTypes.c_str(), snapshot.heldRanges.size(), snapshot.held.size(), heldTypes.c_str());
     const auto sizes = ImportHeat::SizesOf(std::move(snapshot.coldSizes));
     AgcDriver::ProfilePrint_nid_no_patch("[import-heat] direct use: last 10 s %.1f MiB, 10 to 60 s ago %.1f MiB; no direct use for 60 s+: %.1f MiB in %llu imports (largest %.1f MiB, median %.1f MiB), of which used through an address space or build in 60 s %.1f MiB, idle %.1f MiB; never used directly %.1f MiB; cold 2 MiB chunks (60 s) inside directly used imports no space or build used: %.1f MiB in %llu imports, %llu of them %llu MiB+ holding %.1f MiB; inside imports a space or build also used (may be hot through BDA): %.1f MiB in %llu imports\n", MiB(snapshot.direct10), MiB(snapshot.direct60), MiB(sizes.total), static_cast<unsigned long long>(sizes.count), MiB(sizes.largest), MiB(sizes.median), MiB(snapshot.spaceOnly), MiB(snapshot.idle), MiB(snapshot.neverDirect), MiB(snapshot.splitCold), static_cast<unsigned long long>(snapshot.splitImports), static_cast<unsigned long long>(snapshot.giantImports), static_cast<unsigned long long>(GiantImportBytes >> 20u), MiB(snapshot.giantCold), MiB(snapshot.spaceActiveCold), static_cast<unsigned long long>(snapshot.spaceActiveImports));
     const auto& room = snapshot.room;

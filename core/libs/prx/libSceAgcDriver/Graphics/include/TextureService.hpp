@@ -122,6 +122,7 @@ public:
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
+        std::uint64_t idlePresents = 8u;
         std::size_t maxIdleTables = 4096u;
         bool lateBinding = false;
         bool sweepWatched = false;
@@ -156,6 +157,7 @@ public:
         std::uint64_t unmapped = 0;
         std::uint64_t evicted = 0;
         std::uint64_t fullEvictions = 0;
+        std::uint64_t reMissed = 0;
         std::uint64_t serves = 0;
         std::uint64_t serveNanoseconds = 0;
         std::uint64_t presentWaits = 0;
@@ -316,12 +318,13 @@ private:
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes);
     void stampUnreadUses(std::uint64_t idleBefore, Lock& lock);
+    std::uint64_t idleBoundary(Recorder& recorder) const;
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
-    std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
+    std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void retireNow(Recorder& recorder);
@@ -372,6 +375,8 @@ private:
     std::uint64_t lastRecords = 0;
     std::uint64_t lastSeenClears = 0;
     std::uint64_t frame = 0;
+    std::deque<std::uint64_t> presentSerials;
+    std::unordered_map<DeviceImageKeys::Key, std::uint64_t, KeyHash> evictedAt;
     Counts totals;
     Counts reported;
     std::uint64_t reportedOldPath = 0;

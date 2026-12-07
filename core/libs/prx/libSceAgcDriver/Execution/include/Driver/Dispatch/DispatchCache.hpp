@@ -71,7 +71,6 @@ struct DispatchVariant {
     std::vector<std::array<std::uint32_t, 3>> descriptorPatches;
     std::uint64_t calleeWords = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> calleeReads;
-    std::uint64_t movableWords = 0;
     std::shared_ptr<DispatchVariant> donor;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> shaderDataPatches;
     std::uint64_t userDataMask = ~std::uint64_t{0};
@@ -85,7 +84,6 @@ struct DispatchVariant {
 
 struct DispatchEntry {
     std::vector<std::shared_ptr<DispatchVariant>> variants;
-    std::vector<std::uint32_t> userData;
 
     std::uint64_t touched = 0;
 
@@ -97,7 +95,6 @@ struct EntryCounters {
 
     std::uint64_t runsValidated = 0, runsInserted = 0, retriesEqual = 0, retriesMoved = 0;
     std::uint64_t absentEvicted = 0, absentKeyChanged = 0, absentNewProgram = 0;
-    std::uint64_t relocationLookups = 0, relocationDonors = 0, relocationRefused = 0, relocationHits = 0;
     double validateUs = 0;
 
     std::uint64_t differingClassified = 0, differingAddress = 0, differingData = 0, differingWalk = 0, differingMixed = 0, differingRunsChanged = 0, differingMatchedPrior = 0, differingWords = 0;
@@ -120,22 +117,6 @@ struct DataMask {
 };
 
 enum class EntryOutcome { Equal, EqualData, Differing, QueuedStores, Inaccessible, QueuedLabel, FlushingImage, PublishMoved, PendingMoved, ForgetMoved, Count };
-
-struct DispatchRelocationShape {
-    std::uint64_t movable = 0;
-    std::uint64_t banned = 0;
-};
-
-inline std::uint64_t DispatchAliasKey(std::uint64_t seed, std::span<const std::uint32_t> userData, std::uint64_t movable) {
-    std::uint64_t alias = seed;
-    const auto mix = [&](std::uint64_t value) {
-        alias ^= value;
-        alias *= 0x100000001b3ull;
-    };
-    mix(userData.size());
-    for (std::size_t index = 0; index < userData.size(); ++index) mix(index < 64 && (movable >> index & 1u) != 0 ? 0x6d6f7665ull : userData[index]);
-    return alias == 0 ? 1 : alias;
-}
 
 bool CacheableResult(const ShaderRecompiler::RecompileResult& compiled);
 

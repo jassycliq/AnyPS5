@@ -1198,24 +1198,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
 
     mix(reinterpret_cast<std::uintptr_t>(registeredShader.get()));
-    std::uint64_t aliasSeed = 0;
-    if (keyHygiene && drawRelocationEnabled() && !stampValidate()) {
-        aliasSeed = 0x84222325cbf29ce4ull;
-        const auto seed = [&](std::uint64_t value) {
-            aliasSeed ^= value;
-            aliasSeed *= 0x100000001b3ull;
-        };
-        seed(address);
-        seed(packet[4] & 0x8000u);
-        for (const auto threads : compute.partialThreads) seed(threads);
-        if (request.target.windowSelects) seed(0x57534c43u);
-        for (const auto offset : {0x207u, 0x208u, 0x209u, 0x212u, 0x213u, 0x228u}) {
-            const auto found = queue.shader.find(offset);
-            seed(found == queue.shader.end() ? (1ull << 32u) : found->second);
-        }
-        seed(reinterpret_cast<std::uintptr_t>(registeredShader.get()));
-    }
-    bool relocated = false;
     if (fromAhead && key != ahead.key) {
         fromAhead = false;
         ++groupStats.keyMismatches;
@@ -1274,7 +1256,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         dataHit = ahead.dataHit;
         cached = ahead.cached;
         validated = ahead.validated;
-        relocated = ahead.relocated;
         ++groupStats.adopted;
         ++dispatchesAdoptedAhead;
         const auto age = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ahead.resolvedAt).count();
@@ -1282,7 +1263,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         groupStats.ageMaxMs = std::max(groupStats.ageMaxMs, age);
         phaseTiming.Phase(PhaseLookup);
     } else {
-        lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering, userData, aliasSeed, &relocated);
+        lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering);
     }
     timing.Mark("lookup_cache");
     std::vector<DrawPipeline::Range> itemWrites;
@@ -1389,7 +1370,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         phaseTiming.Phase(PhaseRecompile);
         if (profile && capture != nullptr && DiffGiantSnapshot(address, compiledResult->spirv.size(), capture->snapshot)) phaseLap = lap = std::chrono::steady_clock::now();
         if (traceCache && !resolving) noteKeyTraceMiss(address, keyChange, keyChangeText, capture.get(), *compiledResult);
-        if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking, userData, aliasSeed);
+        if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
         if (linking != nullptr) linking->AppendRegions(captured);
     }
     const auto* registeredViews = capture != nullptr ? &capture->snapshot.registeredImages : keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
@@ -1416,9 +1397,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         parked.cached = cached;
         parked.validated = validated;
         parked.missedDiffering = missedDiffering;
-        parked.userData = userData;
-        parked.aliasSeed = aliasSeed;
-        parked.relocated = relocated;
         parked.noDispatchCache = noDispatchCache || stagedPlain || (compiledResult != nullptr && !CacheableResult(*compiledResult));
         parked.resolvedAt = std::chrono::steady_clock::now();
         ++groupStats.resolved;
@@ -1431,7 +1409,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         return;
     }
     if (dataSeq != 0 && compiledResult != nullptr) traceDispatchResult(dataSeq, address, fromAhead ? "ahead" : !cached ? "capture" : dataHit ? "data-hit" : "cache-hit", *compiledResult);
-    if (verifyDataHits() && (dataHit || relocated)) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
+    if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
     if (indirectArguments != 0 && compiledResult != nullptr && localDevice != nullptr && !localDevice->HasReadyComputePipeline(*compiledResult)) {
         if (recordQueuedLabelsAfterCapture(submission.queue, captured)) {
             dispatch(queue, packet, submission, indirectArguments);

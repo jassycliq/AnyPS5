@@ -1,11 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "Optimization/ResourceProgram.hpp"
-#include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <utility>
-#include <vector>
 
 namespace AgcDriver::DriverDetail {
 
@@ -22,31 +19,15 @@ void Driver::verifyDataHit(const ShaderSnapshot& snapshot, std::size_t codeOffse
     const auto regions = verifyMemory->Regions();
     request.context.memory = regions;
     const auto result = invocation.Materialize(*capture);
-    std::vector<std::pair<std::uint64_t, std::uint32_t>> fresh, reused;
+    std::size_t position = 0, run = 0;
     for (const auto& region : dispatchRegions(memory, regions, linking.get())) {
-        for (std::size_t word = 0; (word + 1) * sizeof(std::uint32_t) <= region.bytes.size(); ++word) {
-            std::uint32_t value = 0;
-            std::memcpy(&value, region.bytes.data() + word * sizeof(std::uint32_t), sizeof(value));
-            fresh.emplace_back(region.guestAddress + word * sizeof(std::uint32_t), value);
-        }
+        if (run >= variant.runs.size() || variant.runs[run].first != region.guestAddress || variant.runs[run].second != region.guestAddress + region.bytes.size()) fail("the read set", position, run);
+        const auto count = region.bytes.size() / sizeof(std::uint32_t);
+        if (position + count > liveWords.size() || std::memcmp(region.bytes.data(), liveWords.data() + position, region.bytes.size()) != 0) fail("the captured bytes", position, run);
+        position += count;
+        ++run;
     }
-    std::size_t position = 0;
-    for (std::size_t run = 0; run < variant.runs.size(); ++run) {
-        for (auto at = variant.runs[run].first; at < variant.runs[run].second; at += sizeof(std::uint32_t), ++position) {
-            if (position >= liveWords.size()) fail("the read set", position, run);
-            reused.emplace_back(at, liveWords[position]);
-        }
-    }
-    if (position != liveWords.size()) fail("the read set", position, variant.runs.size());
-    std::sort(fresh.begin(), fresh.end());
-    fresh.erase(std::unique(fresh.begin(), fresh.end()), fresh.end());
-    std::sort(reused.begin(), reused.end());
-    reused.erase(std::unique(reused.begin(), reused.end()), reused.end());
-    if (fresh.size() != reused.size()) fail("the read set", fresh.size(), reused.size());
-    for (std::size_t word = 0; word < fresh.size(); ++word) {
-        if (fresh[word].first != reused[word].first) fail("the read set", word, 0);
-        if (fresh[word].second != reused[word].second) fail("the captured bytes", word, 0);
-    }
+    if (run != variant.runs.size()) fail("the read set", position, run);
     if (result->variantId != patched.variantId) fail("the variant", 0, 0);
     if (result->bindings.size() != patched.bindings.size() || result->pushConstants != patched.pushConstants) fail("the bindings", 0, 0);
     for (std::size_t b = 0; b < result->bindings.size(); ++b) {

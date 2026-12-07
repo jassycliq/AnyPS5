@@ -8,62 +8,6 @@
 
 namespace AgcDriver::DriverDetail {
 
-namespace {
-
-constexpr std::size_t MaxDispatchAliases = 16384;
-constexpr std::size_t MaxDispatchShapes = 65536;
-
-void tagMovableWords(DispatchVariant& variant, std::span<const std::uint32_t> userData) {
-    const auto& compiled = *variant.compiled;
-    const auto& forwarded = compiled.shaderDataUserWords;
-    std::uint64_t forwardedWords = 0;
-    for (const auto word : forwarded) {
-        if (word < ShaderRecompiler::SrtUserDataUse::TrackedWords) forwardedWords |= std::uint64_t {1} << word;
-    }
-    const auto embedded = [&](std::uint32_t index, std::uint32_t value) {
-        for (const auto& binding : compiled.bindings) {
-            if (binding.role != ShaderRecompiler::DescriptorRole::ShaderData && std::find(binding.guestDescriptor.begin(), binding.guestDescriptor.end(), value) != binding.guestDescriptor.end()) return true;
-        }
-        for (std::size_t slot = 0; (slot + 1) * sizeof(std::uint32_t) <= compiled.pushConstants.size(); ++slot) {
-            std::uint32_t word = 0;
-            std::memcpy(&word, compiled.pushConstants.data() + slot * sizeof(std::uint32_t), sizeof(word));
-            if (word == value && (slot >= forwarded.size() || forwarded[slot] != index)) return true;
-        }
-        return std::any_of(compiled.specialization.begin(), compiled.specialization.end(), [&](const auto& constant) { return constant.value == value; });
-    };
-    const bool tables = !compiled.imageTableRanges.empty() || !compiled.imageTableReadRanges.empty() || !compiled.imageTablePoison.empty() || !compiled.bindlessTables.empty();
-    std::uint64_t movable = 0;
-    const auto users = std::min<std::size_t>(userData.size(), ShaderRecompiler::SrtUserDataUse::TrackedWords);
-    for (std::uint32_t index = 0; index < users; ++index) {
-        const auto bit = std::uint64_t {1} << index;
-        if ((variant.relocatableWords & bit) != 0) {
-            if (tables || userData[index] == 0 || embedded(index, userData[index])) {
-                variant.relocatableWords &= ~bit;
-                continue;
-            }
-            movable |= bit;
-        } else if ((forwardedWords & bit) != 0 && (variant.userWordsWalked & bit) == 0) {
-            movable |= bit;
-        }
-    }
-    variant.movableWords = movable;
-}
-
-}
-
-void Driver::learnDispatchShape(std::uint64_t address, std::uint64_t key, DispatchVariant& variant, std::span<const std::uint32_t> userData, std::uint64_t aliasSeed) {
-    if (aliasSeed == 0 || variant.compiled == nullptr) return;
-    tagMovableWords(variant, userData);
-    if (dispatchShapes.size() >= MaxDispatchShapes && !dispatchShapes.contains(address)) dispatchShapes.clear();
-    auto& shape = dispatchShapes[address];
-    shape.movable |= variant.movableWords;
-    shape.banned |= variant.userWordsWalked & ~variant.relocatableWords;
-    const auto movable = shape.movable & ~shape.banned;
-    if (movable == 0) return;
-    if (dispatchAliases.size() >= MaxDispatchAliases) dispatchAliases.clear();
-    dispatchAliases[DispatchAliasKey(aliasSeed, userData, movable)] = key;
-}
-
 bool CacheableResult(const ShaderRecompiler::RecompileResult& compiled) {
     return compiled.poisonedSrtReads == 0u && std::none_of(compiled.imageTablePoison.begin(), compiled.imageTablePoison.end(), [](const ShaderRecompiler::ImageTableEntryPoison& poison) {
         return poison.reason == static_cast<std::uint32_t>(ShaderRecompiler::ImageTableAbi::PoisonReason::Unmapped) || poison.reason == static_cast<std::uint32_t>(ShaderRecompiler::ImageTableAbi::PoisonReason::Inactive);
@@ -101,7 +45,7 @@ std::vector<ShaderRecompiler::MemoryRegion> Driver::dispatchRegions(std::span<co
     return srtRegions;
 }
 
-void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking, std::span<const std::uint32_t> userData, std::uint64_t aliasSeed) {
+void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking) {
     if (!noDispatchCache) {
         auto fresh = std::make_shared<DispatchVariant>();
         fresh->compiled = compiledResult;
@@ -117,8 +61,14 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
         if (linking != nullptr) supplied.insert(supplied.end(), linking->dependencies.begin(), linking->dependencies.end());
         fresh->runs.reserve(srtRegions.size());
         fresh->words.reserve(capturedWords);
-        const bool relocatable = aliasSeed != 0 && capture != nullptr && linking == nullptr && !stampValidate();
-        tagVariantRuns(*fresh, srtRegions, relocatable ? capture->userDataUse : ShaderRecompiler::SrtUserDataUse{}, relocatable, 0, supplied);
+        for (const auto& region : srtRegions) {
+            fresh->runs.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
+            const auto count = region.bytes.size() / sizeof(std::uint32_t);
+            const auto offset = fresh->words.size();
+            fresh->words.resize(offset + count);
+            std::memcpy(fresh->words.data() + offset, region.bytes.data(), count * sizeof(std::uint32_t));
+            AppendSharedWords(fresh->shared, fresh->runs.size() - 1u, offset, region.bytes, supplied);
+        }
 
         DataWordPositionCounts dataCounts;
         if (dataHits() && !stampValidate() && capture != nullptr && !capture->readTrace.leaves.empty()) {
@@ -177,12 +127,10 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             entryCounters.dataLeavesMismatched += dataCounts.mismatched;
             entryCounters.dataLeavesAliased += dataCounts.aliased;
             attachVariant = fresh;
-            if (relocatable) learnDispatchShape(address, key, *fresh, userData, aliasSeed);
             const auto found = dispatchCache.find(key);
             if (found == dispatchCache.end()) {
                 auto created = std::make_shared<DispatchEntry>();
                 created->touched = dispatchCacheHits;
-                created->userData.assign(userData.begin(), userData.end());
                 accountVariant(*fresh, true);
                 created->variants.push_back(std::move(fresh));
                 dispatchOrder.push_front(key);
@@ -196,7 +144,6 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
                 const auto& old = found->second;
                 auto replacement = std::make_shared<DispatchEntry>();
                 replacement->variants.reserve(dispatchVariants());
-                replacement->userData = old->userData.empty() ? std::vector<std::uint32_t>(userData.begin(), userData.end()) : old->userData;
                 accountVariant(*fresh, true);
                 replacement->variants.push_back(std::move(fresh));
                 for (const auto& kept : old->variants) {

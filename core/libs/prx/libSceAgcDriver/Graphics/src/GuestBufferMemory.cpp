@@ -617,6 +617,12 @@ struct HostImports {
     std::uint32_t allocationFailures = 0;
     bool allocationFailed = false;
     std::uint8_t reportNoted = 0;
+    std::uint64_t freeLine = std::numeric_limits<std::uint64_t>::max();
+    std::chrono::steady_clock::time_point freeReadAt{};
+    std::chrono::steady_clock::time_point freeMovedAt{};
+    std::uint64_t freeBytes = 0;
+    bool freeBinds = false;
+    bool freeNoted = false;
     std::map<std::uint64_t, std::uint64_t> spaceUses;
     bool dmaBufSelected = false;
     std::uint64_t budgetRefusals = 0;
@@ -2382,6 +2388,25 @@ std::uint64_t physicalMemoryBytes() {
     return bytes;
 }
 
+std::uint64_t queryFreePhysicalBytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) ? status.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    return 0;
+#else
+    std::FILE* file = std::fopen("/proc/meminfo", "r");
+    if (file == nullptr) return 0;
+    char line[128];
+    unsigned long long kib = 0;
+    while (std::fgets(line, sizeof(line), file) != nullptr && std::sscanf(line, "MemAvailable: %llu kB", &kib) != 1) {
+    }
+    std::fclose(file);
+    return static_cast<std::uint64_t>(kib) << 10u;
+#endif
+}
+
 std::atomic<std::uint64_t> budgetOverride{0};
 std::atomic<std::uint64_t> addressCopyLimitOverride{0};
 
@@ -2460,6 +2485,19 @@ void noteReportedBudget(HostImports& state, std::uint64_t configured, bool set, 
     std::fprintf(stderr, "[gpu] host import budget: host heap %u reports a VK_EXT_memory_budget budget of %llu MiB and a usage of %llu MiB with %llu MiB of imports live, which leaves imports %llu MiB of the %llu MiB %s; %s\n", state.reportedHeap, static_cast<unsigned long long>(state.reportedHeapBudget >> 20u), static_cast<unsigned long long>(state.reportedHeapUsage >> 20u), static_cast<unsigned long long>(state.liveBytes >> 20u), static_cast<unsigned long long>(reported >> 20u), static_cast<unsigned long long>(configured >> 20u), set ? "APS5_HOST_IMPORT_MIB sets" : "of the default", outcome);
 }
 
+std::uint64_t followFreeMemory(HostImports& state) {
+    const auto now = std::chrono::steady_clock::now();
+    if (state.freeReadAt != std::chrono::steady_clock::time_point{} && now - state.freeReadAt < std::chrono::seconds(1)) return state.freeLine;
+    state.freeReadAt = now;
+    state.freeBytes = queryFreePhysicalBytes();
+    const auto line = HostImportFreeMemoryLine(pinnedTotal(state), state.freeBytes, physicalMemoryBytes(), state.freeLine, now - state.freeMovedAt >= std::chrono::seconds(10));
+    if (line != state.freeLine) {
+        state.freeLine = line;
+        state.freeMovedAt = now;
+    }
+    return line;
+}
+
 std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
     ++state.budgetChecks;
     const auto configured = importBudget(context);
@@ -2480,7 +2518,13 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
         reported = state.reportedBudget;
     }
     noteReportedBudget(state, configured, set, reported);
-    const auto budget = HostImportBudgetWith(configured, set, reported, state.allocationFailed, state.ceiling);
+    const auto unbounded = HostImportBudgetWith(configured, set, reported, state.allocationFailed, state.ceiling);
+    const auto budget = budgetOverride.load(std::memory_order_relaxed) != 0 ? unbounded : std::min(unbounded, followFreeMemory(state));
+    state.freeBinds = budget < unbounded;
+    if (state.freeBinds && !state.freeNoted) {
+        state.freeNoted = true;
+        std::fprintf(stderr, "[gpu] host import budget: %llu MiB of physical memory free with %llu MiB of imports pinned, so imports stop at %llu MiB instead of %llu MiB to keep memory free; the line follows free memory from here on\n", static_cast<unsigned long long>(state.freeBytes >> 20u), static_cast<unsigned long long>(pinnedTotal(state) >> 20u), static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(unbounded >> 20u));
+    }
     // Normal imports stop at the reserve's line; importRunAt lets a promoted run fill up to fullBudget.
     const auto normalLine = budget - ImportHeat::HotReserve(budget, hotTierBytes());
     // Owed runs were refused against the normal line, so only a higher normal line is growth: the
@@ -2494,10 +2538,17 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
 std::string budgetSource(const Context& context, const HostImports& state, std::uint64_t budget) {
     const auto configured = importBudget(context);
     budget = std::max(budget, state.fullBudget);
-    const char* source = state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : "the default";
-    if (state.reportedHeapBudget == 0) return source;
-    char text[192];
-    std::snprintf(text, sizeof(text), "%s; host heap %u reports a budget of %llu MiB and a usage of %llu MiB", source, state.reportedHeap, static_cast<unsigned long long>(state.reportedHeapBudget >> 20u), static_cast<unsigned long long>(state.reportedHeapUsage >> 20u));
+    const char* source = state.freeBinds ? "free physical memory" : state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : "the default";
+    std::string text = source;
+    char detail[128];
+    if (state.reportedHeapBudget != 0) {
+        std::snprintf(detail, sizeof(detail), "; host heap %u reports a budget of %llu MiB and a usage of %llu MiB", state.reportedHeap, static_cast<unsigned long long>(state.reportedHeapBudget >> 20u), static_cast<unsigned long long>(state.reportedHeapUsage >> 20u));
+        text += detail;
+    }
+    if (state.freeBytes != 0) {
+        std::snprintf(detail, sizeof(detail), "; %llu MiB of physical memory free", static_cast<unsigned long long>(state.freeBytes >> 20u));
+        text += detail;
+    }
     return text;
 }
 
@@ -7417,6 +7468,17 @@ VkPhysicalDeviceMemoryBudgetPropertiesEXT UsageWithoutHostImports(const VkPhysic
 std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling) {
     const auto budget = set || !allocationFailed ? configured : std::max<std::uint64_t>(std::min(configured, reported), 1);
     return ceiling != 0 ? std::min(budget, ceiling) : budget;
+}
+
+std::uint64_t HostImportFreeMemoryLine(std::uint64_t pinned, std::uint64_t free, std::uint64_t physical, std::uint64_t current, bool mayRise) {
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    constexpr std::uint64_t step = 256 * MiB;
+    if (free == 0 || physical == 0) return current;
+    const auto floor = std::clamp<std::uint64_t>(physical / 32u, 512 * MiB, 2048 * MiB);
+    const auto line = free >= floor ? pinned + (free - floor) : pinned - std::min(pinned, floor - free);
+    const auto target = std::max<std::uint64_t>(line / step * step, 1024 * MiB);
+    if (target < current) return target;
+    return mayRise && target - current >= step ? target : current;
 }
 
 void SetAddressCopyLimit(std::uint64_t bytes) {

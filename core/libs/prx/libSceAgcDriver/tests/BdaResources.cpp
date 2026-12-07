@@ -2756,6 +2756,19 @@ void importDeviceBudgetTests() {
     Require(HostImportBudgetWith(5888 * MiB, false, unreported, true, 0) == 5888 * MiB, "a device without a memory budget report changed the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 4480 * MiB, true, 3000 * MiB) == 3000 * MiB, "the ceiling below a host heap report did not hold the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 0, true, 0) != 0, "a host heap report that leaves imports no room made the default import budget 0, which the refusal memory reads as no budget");
+    constexpr auto unknown = std::numeric_limits<std::uint64_t>::max();
+    Require(HostImportFreeMemoryLine(9 * GiB, 0, 32 * GiB, unknown, true) == unknown && HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 0, 12 * GiB, true) == 12 * GiB, "unknown free or physical memory moved the free memory line");
+    const auto line = HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, unknown, false);
+    Require(line == 13 * GiB, "9 GiB pinned with 5 GiB free of 32 GiB did not put the free memory line 1 GiB short of the free memory: " + text(line));
+    Require(HostImportFreeMemoryLine(9 * GiB + 100 * MiB, 5 * GiB, 32 * GiB, unknown, false) == 13 * GiB, "the free memory line was not rounded down to 256 MiB");
+    const auto dropped = HostImportFreeMemoryLine(11 * GiB, 512 * MiB, 32 * GiB, 13 * GiB, false);
+    Require(dropped == 10 * GiB + 512 * MiB, "free memory under the floor did not lower the line under what is pinned at once: " + text(dropped));
+    Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 12 * GiB, false) == 12 * GiB, "the free memory line rose before it may");
+    Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 13 * GiB - 128 * MiB, true) == 13 * GiB - 128 * MiB, "the free memory line rose by less than a 256 MiB step");
+    Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 12 * GiB, true) == 13 * GiB, "the free memory line did not rise once it may");
+    Require(HostImportFreeMemoryLine(GiB, 2 * GiB, 8 * GiB, unknown, true) == 2 * GiB + 512 * MiB, "the free memory floor on 8 GiB is not 512 MiB");
+    Require(HostImportFreeMemoryLine(GiB, 6 * GiB, 128 * GiB, unknown, true) == 5 * GiB, "the free memory floor on 128 GiB is not 2 GiB");
+    Require(HostImportFreeMemoryLine(0, 512 * MiB, 32 * GiB, unknown, true) == GiB, "the free memory line went under 1 GiB");
     Require(ImportHeat::HotReserve(11 * GiB, 64 * MiB) == 64 * MiB && ImportHeat::HotReserve(GiB, 64 * MiB) == 64 * MiB, "a budget of at least 16 times the hot tier did not keep it");
     Require(ImportHeat::HotReserve(GiB - MiB, 64 * MiB) == 0 && ImportHeat::HotReserve(128 * 1024, 64 * MiB) == 0, "a budget under 16 times the hot tier kept it");
 }

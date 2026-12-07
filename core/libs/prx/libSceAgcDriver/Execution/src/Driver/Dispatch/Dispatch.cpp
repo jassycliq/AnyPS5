@@ -606,6 +606,75 @@ void traceDispatchResult(std::uint64_t seq, std::uint64_t program, const char* p
     std::fprintf(stderr, "%s\n", line.c_str());
 }
 
+constexpr std::uint32_t KeyTraceLinesPerProgram = 4;
+constexpr std::uint64_t KeyTraceLines = 20000;
+constexpr std::uint64_t KeyTraceSummaryEvery = 20000;
+constexpr std::array<const char*, 7> KeyTraceCauses = {"base words", "a value word", "a word neither walked nor forwarded", "a keyed register", "threads or flags", "program not captured yet", "forwarded words"};
+
+struct KeyTraceProgram {
+    std::vector<std::uint32_t> userData;
+    std::map<std::uint32_t, std::uint32_t> shader;
+    std::uint64_t key = 0;
+    std::uint64_t asBase = 0;
+    std::uint64_t asValue = 0;
+    std::uint64_t forwarded = 0;
+    bool learned = false;
+    std::uint32_t reports = 0;
+};
+
+struct KeyTrace {
+    std::mutex mutex;
+    std::map<std::uint64_t, KeyTraceProgram> programs;
+    std::array<std::uint64_t, KeyTraceCauses.size()> changes{};
+    std::array<std::uint64_t, KeyTraceCauses.size()> missed{};
+    std::uint64_t missedTotal = 0;
+    std::uint64_t lines = 0;
+};
+
+KeyTrace& keyTrace() {
+    static auto& trace = *new KeyTrace;
+    return trace;
+}
+
+char keyTraceUse(const KeyTraceProgram& program, std::size_t index) {
+    if (!program.learned) return '?';
+    if (index >= ShaderRecompiler::SrtUserDataUse::TrackedWords) return 'n';
+    const auto bit = std::uint64_t {1} << index;
+    if ((program.asValue & bit) != 0) return 'v';
+    if ((program.asBase & bit) != 0) return 'b';
+    if ((program.forwarded & bit) != 0) return 'f';
+    return 'n';
+}
+
+void noteKeyTraceMiss(std::uint64_t address, int change, const std::string& text, const ShaderRecompiler::ResourceCapture* capture, const ShaderRecompiler::RecompileResult& result) {
+    auto& trace = keyTrace();
+    std::lock_guard lock(trace.mutex);
+    auto& program = trace.programs[address];
+    if (capture != nullptr) {
+        program.asBase |= capture->userDataUse.asBase;
+        program.asValue |= capture->userDataUse.asValue;
+        program.learned = true;
+    }
+    for (const auto word : result.shaderDataUserWords) {
+        if (word < ShaderRecompiler::SrtUserDataUse::TrackedWords) program.forwarded |= std::uint64_t {1} << word;
+    }
+    if (change < 0) return;
+    ++trace.missed[static_cast<std::size_t>(change)];
+    if (program.reports < KeyTraceLinesPerProgram && trace.lines < KeyTraceLines) {
+        ++program.reports;
+        ++trace.lines;
+        std::fprintf(stderr, "[dispatch-cache] 0x%llx key changed (%s):%s\n", static_cast<unsigned long long>(address), KeyTraceCauses[static_cast<std::size_t>(change)], text.c_str());
+    }
+    if (++trace.missedTotal % KeyTraceSummaryEvery != 0) return;
+    std::string causes;
+    for (std::size_t i = 0; i < KeyTraceCauses.size(); ++i) {
+        char part[112];
+        std::snprintf(part, sizeof(part), "%s%s %llu of %llu", i == 0 ? "" : ", ", KeyTraceCauses[i], static_cast<unsigned long long>(trace.missed[i]), static_cast<unsigned long long>(trace.changes[i]));
+        causes += part;
+    }
+    std::fprintf(stderr, "[dispatch-cache] key changes that missed, by changed word: %s; %zu programs\n", causes.c_str(), trace.programs.size());
+}
+
 }
 
 bool Driver::capturedCurrent(std::span<const ShaderRecompiler::MemoryRegion> captured, const ShaderSnapshot& code, const PreparedShaderState::UserDataLink* linking) {
@@ -1092,31 +1161,36 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
 
     static const bool traceCache = std::getenv("APS5_TRACE_DISPATCH_CACHE") != nullptr;
+    int keyChange = -1;
+    std::string keyChangeText;
     if (traceCache) {
-        std::lock_guard traceLock(dispatchCacheMutex);
-        struct Last { std::vector<std::uint32_t> userData; std::map<std::uint32_t, std::uint32_t> shader; std::uint64_t key; };
-        static auto& last = *new std::map<std::uint64_t, Last>;
-        static int reports = 0;
-        auto& previous = last[address];
-        if (previous.key != 0 && previous.key != key && reports < 200) {
-            std::string what;
+        auto& trace = keyTrace();
+        std::lock_guard traceLock(trace.mutex);
+        auto& previous = trace.programs[address];
+        if (previous.key != 0 && previous.key != key) {
+            bool user = false, base = false, valued = false, neither = false, registers = false;
             for (std::size_t i = 0; i < userData.size(); ++i) {
-                if (i >= previous.userData.size() || previous.userData[i] != userData[i]) {
-                    char text[48];
-                    std::snprintf(text, sizeof(text), " user[%zu] %08x->%08x", i, i < previous.userData.size() ? previous.userData[i] : 0u, userData[i]);
-                    what += text;
-                }
+                if (i < previous.userData.size() && previous.userData[i] == userData[i]) continue;
+                const auto use = keyTraceUse(previous, i);
+                user = true;
+                base |= use == 'b';
+                valued |= use == 'v';
+                neither |= use == 'n';
+                char text[56];
+                std::snprintf(text, sizeof(text), " user[%zu] %08x->%08x %c", i, i < previous.userData.size() ? previous.userData[i] : 0u, userData[i], use);
+                keyChangeText += text;
             }
             for (const auto& [offset, value] : queue.shader) {
+                if (keyHygiene && offset != 0x207u && offset != 0x208u && offset != 0x209u && offset != 0x212u && offset != 0x213u && offset != 0x228u) continue;
                 const auto old = previous.shader.find(offset);
-                if (old == previous.shader.end() || old->second != value) {
-                    char text[48];
-                    std::snprintf(text, sizeof(text), " sh[%x] %08x->%08x", offset, old == previous.shader.end() ? 0u : old->second, value);
-                    what += text;
-                }
+                if (old != previous.shader.end() && old->second == value) continue;
+                registers = true;
+                char text[48];
+                std::snprintf(text, sizeof(text), " sh[%x] %08x->%08x", offset, old == previous.shader.end() ? 0u : old->second, value);
+                keyChangeText += text;
             }
-            ++reports;
-            std::fprintf(stderr, "[dispatch-cache] 0x%llx key changed:%s\n", static_cast<unsigned long long>(address), what.c_str());
+            keyChange = registers ? 3 : !user ? 4 : !previous.learned ? 5 : neither ? 2 : valued ? 1 : base ? 0 : 6;
+            ++trace.changes[static_cast<std::size_t>(keyChange)];
         }
         previous.userData = userData;
         previous.shader = std::map<std::uint32_t, std::uint32_t>(queue.shader.begin(), queue.shader.end());
@@ -1295,6 +1369,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
         if (profile && capture != nullptr && DiffGiantSnapshot(address, compiledResult->spirv.size(), capture->snapshot)) phaseLap = lap = std::chrono::steady_clock::now();
+        if (traceCache && !resolving) noteKeyTraceMiss(address, keyChange, keyChangeText, capture.get(), *compiledResult);
         if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
         if (linking != nullptr) linking->AppendRegions(captured);
     }

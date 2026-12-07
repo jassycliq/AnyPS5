@@ -286,6 +286,12 @@ int main() {
                     AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
                     const auto emptyCreated = AgcDriver::VulkanDevice::ComputePipelineCounts().created - beforeEmptyPipelines;
                     Require(emptyCreated == 1u, "cold empty GPU indirect (" + mode + ") built " + std::to_string(emptyCreated) + " compute pipelines in the background, expected 1");
+                    // The check asked for the build once (Start), and the build it started finished and
+                    // produced the pipeline.
+                    const auto builtCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+                    const auto started = builtCold.ahead[static_cast<std::size_t>(AgcDriver::VulkanDevice::AheadState::Start)] - beforeEmptyCold.ahead[static_cast<std::size_t>(AgcDriver::VulkanDevice::AheadState::Start)];
+                    Require(started == 1u, "cold empty GPU indirect (" + mode + ") started " + std::to_string(started) + " background builds, expected 1");
+                    Require(builtCold.buildsFinished - beforeEmptyCold.buildsFinished == 1u && builtCold.buildsFailed == beforeEmptyCold.buildsFailed, "cold empty GPU indirect (" + mode + ") background build did not finish with a pipeline");
 
                     const auto beforeWarmPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
                     const auto beforeWarmCold = AgcDriver::VulkanDevice::ColdIndirectCounts();

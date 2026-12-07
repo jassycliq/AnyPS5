@@ -372,7 +372,8 @@ void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program = 0
 void SubmitUrgentLibraryPrebuild(std::function<void()> task);
 bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
-void SubmitComputePrebuild(std::function<void()> task);
+// An urgent build goes to the front of the prebuild queue: something is waiting on it now.
+void SubmitComputePrebuild(std::function<void()> task, bool urgent = false);
 bool TrySubmitComputePrebuild(std::function<void()> task);
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();

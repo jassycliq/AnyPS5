@@ -102,12 +102,16 @@ public:
     enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
     ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
-    void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
+    // budgetWaitMs, when given, receives the time spent waiting for the background compile budget.
+    void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, double* budgetWaitMs = nullptr);
     enum class PrewarmOutcome { Built, Present, Unavailable };
     PrewarmOutcome PrewarmComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, std::function<void()> boost = {});
     std::uint64_t ComputeCompilesAtUse() const;
     enum class PipelineAhead { Built, Building, Start, Unavailable };
-    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
+    // Why ComputePipelineAhead answered as it did (Building splits into queued, building and
+    // prewarming; Unavailable into a recorded failure and a shader this device cannot build).
+    enum class AheadState : std::uint8_t { Start, Built, Queued, Building, Prewarming, Failed, Unbuildable };
+    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadState* why = nullptr);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     bool AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline);
     // Starts the journal replay if the device has not (a headless device starts it at its first
@@ -286,8 +290,15 @@ public:
     struct ColdIndirectCheck {
         std::uint64_t checked, emptySkipped, nonEmpty, unreadable;
         double checkMs;
+        // What an empty check found when it asked to build the pipeline (by AheadState), and the
+        // background builds it started: finished, failed, and their queue, budget and build time.
+        std::array<std::uint64_t, 7> ahead;
+        std::uint64_t buildsFinished, buildsFailed;
+        double buildQueueMs, buildBudgetMs, buildMs;
     };
     static ColdIndirectCheck ColdIndirectCounts();
+    static void NoteColdIndirectAhead(AheadState why);
+    static void NoteColdIndirectBuild(double queueMs, double budgetMs, double buildMs, bool built);
     struct DispatchMoveCount {
         std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
     };

@@ -1349,12 +1349,22 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             // keep coming out empty would pay it at every dispatch, since nothing else builds its
             // pipeline. So the first empty check starts the build in the background (once per
             // pipeline: ComputePipelineAhead answers Start once); once it is built, the dispatch
-            // takes the GPU path, where empty arguments cost the GPU nothing.
-            if (localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start) {
+            // takes the GPU path, where empty arguments cost the GPU nothing. The build goes to the
+            // front of the prebuild queue, since every dispatch of the shader pays a check until it
+            // lands; behind a long queue of library prebuilds it would land minutes later.
+            VulkanDevice::AheadState why{};
+            const auto ahead = localDevice->ComputePipelineAhead(*compiledResult, &why);
+            VulkanDevice::NoteColdIndirectAhead(why);
+            if (ahead == VulkanDevice::PipelineAhead::Start) {
                 try {
-                    SubmitComputePrebuild([localDevice, compiledResult, address] {
-                        try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
-                    });
+                    SubmitComputePrebuild([localDevice, compiledResult, address, queued = std::chrono::steady_clock::now()] {
+                        const auto started = std::chrono::steady_clock::now();
+                        double budgetMs = 0;
+                        try { localDevice->PrebuildComputePipeline(*compiledResult, address, &budgetMs); } catch (...) {}
+                        const auto done = std::chrono::steady_clock::now();
+                        const auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+                        VulkanDevice::NoteColdIndirectBuild(ms(queued, started), budgetMs, ms(started, done) - budgetMs, localDevice->HasReadyComputePipeline(*compiledResult));
+                    }, true);
                 } catch (...) {
                     localDevice->AbandonComputePipelineAhead(*compiledResult);
                     throw;

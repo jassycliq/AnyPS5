@@ -3426,7 +3426,7 @@ struct PipelineWaitClockPause {
 };
 }
 
-void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress) {
+void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, double* budgetWaitMs) {
     std::optional<ComputePipelineKey> key;
     const auto settle = [&](bool failed) {
         if (!key || key->identity.Empty()) return;
@@ -3452,7 +3452,9 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             settle(false);
             return;
         }
+        const auto budgetFrom = std::chrono::steady_clock::now();
         const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
+        if (budgetWaitMs != nullptr) *budgetWaitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - budgetFrom).count();
         if (HasComputePipeline(shader)) {
             settle(false);
             return;
@@ -3515,21 +3517,27 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
     }
 }
 
-VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader) {
-    if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) return PipelineAhead::Unavailable;
+VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadState* why) {
+    const auto answer = [why](PipelineAhead ahead, AheadState state) {
+        if (why != nullptr) *why = state;
+        return ahead;
+    };
+    if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) return answer(PipelineAhead::Unavailable, AheadState::Unbuildable);
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto pushStages = Graphics::PushConstantStages(shaders);
-    if (pushStages != 0 && state->properties.limits.maxPushConstantsSize < Graphics::ComputePushConstantBytes) return PipelineAhead::Unavailable;
-    if (graphicsContext().descriptorCache == nullptr) return PipelineAhead::Unavailable;
+    if (pushStages != 0 && state->properties.limits.maxPushConstantsSize < Graphics::ComputePushConstantBytes) return answer(PipelineAhead::Unavailable, AheadState::Unbuildable);
+    if (graphicsContext().descriptorCache == nullptr) return answer(PipelineAhead::Unavailable, AheadState::Unbuildable);
     const auto key = ComputePipelineKey::Of(shader, pushStages != 0);
-    if (key.identity.Empty()) return PipelineAhead::Unavailable;
+    if (key.identity.Empty()) return answer(PipelineAhead::Unavailable, AheadState::Unbuildable);
     std::lock_guard pipelines(state->computePipelinesMutex);
-    if (state->computePipelines.contains(key) || state->computePipelinesPrewarmed.contains(key)) return PipelineAhead::Built;
-    if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
-    if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key) || state->computePipelinesPrewarming.contains(key)) return PipelineAhead::Building;
+    if (state->computePipelines.contains(key) || state->computePipelinesPrewarmed.contains(key)) return answer(PipelineAhead::Built, AheadState::Built);
+    if (state->computePipelinesFailed.contains(key)) return answer(PipelineAhead::Unavailable, AheadState::Failed);
+    if (state->computePipelinesBuilding.contains(key)) return answer(PipelineAhead::Building, AheadState::Building);
+    if (state->computePipelinesQueued.contains(key)) return answer(PipelineAhead::Building, AheadState::Queued);
+    if (state->computePipelinesPrewarming.contains(key)) return answer(PipelineAhead::Building, AheadState::Prewarming);
     state->computePipelinesPrewarmFailed.erase(key);
     state->computePipelinesQueued.insert(key);
-    return PipelineAhead::Start;
+    return answer(PipelineAhead::Start, AheadState::Start);
 }
 
 bool VulkanDevice::ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice) {
@@ -4231,6 +4239,12 @@ struct ColdIndirectStats {
     std::atomic<std::uint64_t> nonEmpty{0};
     std::atomic<std::uint64_t> unreadable{0};
     std::atomic<std::uint64_t> checkNanoseconds{0};
+    std::array<std::atomic<std::uint64_t>, 7> ahead{};
+    std::atomic<std::uint64_t> buildsFinished{0};
+    std::atomic<std::uint64_t> buildsFailed{0};
+    std::atomic<std::uint64_t> buildQueueMicroseconds{0};
+    std::atomic<std::uint64_t> buildBudgetMicroseconds{0};
+    std::atomic<std::uint64_t> buildMicroseconds{0};
 };
 
 ColdIndirectStats& ColdIndirect() {
@@ -4267,7 +4281,32 @@ VulkanDevice::ColdIndirectCheck VulkanDevice::ColdIndirectCounts() {
         stats.nonEmpty.load(std::memory_order_relaxed),
         stats.unreadable.load(std::memory_order_relaxed),
         static_cast<double>(stats.checkNanoseconds.load(std::memory_order_relaxed)) / 1e6,
+        [&] {
+            std::array<std::uint64_t, 7> ahead{};
+            for (std::size_t index = 0; index < ahead.size(); ++index) ahead[index] = stats.ahead[index].load(std::memory_order_relaxed);
+            return ahead;
+        }(),
+        stats.buildsFinished.load(std::memory_order_relaxed),
+        stats.buildsFailed.load(std::memory_order_relaxed),
+        static_cast<double>(stats.buildQueueMicroseconds.load(std::memory_order_relaxed)) / 1e3,
+        static_cast<double>(stats.buildBudgetMicroseconds.load(std::memory_order_relaxed)) / 1e3,
+        static_cast<double>(stats.buildMicroseconds.load(std::memory_order_relaxed)) / 1e3,
     };
+}
+
+void VulkanDevice::NoteColdIndirectAhead(AheadState why) {
+    const auto index = static_cast<std::size_t>(why);
+    if (index < ColdIndirect().ahead.size()) ColdIndirect().ahead[index].fetch_add(1, std::memory_order_relaxed);
+}
+
+void VulkanDevice::NoteColdIndirectBuild(double queueMs, double budgetMs, double buildMs, bool built) {
+    auto& stats = ColdIndirect();
+    const auto micros = [](double ms) { return static_cast<std::uint64_t>(std::max(0.0, ms) * 1e3); };
+    stats.buildQueueMicroseconds.fetch_add(micros(queueMs), std::memory_order_relaxed);
+    stats.buildBudgetMicroseconds.fetch_add(micros(budgetMs), std::memory_order_relaxed);
+    stats.buildMicroseconds.fetch_add(micros(buildMs), std::memory_order_relaxed);
+    stats.buildsFinished.fetch_add(1, std::memory_order_relaxed);
+    if (!built) stats.buildsFailed.fetch_add(1, std::memory_order_relaxed);
 }
 
 VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts) {

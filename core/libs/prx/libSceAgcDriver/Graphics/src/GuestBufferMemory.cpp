@@ -542,6 +542,11 @@ struct HotReserveCounts {
     std::uint64_t pruned = 0;
 };
 
+struct TrapRefusal {
+    std::uint64_t frame = 0;
+    std::uint64_t order = 0;
+};
+
 struct HostImports {
     ImportsMutex mutex;
     VkDevice device = VK_NULL_HANDLE;
@@ -560,7 +565,8 @@ struct HostImports {
     std::map<std::pair<std::uint64_t, std::uint64_t>, ImportRefusal> refusals;
     std::map<std::pair<std::uint64_t, std::uint64_t>, EvictingRefusal> evictingRefusals;
     std::map<std::pair<std::uint64_t, std::uint64_t>, GateRefusal> gateRefusals;
-    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> trapRefusals;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, TrapRefusal> trapRefusals;
+    std::uint64_t trapRefusalOrder = 0;
     std::atomic<std::size_t> trapRefusalCount{0};
     // Registry generation the imports were last reconciled with.
     std::uint64_t refreshedGeneration = 0;
@@ -875,8 +881,8 @@ void forgetTrapRefusals(HostImports& state) {
 }
 
 void rememberTrapRefusal(HostImports& state, std::uint64_t base, std::uint64_t bytes) {
-    state.trapRefusals.insert_or_assign(std::pair{base, bytes}, state.framesEnded);
-    if (state.trapRefusals.size() > TrapRefusalLimit) state.trapRefusals.erase(std::min_element(state.trapRefusals.begin(), state.trapRefusals.end(), [](const auto& left, const auto& right) { return left.second < right.second; }));
+    state.trapRefusals.insert_or_assign(std::pair{base, bytes}, TrapRefusal{state.framesEnded, ++state.trapRefusalOrder});
+    if (state.trapRefusals.size() > TrapRefusalLimit) state.trapRefusals.erase(std::min_element(state.trapRefusals.begin(), state.trapRefusals.end(), [](const auto& left, const auto& right) { return left.second.order < right.second.order; }));
     state.trapRefusalCount.store(state.trapRefusals.size(), std::memory_order_release);
 }
 
@@ -7569,7 +7575,7 @@ void NoteHostImportFrame() {
     state.previousFrameFloor = state.frameFloor;
     state.frameFloor = state.useCounter + 1;
     ++state.framesEnded;
-    forgetTrapRefusals(state, [&](const auto& refusal) { return state.framesEnded - refusal.second >= TrapRefusalFrames; });
+    forgetTrapRefusals(state, [&](const auto& refusal) { return state.framesEnded - refusal.second.frame >= TrapRefusalFrames; });
 }
 
 std::uint64_t HostImportEpoch() {
@@ -8103,7 +8109,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> HostImportsRefusedOverReadT
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> refused;
     refused.reserve(state.trapRefusals.size());
-    for (const auto& [run, frame] : state.trapRefusals) refused.push_back(run);
+    for (const auto& [run, refusal] : state.trapRefusals) refused.push_back(run);
     return refused;
 }
 

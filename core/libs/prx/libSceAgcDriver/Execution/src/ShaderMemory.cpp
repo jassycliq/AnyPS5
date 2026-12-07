@@ -767,7 +767,9 @@ bool ShaderMemory::Vouched(PendingWriteQuery pending, std::uint64_t address, std
 }
 
 bool ShaderMemory::unchangedSince(void* context, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp) {
-    return Vouched(static_cast<const ShaderMemory*>(context)->pendingSpan, address, bytes, stamp);
+    const auto& self = *static_cast<const ShaderMemory*>(context);
+    if (bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes || self.overlapsInitial(address, address + bytes)) return false;
+    return Vouched(self.pendingSpan, address, bytes, stamp);
 }
 
 bool ShaderMemory::place(std::uint64_t address, const std::uint32_t* values, std::uint64_t count, bool overwrite, bool recent) {

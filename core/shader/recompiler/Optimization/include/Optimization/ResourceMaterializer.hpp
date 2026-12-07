@@ -65,6 +65,7 @@ struct ImageTableReuseCounts {
     std::uint64_t structural = 0;
     std::array<std::uint64_t, 5> structuralFallbacks{};
     std::uint64_t layoutShared = 0;
+    std::uint64_t layoutVouched = 0;
 };
 
 struct BindlessFactsCounts {

@@ -502,6 +502,7 @@ struct TableCounters {
     std::atomic<std::uint64_t> reusedCompared{0};
     std::atomic<std::uint64_t> layoutOnly{0};
     std::atomic<std::uint64_t> layoutReused{0};
+    std::atomic<std::uint64_t> layoutVouched{0};
     std::atomic<std::uint64_t> nanoseconds{0};
     std::atomic<long long> lastReport{0};
 };
@@ -527,6 +528,7 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> structural{0};
     std::array<std::atomic<std::uint64_t>, 5> structuralFallbacks{};
     std::atomic<std::uint64_t> layoutShared{0};
+    std::atomic<std::uint64_t> layoutVouched{0};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -559,10 +561,10 @@ void reportTables() {
         skips += " " + std::string(NarrowSkipNames[reason]) + "=" + std::to_string(count);
         if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + std::to_string(TableKeyScanLimit()) + ")";
     }
-    ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %llu layout-only bindless columns (%llu reused), %.1f ms\n",
+    ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %llu layout-only bindless columns (%llu reused, %llu of them vouched by a write stamp), %.1f ms\n",
         static_cast<unsigned long long>(snapshots), static_cast<unsigned long long>(counters.tables.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.keys.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.selected.exchange(0, std::memory_order_relaxed)), poison.empty() ? " none" : poison.c_str(),
         static_cast<unsigned long long>(counters.narrowed.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.narrowSkipped.exchange(0, std::memory_order_relaxed)), skips.empty() ? "" : ":", skips.c_str(), static_cast<unsigned long long>(counters.reusedUnwritten.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.reusedCompared.exchange(0, std::memory_order_relaxed)),
-        static_cast<unsigned long long>(counters.layoutOnly.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.layoutReused.exchange(0, std::memory_order_relaxed)), static_cast<double>(counters.nanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6);
+        static_cast<unsigned long long>(counters.layoutOnly.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.layoutReused.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.layoutVouched.exchange(0, std::memory_order_relaxed)), static_cast<double>(counters.nanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6);
 }
 
 enum class RecordState : std::uint8_t { OutsideDomain, Read, Unmapped, Carried };
@@ -666,6 +668,7 @@ bool BindlessLayoutOnly() {
 
 struct LayoutMemo {
     ColumnKey key;
+    SrtWriteStamp stamp;
     std::vector<std::pair<std::uint64_t, bool>> pages;
     std::vector<std::pair<std::uint64_t, bool>> words;
     ColumnContents contents;
@@ -1568,7 +1571,10 @@ private:
         records.words.assign(records.keys, 0u);
         const bool memoized = TableSnapshotReuse() && records.keys != 0u;
         const auto key = KeyOf(column, records);
-        if (memoized && ReuseLayout(key, records)) return;
+        const auto vouchedBytes = memoized && !column.address && records.size != 0u ? std::min<std::uint64_t>(records.size, static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys) * column.stride + column.dwordCount * 4u) : 0u;
+        if (vouchedBytes != 0u && VouchedLayout(key, records, vouchedBytes)) return;
+        const auto stamp = vouchedBytes != 0u && runtime.stampWrites != nullptr ? runtime.stampWrites(runtime.userContext, records.base, vouchedBytes) : SrtWriteStamp{};
+        if (memoized && ReuseLayout(key, records, stamp)) return;
         LayoutChecks checks;
         const auto walk = WalkColumn(column, records, &checks);
         IndexRecords(column, records, walk, nullptr);
@@ -1576,7 +1582,7 @@ private:
         if (ranged) tables.ranges.emplace_back(walk.low, walk.high - walk.low);
         MergeReadRanges(records);
         Seal(records);
-        if (memoized) RememberLayout(key, records, std::move(checks), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
+        if (memoized) RememberLayout(key, records, std::move(checks), ranged ? walk.low : 0u, ranged ? walk.high : 0u, stamp);
     }
 
     bool LayoutHolds(const LayoutMemo& memo) {
@@ -1590,20 +1596,36 @@ private:
         return true;
     }
 
-    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records) {
+    bool VouchedLayout(const ColumnKey& key, ColumnRecords& records, std::uint64_t bytes) {
+        if (runtime.unchangedSince == nullptr) return false;
+        auto& memos = LayoutMemos();
+        const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
+        if (found == memos.end() || found->stamp.generation == 0u || !runtime.unchangedSince(runtime.userContext, key.base, bytes, found->stamp)) return false;
+        tableCounters().layoutVouched.fetch_add(1, std::memory_order_relaxed);
+        tableReuseTotals().layoutVouched.fetch_add(1, std::memory_order_relaxed);
+        ShareLayout(memos, found, records);
+        return true;
+    }
+
+    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records, const SrtWriteStamp& stamp) {
         auto& memos = LayoutMemos();
         const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
         if (found == memos.end() || !LayoutHolds(*found)) return false;
+        found->stamp = stamp;
+        ShareLayout(memos, found, records);
+        return true;
+    }
+
+    void ShareLayout(std::vector<LayoutMemo>& memos, std::vector<LayoutMemo>::iterator found, ColumnRecords& records) {
         records.contents = found->contents;
         records.sealed = true;
         if (found->low < found->high) tables.ranges.emplace_back(found->low, found->high - found->low);
         tableCounters().layoutReused.fetch_add(1, std::memory_order_relaxed);
         tableReuseTotals().layoutShared.fetch_add(1, std::memory_order_relaxed);
         std::rotate(memos.begin(), found, found + 1);
-        return true;
     }
 
-    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, LayoutChecks&& checks, std::uint64_t low, std::uint64_t high) {
+    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, LayoutChecks&& checks, std::uint64_t low, std::uint64_t high, const SrtWriteStamp& stamp) {
         auto& memos = LayoutMemos();
         auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
         if (found == memos.end()) found = memos.emplace(memos.end());
@@ -1612,6 +1634,7 @@ private:
         std::sort(checks.words.begin(), checks.words.end());
         checks.words.erase(std::unique(checks.words.begin(), checks.words.end()), checks.words.end());
         found->key = key;
+        found->stamp = stamp;
         found->pages = std::move(checks.pages);
         found->words = std::move(checks.words);
         found->contents = records.contents;
@@ -4288,6 +4311,7 @@ ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     ImageTableReuseCounts counts{totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.unassembled.load(std::memory_order_relaxed), totals.unassembledMismatches.load(std::memory_order_relaxed), totals.structural.load(std::memory_order_relaxed)};
     for (std::size_t reason = 0; reason < counts.structuralFallbacks.size(); ++reason) counts.structuralFallbacks[reason] = totals.structuralFallbacks[reason].load(std::memory_order_relaxed);
     counts.layoutShared = totals.layoutShared.load(std::memory_order_relaxed);
+    counts.layoutVouched = totals.layoutVouched.load(std::memory_order_relaxed);
     return counts;
 }
 

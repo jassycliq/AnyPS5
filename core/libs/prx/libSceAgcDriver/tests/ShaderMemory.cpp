@@ -5052,14 +5052,16 @@ void verifyBufferTableLayoutOnly() {
         ImageTableColumnSnapshot column;
         std::uint64_t wordsRead = 0;
         std::uint64_t layoutShared = 0;
+        std::uint64_t layoutVouched = 0;
     };
+    const bool watched = AgcDriver::GuestMemory::CollectWrites(reinterpret_cast<std::uintptr_t>(table), Bytes) != 0;
     const auto capture = [&] {
         const auto before = ResourceMaterializer::TableReuse();
         AgcDriver::ShaderMemory memory({});
         const auto captured = memory.Capture(request);
         const auto after = ResourceMaterializer::TableReuse();
         require(captured->snapshot.tables.tables.size() == 1u, "buffer table layout: the capture holds no single table column");
-        return Taken{captured->snapshot.tables.tables[0], after.wordsRead - before.wordsRead, after.layoutShared - before.layoutShared};
+        return Taken{captured->snapshot.tables.tables[0], after.wordsRead - before.wordsRead, after.layoutShared - before.layoutShared, after.layoutVouched - before.layoutVouched};
     };
     const auto first = capture();
     require(first.column.records == Records && first.column.keys == Abi::MaxKeys && first.column.outside, "buffer table layout: the buffer column was not cut at the key cap");
@@ -5067,6 +5069,12 @@ void verifyBufferTableLayoutOnly() {
     require(first.layoutShared == 0u, "buffer table layout: the first capture reused a layout");
     const auto second = capture();
     require(second.wordsRead == 0u && second.layoutShared == 1u && second.column.codes == first.column.codes, "buffer table layout: a second capture of an unchanged buffer column did not reuse its layout");
+    require(second.layoutVouched == (watched ? 1u : 0u), "buffer table layout: an unwritten buffer column was checked page by page instead of vouched by its write stamp");
+    table[std::size_t{3000u} * 8u + 1u] ^= 1u;
+    const auto written = capture();
+    require(written.wordsRead == 0u && written.layoutShared == 1u && written.layoutVouched == 0u && written.column.codes == first.column.codes, "buffer table layout: a written buffer column was vouched by its old stamp, or its layout was not reused once its pages checked out");
+    const auto again = capture();
+    require(again.layoutShared == 1u && again.layoutVouched == (watched ? 1u : 0u), "buffer table layout: the stamp taken at a page-checked reuse did not vouch the next unwritten capture");
     const auto unmappedCode = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped));
     const auto hidden = reinterpret_cast<std::uintptr_t>(table) + 8u * 4096u;
     ProtectTablePage(hidden, 0x01u);

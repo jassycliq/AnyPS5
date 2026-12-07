@@ -7477,7 +7477,7 @@ std::uint64_t HostImportFreeMemoryLine(std::uint64_t pinned, std::uint64_t free,
     const auto floor = std::clamp<std::uint64_t>(physical / 32u, 512 * MiB, 2048 * MiB);
     const auto room = free > floor ? free - floor : 0;
     const auto target = std::max({(pinned + room) / step * step, pinned, 1024 * MiB});
-    if (target < current) return target;
+    if (target < current) return current - target >= step ? target : current;
     return mayRise && target - current >= step ? target : current;
 }
 

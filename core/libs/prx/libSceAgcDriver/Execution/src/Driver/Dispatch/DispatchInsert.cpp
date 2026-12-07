@@ -166,6 +166,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             if (over()) {
                 if (lru) {
                     while (over()) {
+                        if (profile) traceInsert(dispatchKeysEvicted, dispatchOrder.back());
                         eraseDispatchEntry(dispatchCache.find(dispatchOrder.back()));
                         ++dispatchCacheEvictions;
                     }

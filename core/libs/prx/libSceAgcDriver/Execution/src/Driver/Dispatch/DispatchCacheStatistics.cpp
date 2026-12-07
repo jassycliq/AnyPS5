@@ -59,6 +59,14 @@ void Driver::reportDispatchCache(EntryCounters& counters) {
     const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
     const auto validated = counters.lookups - counters.absent;
     AgcDriver::ProfilePrint_nid_no_patch("[dispatch-cache] %llu lookups (10 s): %llu no entry, %llu validated by value in %.1f us each: %llu equal, %llu differing, %llu recaptured over queued stores, %llu page not mapped, %llu queued label, %llu image being stored, %llu publish generation moved, %llu pending serial moved, %llu forget serial moved (%llu pending images stored first, %llu pending runs synced first, %llu equal entries inserted before a forget; gate retried %llu: %llu equal, %llu moved again); runs per entry %.1f validated / %.1f inserted; %llu misses found the entry replaced meanwhile; %llu inserts (%llu captures not kept: unstable), %llu evictions in total, %zu entries, %llu LRU moves\n", count(counters.lookups), count(counters.absent), count(validated), validated != 0 ? counters.validateUs / static_cast<double>(validated) : 0.0, count(counters.equal), count(counters.differing), count(counters.queuedStores), count(counters.inaccessible), count(counters.queuedLabel), count(counters.flushingImage), count(counters.publishMoved), count(counters.pendingMoved), count(counters.forgetMoved), count(counters.imagesFlushed), count(counters.runsSynced), count(counters.forgetSinceInsert), count(counters.retriesEqual + counters.retriesMoved), count(counters.retriesEqual), count(counters.retriesMoved), validated != 0 ? static_cast<double>(counters.runsValidated) / static_cast<double>(validated) : 0.0, counters.inserts != 0 ? static_cast<double>(counters.runsInserted) / static_cast<double>(counters.inserts) : 0.0, count(counters.replaced), count(counters.inserts), count(counters.unstable), count(dispatchCacheEvictions), dispatchCache.size(), count(counters.touches));
+    std::uint64_t largest = 0, overMiB = 0;
+    for (const auto& [entryKey, entry] : dispatchCache) {
+        std::uint64_t bytes = 0;
+        for (const auto& variant : entry->variants) bytes += variantBytes(*variant);
+        largest = std::max(largest, bytes);
+        if (bytes > (std::uint64_t{1} << 20u)) ++overMiB;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[dispatch-cache] no entry by cause (10 s): %llu evicted earlier, %llu new key for a program dispatched before, %llu first dispatch of a program; %llu of %zu entries over 1 MiB, largest %.1f MiB\n", count(counters.absentEvicted), count(counters.absentKeyChanged), count(counters.absentNewProgram), count(overMiB), dispatchCache.size(), static_cast<double>(largest) / (1024.0 * 1024.0));
     std::vector<std::pair<std::uint64_t, std::uint64_t>> programs(counters.differingByProgram.begin(), counters.differingByProgram.end());
     std::sort(programs.begin(), programs.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     std::string top;

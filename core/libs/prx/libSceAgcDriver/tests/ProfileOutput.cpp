@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <future>
 #include <iostream>
 #include <sstream>
@@ -150,6 +151,53 @@ void StopWithProducers() {
     Check(!output.Write("late"), "concurrent stop left the writer open");
 }
 
+std::vector<std::string> RecordLines(const std::string& written) {
+    std::vector<std::string> lines;
+    std::istringstream stream(written);
+    for (std::string line; std::getline(stream, line);) {
+        if (line.starts_with("{\"t\":")) line.erase(1, line.find(','));
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+void RecordValues() {
+    std::string written;
+    {
+        AgcDriver::ProfileRecords records([&](std::string_view text) { written += text; });
+        records.Record("[import-heat] budget: %.1f of %.1f MiB, refusals %llu (%s) at 0x%llx, %5.1f%%\n", 9215.5, 9216.0, 42ull, "say \"hi\"\t", 0x10ull, 7.3);
+        records.Record("[import-heat] budget: %.1f of %.1f MiB, refusals %llu (%s) at 0x%llx, %5.1f%%\n", 1.0, 2.0, 3ull, "x", 0x20ull, 0.5);
+        records.Record("[nan] %.1f %d\n", std::nan(""), -4);
+    }
+    const auto lines = RecordLines(written);
+    Check(lines.size() == 6, "record count changed");
+    Check(lines[0] == "{\"profile\":\"aps5\",\"schema\":1}", "schema record changed");
+    Check(lines[1] == "{\"f\":0,\"format\":\"[import-heat] budget: %.1f of %.1f MiB, refusals %llu (%s) at 0x%llx, %5.1f%%\\n\"}", "format definition changed");
+    Check(lines[2] == "{\"tag\":\"import-heat\",\"f\":0,\"v\":[9215.5,9216.0,42,\"say \\\"hi\\\"\\t\",\"10\",7.3],\"text\":\"[import-heat] budget: 9215.5 of 9216.0 MiB, refusals 42 (say \\\"hi\\\"\\t) at 0x10,   7.3%\"}", "values or escaping changed");
+    Check(lines[3] == "{\"tag\":\"import-heat\",\"f\":0,\"v\":[1.0,2.0,3,\"x\",\"20\",0.5],\"text\":\"[import-heat] budget: 1.0 of 2.0 MiB, refusals 3 (x) at 0x20,   0.5%\"}", "a repeated format was defined again");
+    Check(lines[4].starts_with("{\"f\":1,") && lines[5].find("\"v\":[\"") != std::string::npos && lines[5].find("\",-4],") != std::string::npos, "a non-finite value was not kept as a string");
+    Check(written.starts_with("{\"profile\"") && written.find("{\"t\":") != std::string::npos, "records lost their time");
+}
+
+void RecordPieces() {
+    std::string written;
+    {
+        AgcDriver::ProfileRecords records([&](std::string_view text) { written += text; });
+        std::thread other([&] { records.Record("[other] %d\n", 9); });
+        records.Record("[gputime] %.0f ms over %llu batches; by program:", 12.0, 3ull);
+        other.join();
+        records.Record(" %s x%llu", "0x1000", 4ull);
+        records.Record("; 100% done\n");
+        records.Record("plain line\n");
+    }
+    const auto lines = RecordLines(written);
+    const auto find = [&](std::string_view part) { return std::find_if(lines.begin(), lines.end(), [&](const std::string& line) { return line.find(part) != std::string::npos; }) != lines.end(); };
+    Check(find("{\"tag\":\"other\",\"f\":0,\"v\":[9],\"text\":\"[other] 9\"}"), "a line from another thread was merged or lost");
+    Check(find("\"format\":\"[gputime] %.0f ms over %llu batches; by program: %s x%llu; 100%% done\\n\""), "the pieces of a line were not joined into one format");
+    Check(find("\"tag\":\"gputime\",\"f\":1,\"v\":[12,3,\"0x1000\",4],\"text\":\"[gputime] 12 ms over 3 batches; by program: 0x1000 x4; 100% done\""), "the pieces of a line were not joined into one record");
+    Check(find("{\"tag\":\"\",\"f\":2,\"v\":[],\"text\":\"plain line\"}"), "an untagged line changed");
+}
+
 }
 
 int main() {
@@ -160,6 +208,8 @@ int main() {
         WriterFailure();
         ExplicitStop();
         StopWithProducers();
+        RecordValues();
+        RecordPieces();
         std::cout << "profile output tests passed\n";
         return 0;
     } catch (const std::exception& error) {

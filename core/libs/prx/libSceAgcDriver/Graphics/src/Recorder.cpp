@@ -173,6 +173,11 @@ void CountThreadSync(int source, double ms) {
     it->waitedMs[source] += ms;
 }
 
+void TraceGpuWait(const char* scope, int source, std::chrono::steady_clock::time_point begin, std::chrono::steady_clock::time_point end) {
+    static constexpr std::array<const char*, 5> Sources{"idle", "pending write", "recorded store", "address-based", "other"};
+    if (auto* trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr) trace->Add(scope, Sources[source >= 0 && source < 5 ? static_cast<std::size_t>(source) : 4], begin, end);
+}
+
 std::string ThreadSyncReport() {
     static const char* const names[5] = {"idle", "pending-write", "recorded-store", "address-based", "other"};
     std::string report;
@@ -5801,6 +5806,7 @@ bool Recorder::SyncUnlockedIfOutermost() {
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
     mutex.lock();
     const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
+    TraceGpuWait("Recorder.unlockedWait", source, start, waited);
     if (profile) {
         syncWaitedMs[source] += ms;
         CountThreadSync(source, ms);
@@ -5887,6 +5893,7 @@ bool Recorder::FinishUpToUnlockedIfOutermost(std::uint64_t serial) {
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
     mutex.lock();
     const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
+    TraceGpuWait("Recorder.unlockedWait", 0, start, waited);
     if (profile) {
         syncWaitedMs[0] += ms;
         CountThreadSync(0, ms);
@@ -6134,7 +6141,8 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
             }
         }
     }
-    const auto start = profile || trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool timed = profile || trace || PerformanceTrace::Recording();
+    const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto waited = start;
     auto& mutex = GuestMemory::GpuMutex();
     VkResult result = VK_SUCCESS;
@@ -6144,11 +6152,12 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         mutex.unlock();
         result = WaitTimeline(device, semaphore, waitSemaphores, targetSerial);
         // Read before the relock: the GPU wait, not the wait for the mutex behind it.
-        if (profile || trace) waited = std::chrono::steady_clock::now();
+        if (timed) waited = std::chrono::steady_clock::now();
     }
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
     mutex.lock();
     const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
+    TraceGpuWait("Recorder.hookWait", source, start, waited);
     if (profile) {
         // The GPU wait is charged like a locked wait, so the per-source, per-thread and per-site
         // totals of the [recorder] line keep their meaning; the unlocked count says how many were
@@ -6342,6 +6351,11 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 }
             }
         } report{profile, source, waitStart, *this, signaledAtStart};
+        struct TraceWait {
+            int source;
+            std::chrono::steady_clock::time_point start;
+            ~TraceWait() { TraceGpuWait("Recorder.lockedWait", source, start, std::chrono::steady_clock::now()); }
+        } traceWait{source, waitStart};
         const auto waitTimeline = [&] {
             VkResult reached = VK_SUCCESS;
             if (batch->serial > reachedSerial && batch->serial > readTimeline()) reached = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), batch->serial);

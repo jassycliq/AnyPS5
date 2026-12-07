@@ -99,6 +99,23 @@ For an event trace, repeat `--thread <name>` with exact track names to focus the
 Quote a name that contains spaces. This option applies to `aps5-trace-*.json.gz` and uncompressed event traces.
 Use the interval digest without a thread filter for `aps5-summary.jsonl`.
 
+## Profile records
+
+Every profile line (`[present]`, `[import-heat]`, `[hooksync]` and the other periodic reports) is also written as one
+JSON record: its time in seconds since the first report, its tag, its format string and the values it printed. When
+stderr is redirected to a file the records go beside it as `<log stem>.profile.jsonl`; otherwise they go to
+`aps5-profile.jsonl` in `APS5_TRACE_DIR` or the working directory. The text log is unchanged apart from one
+`[profile-output]` line naming the file.
+
+```sh
+python tools/profile_summary.py stderr.profile.jsonl            # headline medians, last minute and whole run
+python tools/profile_summary.py stderr.profile.jsonl --tag lock # every value of one report, named by its format
+```
+
+An event trace (`APS5_TRACE_SECONDS`) also marks the recorder's waits for the GPU (`Recorder.lockedWait`,
+`Recorder.unlockedWait`, `Recorder.hookWait`, each named by its sync source) next to the GPU mutex waits, so the
+threads' waits can be lined up with the GPU's idle gaps.
+
 ## Shader registers
 
 `APS5_TRACE_SHADER_REGS=all` prints register snapshots for every shader. Set it to a shader code address in hexadecimal to print one shader's registers.

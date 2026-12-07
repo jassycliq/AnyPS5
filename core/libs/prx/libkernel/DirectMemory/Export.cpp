@@ -619,6 +619,13 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
  return 0;
 }
 
+bool DirectMemoryTypeAt_nid_no_patch(std::uintptr_t address, int* memoryType) {
+ std::uintptr_t start = 0;
+ std::uintptr_t end = 0;
+ std::uint64_t offset = 0;
+ return QueryDirectMapping(address, &start, &end, &offset, memoryType);
+}
+
 int APS5_VABI sceKernelVirtualQuery(const void* addr, int flags, VirtualQueryInfo* info, uint64_t info_size) {
  constexpr int findNext = 1;
  constexpr std::uintptr_t firstRejectedAddress = 0x800000004000;

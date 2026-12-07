@@ -2035,11 +2035,35 @@ constexpr std::uint64_t HotNeedGapNs = 100'000'000;
 constexpr std::uint64_t HotNeedSpanNs = 60'000'000'000;
 constexpr std::size_t HotNeedsHeld = 4096;
 
+std::uint64_t replacedWithin(const HostImports& state, std::uint64_t base, std::uint64_t bytes) {
+    auto it = state.imports.lower_bound(base);
+    if (it != state.imports.begin() && std::prev(it)->second.base + std::prev(it)->second.bytes > base) --it;
+    std::uint64_t replaced = 0;
+    for (; it != state.imports.end() && it->first < base + bytes; ++it) {
+        if (!it->second.label) replaced += it->second.pinnedBytes;
+    }
+    return replaced;
+}
+
 bool stillRefused(const HostImports& state, const ImportRefusal* refusal, std::uint64_t budget) {
     if (refusal == nullptr || budget == 0) return false;
     const auto pinned = pinnedTotal(state);
-    const bool moved = budget > refusal->budget || pinned < refusal->pinnedBytes;
-    return !moved || pinned + refusal->bytes > budget;
+    if (budget <= refusal->budget && pinned >= refusal->pinnedBytes) return true;
+    if (pinned + refusal->bytes <= budget) return false;
+    const auto replaced = replacedWithin(state, refusal->base, refusal->bytes);
+    if (replaced == 0) return true;
+    const auto retired = pinned - budgetedLive(state);
+    const bool credited = retireFreesAtOnce(true) || (importRetireCredit.load(std::memory_order_relaxed) && retired + replaced <= budget / 4);
+    return !credited || pinned - std::min(pinned, replaced) + refusal->bytes > budget;
+}
+
+void restampRefusal(HostImports& state, const ImportRefusal& refusal, std::uint64_t budget) {
+    const auto pinned = pinnedTotal(state);
+    if (budget <= refusal.budget && pinned >= refusal.pinnedBytes) return;
+    const auto found = state.refusals.find({refusal.base, refusal.bytes});
+    if (found == state.refusals.end()) return;
+    found->second.budget = budget;
+    found->second.pinnedBytes = pinned;
 }
 
 void noteHotNeed(HostImports& state, std::pair<std::uint64_t, std::uint64_t> key) {
@@ -2729,6 +2753,7 @@ const HostImport* importAllocation(const Context& context, HostImports& state, s
     const bool complete = !windowBounds || (windowBounds->first == lease[index]->address && windowBounds->second == lease[index]->address + lease[index]->bytes);
     const ImportRefusal* rememberedRefusal = budget != 0 && index != lease.size() && complete ? rememberedRun(state.refusals, lease, index, index) : nullptr;
     const bool refusedStill = stillRefused(state, rememberedRefusal, budget);
+    if (refusedStill) restampRefusal(state, *rememberedRefusal, budget);
     if (rememberedRefusal != nullptr && !refusedStill && importHeatProfiled()) ++state.headroom.retried;
     const bool blocked = refusedStill && findImport(state, address, address + 1) == nullptr;
     // Evicting refusals (importRunAt) are not promoted: far fewer of them are held than of these.
@@ -8140,9 +8165,8 @@ ImportHeatSnapshot snapshotImportHeat(HostImports& state, std::uint64_t recent, 
 std::string bytesByMemoryType(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
     std::map<int, std::uint64_t> byType;
     for (const auto& [base, bytes] : ranges) {
-        VirtualQueryInfo info{};
-        const bool direct = sceKernelVirtualQuery(reinterpret_cast<const void*>(base), 0, &info, sizeof(info)) == 0 && info.is_direct != 0;
-        byType[direct ? info.memory_type : -1] += bytes;
+        int type = 0;
+        byType[DirectMemoryTypeAt_nid_no_patch(base, &type) ? type : -1] += bytes;
     }
     std::string text;
     for (const auto& [type, bytes] : byType) {

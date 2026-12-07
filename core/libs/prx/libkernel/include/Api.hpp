@@ -810,6 +810,7 @@ void KqueueAioDone_nid_no_patch(std::uintptr_t ident, std::uint64_t token, std::
 void KqueueAioFree_nid_no_patch(std::uintptr_t ident, std::uint64_t token);
 int SendValueSignal_nid_no_patch(int guest, std::int32_t code, std::int64_t value, std::int64_t thread, bool directed, std::uint64_t* ticket);
 void TakeValueSignal_nid_no_patch(int guest, std::uint64_t ticket);
+bool DirectMemoryTypeAt_nid_no_patch(std::uintptr_t address, int* memoryType);
 int APS5_VABI sigprocmask_nid_postfix(int how, const void* set, void* previousSet);
 int APS5_VABI sighold_nid_postfix(int guest);
 int APS5_VABI sigrelse_nid_postfix(int guest);

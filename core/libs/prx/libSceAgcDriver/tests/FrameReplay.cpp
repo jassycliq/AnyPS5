@@ -147,7 +147,7 @@ struct Layout {
     std::uint32_t* label = nullptr;
 };
 
-Layout layoutAt(std::byte* block, std::size_t bytes, std::size_t registrationBytes, bool cpu) {
+Layout layoutAt(std::byte* block, std::size_t bytes, std::size_t registrationBytes, bool cpu, bool cpuWrites = true) {
     GuestArena::GuestArenaCommit_nid_postfix(block, bytes, 0x04, bytes);
 #ifdef __linux__
     GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
@@ -156,7 +156,7 @@ Layout layoutAt(std::byte* block, std::size_t bytes, std::size_t registrationByt
         GuestAllocations::Mutation mutation;
         const auto piece = registrationBytes == 0 ? bytes : registrationBytes;
         check(piece != 0 && bytes % piece == 0, "invalid guest registration size");
-        for (std::size_t offset = 0; offset < bytes; offset += piece) mutation.Add(block + offset, piece, cpu, cpu, true);
+        for (std::size_t offset = 0; offset < bytes; offset += piece) mutation.Add(block + offset, piece, cpu, cpu && cpuWrites, true, cpu);
     }
     Layout layout;
     layout.base = block;
@@ -169,10 +169,10 @@ Layout layoutAt(std::byte* block, std::size_t bytes, std::size_t registrationByt
     return layout;
 }
 
-Layout allocate(std::size_t bytes = BlockBytes, std::size_t registrationBytes = 0, bool cpu = true) {
+Layout allocate(std::size_t bytes = BlockBytes, std::size_t registrationBytes = 0, bool cpu = true, bool cpuWrites = true) {
     auto* const block = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
     check(block != nullptr, "cannot allocate guest memory");
-    return layoutAt(block, bytes, registrationBytes, cpu);
+    return layoutAt(block, bytes, registrationBytes, cpu, cpuWrites);
 }
 
 Layout allocateInMapperWindow() {
@@ -1614,6 +1614,55 @@ void testMapperWindowRange(const std::filesystem::path& tool) {
     check(replayed(tool, capture, layout.firstTarget, DataBytes) == second, "the replay did not apply the CPU store into the mapper window made during the capture");
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 5> GlobalStoreCode{0x34020082u, 0x4a100081u, 0xdc708000u, 0x00000801u, 0xbf810000u};
+
+void testGpuWritableRange(const std::filesystem::path& tool) {
+    constexpr std::uint32_t Lanes = 32;
+    const auto layout = allocate();
+    const auto target = allocate(BlockBytes, 0, true, false);
+    std::vector<std::byte> expected(Lanes * 4u);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        const auto value = lane + 1u;
+        std::memcpy(expected.data() + lane * 4u, &value, 4);
+    }
+    const auto* const code = registerShader(reinterpret_cast<std::byte*>(layout.secondCommands), GlobalStoreCode, 0);
+    const auto codeAddress = at(code);
+    const auto stored = at(target.firstTarget);
+    const std::array<std::uint32_t, 19> dispatch{
+        0xc0027600u, 0x20cu, static_cast<std::uint32_t>(codeAddress >> 8u), static_cast<std::uint32_t>(codeAddress >> 40u),
+        0xc0037600u, 0x207u, Lanes, 1u, 1u,
+        0xc0017600u, 0x213u, 2u << 1u,
+        0xc0027600u, 0x240u, static_cast<std::uint32_t>(stored), static_cast<std::uint32_t>(stored >> 32u),
+        0xc0031500u, 1u, 1u,
+    };
+    std::copy(dispatch.begin(), dispatch.end(), layout.firstCommands);
+    layout.firstCommands[dispatch.size()] = 1u;
+    layout.firstCommands[dispatch.size() + 1] = 0x8041u;
+    auto buffer = commands(layout.firstCommands + dispatch.size() + 2);
+    sceAgcDcbWriteData(&buffer, GraphicsMemory, 0, at(layout.label), &Done, 1, 0, 1);
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    flip();
+    Packet packet{layout.firstCommands, static_cast<std::uint32_t>(buffer.cursor_up - layout.firstCommands), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "submission failed");
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(stored, expected.size());
+    check(equal(target.firstTarget, expected), "the compute shader did not store into the range only the GPU may write");
+
+    const auto capture = checkCapture(0);
+    const FrameCaptureReader reader(capture);
+    const bool recorded = std::any_of(reader.Chunks().begin(), reader.Chunks().end(), [&](const auto& chunk) {
+        return chunk.kind == FrameMemoryKind::Range && chunk.address <= at(target.base) && at(target.base) + BlockBytes <= chunk.address + chunk.bytes &&
+               (chunk.access & AgcDriver::FrameRangeAccess::GpuWritable) != 0 && (chunk.access & AgcDriver::FrameRangeAccess::Writable) == 0;
+    });
+    check(recorded, "the capture did not record that only the GPU may write the range");
+    check(replayed(tool, capture, target.firstTarget, expected.size()) == expected, "the replay did not store into the range only the GPU may write");
+}
+
 void testQueueBusyPastPacing(const std::filesystem::path& tool) {
     constexpr std::uint32_t ComputeQueue = 0x20;
     constexpr std::size_t CopyBytes = 64u << 20;
@@ -1733,11 +1782,11 @@ void testSettledBesideReleasedTail() {
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
-        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"mapper_window", testMapperWindowRange}};
+        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"mapper_window", testMapperWindowRange}, {"gpu_writable", testGpuWritableRange}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|mapper_window]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|mapper_window|gpu_writable]\n");
         return 2;
     }
     int status = 0;

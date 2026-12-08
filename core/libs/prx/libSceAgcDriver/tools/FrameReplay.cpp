@@ -162,6 +162,10 @@ std::uint64_t headerNumber(const std::string& header, std::string_view key) {
     return std::strtoull(header.c_str() + at + quoted.size(), nullptr, 10);
 }
 
+bool headerHas(const std::string& header, std::string_view key) {
+    return header.find("\"" + std::string(key) + "\":") != std::string::npos;
+}
+
 bool inMapperWindow(const FrameMemoryChunk& chunk) {
     std::uintptr_t base = 0;
     std::size_t bytes = 0;
@@ -334,6 +338,8 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
     mapHostRanges(reader, skipped);
     std::vector<bool> owned;
     for (const auto& chunk : reader.Chunks()) owned.push_back(guestRange(chunk) && committedWritable(chunk.address, chunk.bytes));
+    const bool gpuWriteAccess = headerHas(reader.Header(), "gpu_write_access");
+    if (!gpuWriteAccess) std::fprintf(stderr, "[frame-replay] the capture does not record which ranges the GPU may write, so every GPU-visible range is registered GPU-writable; record it again for the exact permissions\n");
     {
         GuestAllocations::Mutation mutation;
         for (std::size_t index = 0; index < reader.Chunks().size(); ++index) {
@@ -364,7 +370,8 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
 #ifdef __linux__
             if (chunk.rangeKind == FrameRangeKind::Watched) requireWatch(chunk);
 #endif
-            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu);
+            const bool gpuWritable = gpu && (!gpuWriteAccess || (chunk.access & FrameRangeAccess::GpuWritable) != 0);
+            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu, gpuWritable);
         }
     }
     restoreSnapshot(reader, skipped);

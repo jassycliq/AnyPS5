@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
@@ -56,6 +57,17 @@ struct GuestWindows {
         return within(arenaBase, arenaBytes) || within(mapperBase, mapperBytes);
     }
 };
+
+std::uint64_t flushReadTraps(std::uint64_t address, std::uint64_t bytes) {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes), +[](void* context, std::uintptr_t begin, std::uintptr_t end) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end); }, &runs);
+    std::uint64_t trapped = 0;
+    for (const auto& [begin, end] : runs) {
+        GuestMemory::FlushGpuWrites(begin, end - begin);
+        trapped += end - begin;
+    }
+    return trapped;
+}
 
 std::uint64_t readNumber(const char* text, std::uint64_t fallback) {
     if (text == nullptr || *text == '\0') return fallback;
@@ -511,6 +523,7 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         ++lateRanges;
         if (!range.readable) {
             unreadableBytes += range.bytes;
+            reportUnreadable(range);
             continue;
         }
         for (std::uint64_t at = 0; at < range.bytes;) {
@@ -561,6 +574,7 @@ void FrameRecorder::snapshot(const Range& range) {
     writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
     if (!range.readable) {
         unreadableBytes += range.bytes;
+        reportUnreadable(range);
         return;
     }
     std::vector<std::byte> bytes;
@@ -571,6 +585,11 @@ void FrameRecorder::snapshot(const Range& range) {
         if (range.kind == FrameRangeKind::Unwatched) GuestMemory::SeedComparedPages(range.address + at, bytes);
         snapshotBytes += writer->WriteSnapshot(range.address + at, bytes);
     }
+}
+
+void FrameRecorder::reportUnreadable(const Range& range) {
+    if (unreadableReported++ >= 16) return;
+    std::fprintf(stderr, "[frame-capture] 0x%llx+0x%llx is not readable (protection 0x%x, access 0x%x, kind %u), so the capture holds no bytes for it\n", static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.bytes), static_cast<unsigned>(range.protection), static_cast<unsigned>(range.access), static_cast<unsigned>(range.kind));
 }
 
 void FrameRecorder::readGuest(std::uint64_t address, std::span<std::byte> bytes) {
@@ -733,6 +752,7 @@ std::string FrameRecorder::header() const {
     text += ",\"start_boundary\":" + std::to_string(startBoundary) + ",\"frames\":" + std::to_string(recordedFrames);
     text += ",\"calls\":" + std::to_string(recordedCalls) + ",\"prologue_calls\":" + std::to_string(prologue.size());
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
+    text += ",\"gpu_write_access\":1,\"read_trap_bytes\":" + std::to_string(readTrapBytes);
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes);
     text += ",\"capture_seconds\":" + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
     text += ",\"env\":{";
@@ -765,7 +785,8 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
         const auto end = first + allocation->bytes;
         const auto firstRange = result.size();
         const bool host = !windows.Contains(first, end - first);
-        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u);
+        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u) | (allocation->gpuWritable ? FrameRangeAccess::GpuWritable : 0u);
+        readTrapBytes += flushReadTraps(first, end - first);
         for (auto address = first; address < end;) {
             MEMORY_BASIC_INFORMATION info{};
             if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), &info, sizeof(info)) == 0) throw std::runtime_error("frame capture: VirtualQuery failed inside the guest arena");
@@ -802,7 +823,8 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
         const auto end = first + allocation->bytes;
         const auto firstRange = result.size();
         const bool host = !windows.Contains(first, end - first);
-        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u);
+        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u) | (allocation->gpuWritable ? FrameRangeAccess::GpuWritable : 0u);
+        readTrapBytes += flushReadTraps(first, end - first);
         HostMapping::Walk(first, end, "frame capture", [&](const HostMapping::Mapping& mapping) {
             if (!mapping.readable && !mapping.writable && !mapping.executable) return;
             const auto add = [&](std::uint64_t address, std::uint64_t regionEnd, bool readable) {

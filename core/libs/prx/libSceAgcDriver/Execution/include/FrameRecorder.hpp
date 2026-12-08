@@ -90,6 +90,7 @@ private:
     bool waitSettled(DriverDetail::Driver& driver);
     void stop(const char* reason);
     std::string header() const;
+    void reportUnreadable(const Range& range);
     std::vector<Range> committedRanges();
     std::vector<Range> newRanges();
     std::uint64_t blockSince(std::uint64_t block) const;
@@ -124,6 +125,8 @@ private:
     std::atomic<std::uint64_t> unrecordedAccepts{0};
     inline static std::function<bool()> startIdleWaitForTest;
     std::uint64_t unreadableBytes = 0;
+    std::uint64_t readTrapBytes = 0;
+    std::uint64_t unreadableReported = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t lateRanges = 0;

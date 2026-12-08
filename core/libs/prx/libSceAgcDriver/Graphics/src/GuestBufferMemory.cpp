@@ -170,7 +170,7 @@ struct HeapRunWatch {
     std::vector<std::size_t> recheck;
 };
 
-// APS5_SPACE_REFRESH_MEMO: what a space hit's refresh rests on, taken before it ran (see
+// Space refresh memo (APS5_NO_SPACE_REFRESH_MEMO unset): what a space hit's refresh rests on, taken before it ran (see
 // takeSpaceMark), and the space's memo of the last refresh that left its heap runs, and the last
 // check that left its writable mirrors, with nothing to do.
 struct SpaceMark {
@@ -211,7 +211,7 @@ struct SpaceRefreshMemo {
     struct MirrorArm {
         bool armed = false;
         SpaceMark mark;
-        // APS5_MIRROR_MEMO_REVISIT: the writable mirrors (positions in writableMirrors, sorted) still
+        // Mirror memo revisit (APS5_NO_MIRROR_MEMO_REVISIT unset): the writable mirrors (positions in writableMirrors, sorted) still
         // pending when the memo armed, checked one by one on every quiet hit, and the merged spans of
         // the others, which the quiet check covers instead of mirrorSpans. Both empty: none pending.
         std::vector<std::size_t> revisit;
@@ -3693,13 +3693,13 @@ struct ImageMirrors {
     std::array<std::uint64_t, 5> blocksCopiedBy{};
     // Refreshes that had to wait for recorded work writing the range.
     std::uint64_t syncs = 0;
-    // APS5_REFRESH_SKIP_CLEAN, for flagged heap runs: refreshed without the sync (skips); kept for
+    // Clean refresh skip (APS5_NO_REFRESH_SKIP_CLEAN unset), for flagged heap runs: refreshed without the sync (skips); kept for
     // a mirror span of the open batch (open), for any other pending write (other), with no recorded
     // write over the run (flagged by something else: none), or for changed or unwatched guest bytes
     // (dirty). The write checks come first, so a run kept for them is not collected twice.
     std::uint64_t cleanSkips = 0;
     std::uint64_t cleanOpen = 0;
-    // APS5_REFRESH_SKIP_OPEN: open-batch mirror spans skipped like submitted ones, the open batch
+    // Open refresh skip (APS5_NO_REFRESH_SKIP_OPEN unset): open-batch mirror spans skipped like submitted ones, the open batch
     // having no render pass and no dispatch run open (counted in cleanSkips as well).
     std::uint64_t cleanOpenSkipped = 0;
     // APS5_NO_UNLOCKED_REFRESH_SYNC unset: a refresh's residual wait for recorded work writing the range,
@@ -3707,7 +3707,7 @@ struct ImageMirrors {
     std::uint64_t unlockedSyncs = 0;
     std::uint64_t lockedSyncs = 0;
     double unlockedSyncMs = 0;
-    // APS5_SPACE_REFRESH_MEMO: space hits served whole by the memo (no heap refresh, the writable
+    // Space refresh memo (APS5_NO_SPACE_REFRESH_MEMO unset): space hits served whole by the memo (no heap refresh, the writable
     // mirrors checked in one pass), hits refreshed in full by reason, and the arming outcome.
     std::uint64_t spaceMemoServed = 0;
     std::array<std::uint64_t, 12> spaceMemoMissed{};
@@ -3737,7 +3737,7 @@ struct ImageMirrors {
     std::uint64_t spaceRevisitKept = 0;
     std::uint64_t spaceRevisitPruned = 0;
     std::uint64_t spaceRevisitPruneStale = 0;
-    // APS5_REVISIT_REFLAG: quiet-hit revisits of runs flagged when the memo armed, by what their
+    // Revisit reflag (APS5_NO_REVISIT_REFLAG unset): quiet-hit revisits of runs flagged when the memo armed, by what their
     // flag is now: still flagged (refreshed through their sync) or clear (refreshed as unflagged).
     std::uint64_t spaceRevisitStillFlagged = 0;
     std::uint64_t spaceRevisitUnflagged = 0;
@@ -4684,7 +4684,7 @@ void refreshMirror(ImageMirror& mirror, std::uint64_t address, std::uint64_t byt
 // thread without an epoch of its own (CollectEpoch 0) and APS5_NO_COLLECT_MEMO=1 compare every
 // time.
 
-// APS5_SPACE_REFRESH_MEMO=1: a space hit skips what the last one proved has nothing to do, in one
+// Unless APS5_NO_SPACE_REFRESH_MEMO is set, a space hit skips what the last one proved has nothing to do, in one
 // check per space instead of one per heap run or writable mirror. The heap runs: the last full
 // refresh in the same collect epoch of this thread left every run settled (watched, nothing to
 // recheck, no run that needed a sync), and since then no write was noted over the runs (the
@@ -4697,50 +4697,38 @@ void refreshMirror(ImageMirror& mirror, std::uint64_t address, std::uint64_t byt
 // checks made once for the whole space: when the last hit found every memoable range compared in
 // this epoch with nothing pending, and nothing was noted over them since (as above, mirror spans
 // included), each range only needs the driver-store check (one lock for all of them).
-// APS5_MIRROR_MEMO_REVISIT=1 (with APS5_SPACE_REFRESH_MEMO): the space mirror memo also arms when a
+// Unless APS5_NO_MIRROR_MEMO_REVISIT is set (and with the space memo), the space mirror memo also arms when a
 // few writable mirrors are still pending (at most MirrorRevisitLimit, and at most half of them). It
 // remembers those and checks them one by one on quiet hits, as the heap memo's revisit list does,
 // while its quiet check covers the other mirrors' spans only. Without it one mirror that stays
 // pending (written every frame) keeps the memo unarmed for every other mirror of the space.
 constexpr std::size_t MirrorRevisitLimit = 8;
 bool mirrorMemoRevisit() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_MIRROR_MEMO_REVISIT");
-        return value != nullptr && value[0] == '1';
-    }();
+    static const bool enabled = std::getenv("APS5_NO_MIRROR_MEMO_REVISIT") == nullptr;
     return enabled;
 }
 
 bool spaceRefreshMemo() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_SPACE_REFRESH_MEMO");
-        return value != nullptr && value[0] == '1';
-    }();
+    static const bool enabled = std::getenv("APS5_NO_SPACE_REFRESH_MEMO") == nullptr;
     return enabled;
 }
 
-// APS5_REVISIT_PRUNE=1: a quiet hit's revisit drops from the armed memo the unflagged runs it found
+// Unless APS5_NO_REVISIT_PRUNE is set, a quiet hit's revisit drops from the armed memo the unflagged runs it found
 // unchanged since their verification, as the next full refresh would drop them from the watch's
 // recheck list. Any later write over them bumps the subscription (the next hit misses the memo), and
 // any store noted over the heap spans after the mark fails the quiet check.
 bool revisitPrune() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_REVISIT_PRUNE");
-        return value != nullptr && value[0] == '1';
-    }();
+    static const bool enabled = std::getenv("APS5_NO_REVISIT_PRUNE") == nullptr;
     return enabled;
 }
 
-// APS5_REVISIT_REFLAG=1: a quiet hit looks again at whether each run flagged when the memo armed is
+// Unless APS5_NO_REVISIT_REFLAG is set, a quiet hit looks again at whether each run flagged when the memo armed is
 // still flagged (pending writes, recorded work, storage images, unit shadows, own queued labels over
 // it). A run whose flag has cleared is refreshed as a full refresh refreshes an unflagged run (no
-// sync: nothing pending writes it), so with APS5_REVISIT_PRUNE it drops out of the revisit list once
+// sync: nothing pending writes it), so with the revisit prune it drops out of the revisit list once
 // found unchanged, rather than being synced on every hit until the memo arms again.
 bool revisitReflag() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_REVISIT_REFLAG");
-        return value != nullptr && value[0] == '1';
-    }();
+    static const bool enabled = std::getenv("APS5_NO_REVISIT_REFLAG") == nullptr;
     return enabled;
 }
 
@@ -4948,7 +4936,7 @@ void prepareSpaceMirrors(const GuestBufferMemory::AddressSpace& space, std::vect
         generations.push_back(mirror.comparedGeneration);
         candidates.push_back(at);
     }
-    // APS5_SPACE_REFRESH_MEMO: the pending checks below, made once for every range (see spaceRefreshMemo).
+    // Space refresh memo: the pending checks below, made once for every range (see spaceRefreshMemo).
     bool quiet = false;
     std::uint64_t memoServed = 0;
     std::uint64_t memoChecked = 0;
@@ -5639,18 +5627,12 @@ void heapRunsOverlapping(const GuestBufferMemory::AddressSpace& space, std::uint
 }
 
 bool refreshSkipClean() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_REFRESH_SKIP_CLEAN");
-        return value != nullptr && value[0] == '1';
-    }();
+    static const bool enabled = std::getenv("APS5_NO_REFRESH_SKIP_CLEAN") == nullptr;
     return enabled;
 }
 
 bool refreshSkipOpen() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_REFRESH_SKIP_OPEN");
-        return value != nullptr && value[0] == '1';
-    }();
+    static const bool enabled = std::getenv("APS5_NO_REFRESH_SKIP_OPEN") == nullptr;
     return enabled;
 }
 
@@ -5702,7 +5684,7 @@ std::uint64_t cleanMirrorRun(const GuestBufferMemory::AddressSpace& space, std::
     case Recorder::MirrorWrites::OpenSpans:
         // The open batch's spans are ordered like submitted ones once their pass or dispatch run
         // ended: no render pass and no deferred dispatch run is open, so each command's trailing
-        // barrier is already recorded (APS5_REFRESH_SKIP_OPEN=1).
+        // barrier is already recorded (unless APS5_NO_REFRESH_SKIP_OPEN is set).
         if (refreshSkipOpen() && recorder->OpenWorkBarriered()) {
             ++state.cleanOpenSkipped;
             break;
@@ -5914,7 +5896,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
     if (revisit != nullptr) {
         // A quiet hit (heapRunsQuiet): only the runs the armed memo names, each as the full refresh
         // would visit it, flagged ones through perRun (their sync, or the clean-mirror skip).
-        // APS5_REVISIT_REFLAG: a run flagged at arming whose flag has cleared since goes the
+        // Revisit reflag: a run flagged at arming whose flag has cleared since goes the
         // unflagged way, as stageOne would send it now.
         std::optional<HeapRunSources> sources;
         std::uint64_t stillFlagged = 0;
@@ -6270,7 +6252,7 @@ void armHeapRuns(const GuestBufferMemory::AddressSpace& space, const SpaceMark& 
     if (outcome.recheckUnwatched + outcome.recheckChanged + outcome.flagged + outcome.bumped == 0) ++state.spaceRevisitArmsEmpty;
 }
 
-// After a quiet hit's revisit (APS5_REVISIT_PRUNE): the armed memo keeps only the runs the revisit
+// After a quiet hit's revisit (APS5_NO_REVISIT_PRUNE unset): the armed memo keeps only the runs the revisit
 // left work on (`kept`, slots of the revisited list: flagged runs, and runs changed since their
 // verification or unwatched). Skipped when the memo was armed or pruned again meanwhile.
 void pruneHeapRevisit(const GuestBufferMemory::AddressSpace& space, const HeapRevisit& revisit, const std::vector<std::size_t>& kept) {
@@ -6307,7 +6289,7 @@ void pruneHeapRevisit(const GuestBufferMemory::AddressSpace& space, const HeapRe
     else ++state.spaceRevisitPruneStale;
 }
 
-// A space hit's heap refresh: through the memo when APS5_SPACE_REFRESH_MEMO is on (a quiet hit
+// A space hit's heap refresh: through the memo unless APS5_NO_SPACE_REFRESH_MEMO is set (a quiet hit
 // revisits only the runs the memo names; any other refreshes in full and arms the memo again).
 std::vector<std::pair<std::size_t, std::uint64_t>> refreshSpaceHeapRuns(const GuestBufferMemory::AddressSpace& space, std::vector<RefreshBlock>& blocks, HeapRefreshCaller caller) {
     if (!spaceRefreshMemo()) return refreshHeapRuns(space, blocks, caller);
@@ -8442,13 +8424,13 @@ ImportHeatCounts ReportImportHeat() {
 
 namespace {
 
-// APS5_SPACE_PATCH_PEEK=1: patching the address space after an import change (the imports epoch
+// Unless APS5_NO_SPACE_PATCH_PEEK is set, patching the address space after an import change (the imports epoch
 // moved) tests its heap and sparse mirrors against the imports that stand now, instead of an
 // import attempt per mirror (importsNow may evict idle imports, which moves the epoch again, and
 // pays a full import attempt for every mirror). A mirror that a standing import overlaps still
 // refuses the patch; budget room for a mirror is taken by the growth rebuild (promoteGrowth).
 bool spacePatchPeek() {
-    static const bool enabled = std::getenv("APS5_SPACE_PATCH_PEEK") != nullptr;
+    static const bool enabled = std::getenv("APS5_NO_SPACE_PATCH_PEEK") == nullptr;
     return enabled;
 }
 
@@ -9674,7 +9656,7 @@ bool GuestBufferMemory::RetakeSpace() {
     if (reuse) {
         noteEpochMirrors(true, *space);
     } else {
-        // As a build's space hit: the epoch memo and the space memo (APS5_SPACE_REFRESH_MEMO) serve
+        // As a build's space hit: the epoch memo and the space memo (APS5_NO_SPACE_REFRESH_MEMO unset) serve
         // what they can.
         const auto memoMark = spaceRefreshMemo() ? takeSpaceMark() : SpaceMark{};
         prepareSpaceMirrors(*space, blocks, epochCompares, memoMark.epoch != 0 ? &memoMark : nullptr);

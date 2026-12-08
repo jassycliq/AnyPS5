@@ -1622,7 +1622,7 @@ void pendingWriteSnapshotTests(const Device& device, Recorder& recorder) {
     }
     Require(Recorder::PendingWriteSnapshot()->empty(), "snapshot ownership tests left pending writes");
     {
-        // The recent-notes ring a space hit's memo reads (GuestBufferMemory, APS5_SPACE_REFRESH_MEMO).
+        // The recent-notes ring a space hit's memo reads (GuestBufferMemory, unless APS5_NO_SPACE_REFRESH_MEMO is set).
         using Spans = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
         const auto since = recorder.RecentNoteCount();
         recorder.NotePendingWrite(0x300000, 16);

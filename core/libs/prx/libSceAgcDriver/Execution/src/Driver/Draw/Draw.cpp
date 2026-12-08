@@ -711,6 +711,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             }
             if (Graphics::IndirectRecordsPending(context, records.arguments, argumentBytes)) return false;
             if (records.countIndirect && Graphics::IndirectRecordsPending(context, records.countAddress, 4)) return false;
+            if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoSettledEarlyRecords)) return true;
             const bool argumentsWritten = Graphics::Recorder::SnapshotWriteOverlaps(records.arguments, argumentBytes);
             const bool countWritten = records.countIndirect && Graphics::Recorder::SnapshotWriteOverlaps(records.countAddress, 4);
             if (!argumentsWritten && !countWritten) return true;

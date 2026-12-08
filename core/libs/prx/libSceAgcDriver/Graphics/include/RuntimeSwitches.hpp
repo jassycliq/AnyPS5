@@ -39,6 +39,7 @@ enum class RuntimeSwitch : std::size_t {
     NoUnlockedResourceSync,
     NoUnlockedRefreshSync,
     NoIndirectLeasePrewait,
+    NoSettledEarlyRecords,
     PassStaging,
     NoPendingWriteBlocks,
     VerifyPendingWriteBlocks,

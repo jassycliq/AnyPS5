@@ -3,15 +3,16 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace WaitNotes {
@@ -27,57 +28,154 @@ void store(Note& note, const NoteView& view) noexcept {
     note.api.store(view.api, std::memory_order_release);
 }
 
-void append(std::string& out, const char* format, ...) {
-    char line[512];
-    va_list arguments;
-    va_start(arguments, format);
-    const int written = std::vsnprintf(line, sizeof(line), format, arguments);
-    va_end(arguments);
-    if (written > 0) out.append(line, std::min<std::size_t>(static_cast<std::size_t>(written), sizeof(line) - 1));
-}
+class Line {
+public:
+    Line(Sink sink, void* context) noexcept : sink(sink), context(context) {}
 
-std::string place(std::uintptr_t address) {
-    char text[320];
+    void Add(const char* format, ...) noexcept {
+        if (length >= sizeof(text) - 2) return;
+        va_list arguments;
+        va_start(arguments, format);
+        const int added = std::vsnprintf(text + length, sizeof(text) - 1 - length, format, arguments);
+        va_end(arguments);
+        if (added > 0) length = std::min(length + static_cast<std::size_t>(added), sizeof(text) - 2);
+    }
+
+    void AddMilliseconds(std::uint64_t now, std::uint64_t then) noexcept {
+        const auto tenths = now > then ? (now - then) / 100000u : 0u;
+        Add("%llu.%llu ms", static_cast<unsigned long long>(tenths / 10), static_cast<unsigned long long>(tenths % 10));
+    }
+
+    void AddPlace(std::uintptr_t address) noexcept {
 #ifdef _WIN32
-    HMODULE module = nullptr;
-    if (address != 0 && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(address), &module) && module != nullptr) {
-        char path[MAX_PATH] = "";
-        const DWORD length = GetModuleFileNameA(module, path, sizeof(path));
-        const char* base = path;
-        for (DWORD index = 0; index < length; ++index) {
-            if (path[index] == '\\' || path[index] == '/') base = path + index + 1;
+        HMODULE module = nullptr;
+        if (address != 0 && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(address), &module) && module != nullptr) {
+            char path[MAX_PATH] = "";
+            const DWORD written = GetModuleFileNameA(module, path, sizeof(path));
+            const char* base = path;
+            for (DWORD index = 0; index < written; ++index) {
+                if (path[index] == '\\' || path[index] == '/') base = path + index + 1;
+            }
+            Add("%s+0x%llx", base, static_cast<unsigned long long>(address - reinterpret_cast<std::uintptr_t>(module)));
+            return;
         }
-        std::snprintf(text, sizeof(text), "%s+0x%llx", base, static_cast<unsigned long long>(address - reinterpret_cast<std::uintptr_t>(module)));
-        return text;
-    }
 #else
-    Dl_info info{};
-    if (address != 0 && dladdr(reinterpret_cast<void*>(address), &info) != 0 && info.dli_fname != nullptr) {
-        const char* base = std::strrchr(info.dli_fname, '/');
-        std::snprintf(text, sizeof(text), "%s+0x%llx", base != nullptr ? base + 1 : info.dli_fname, static_cast<unsigned long long>(address - reinterpret_cast<std::uintptr_t>(info.dli_fbase)));
-        return text;
-    }
+        Dl_info info{};
+        if (address != 0 && dladdr(reinterpret_cast<void*>(address), &info) != 0 && info.dli_fname != nullptr) {
+            const char* base = std::strrchr(info.dli_fname, '/');
+            Add("%s+0x%llx", base != nullptr ? base + 1 : info.dli_fname, static_cast<unsigned long long>(address - reinterpret_cast<std::uintptr_t>(info.dli_fbase)));
+            return;
+        }
 #endif
-    std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(address));
-    return text;
-}
+        Add("0x%llx", static_cast<unsigned long long>(address));
+    }
 
-const ThreadView* find(const std::vector<ThreadView>& threads, const void* note) {
+    void Write() noexcept {
+        text[length] = '\n';
+        sink(text, length + 1, context);
+        length = 0;
+    }
+
+private:
+    Sink sink;
+    void* context;
+    char text[1024];
+    std::size_t length = 0;
+};
+
+const ThreadView* find(std::span<const ThreadView> threads, const void* note) noexcept {
     for (const auto& thread : threads) {
         if (thread.address == note) return &thread;
     }
     return nullptr;
 }
 
-const ThreadView* find(const std::vector<ThreadView>& threads, std::thread::id id) {
+const ThreadView* find(std::span<const ThreadView> threads, std::thread::id id) noexcept {
     for (const auto& thread : threads) {
         if (thread.threadId == id) return &thread;
     }
     return nullptr;
 }
 
-double millisecondsSince(std::uint64_t now, std::uint64_t then) {
-    return now > then ? static_cast<double>(now - then) / 1e6 : 0.0;
+void describeWait(Line& line, std::span<const ThreadView> threads, const NoteView& note, std::uint64_t now) noexcept {
+    line.Add("in %s for ", note.api);
+    line.AddMilliseconds(now, note.sinceNanos);
+    if (note.object != nullptr) line.Add(" on %p", note.object);
+    if (note.detail != 0) line.Add(" (0x%llx)", static_cast<unsigned long long>(note.detail));
+    if (note.describe != nullptr && note.object != nullptr) {
+        Described described;
+        note.describe(note.object, described);
+        if (described.text[0] != 0) line.Add(": %s", described.text);
+        if (described.owner != std::thread::id{}) {
+            const auto* owner = find(threads, described.owner);
+            if (owner != nullptr) line.Add("; held by thread %lld '%s'", static_cast<long long>(owner->tid), owner->name);
+            else line.Add("; held by a thread that is not a guest thread");
+        }
+        if (described.signal != nullptr) {
+            const auto* by = described.signal->by.load(std::memory_order_acquire);
+            const auto at = described.signal->nanos.load(std::memory_order_relaxed);
+            const auto* signaler = by != nullptr ? find(threads, by) : nullptr;
+            if (at == 0) {
+                line.Add("; never signaled");
+            } else {
+                if (by == nullptr) line.Add("; last signaled by a host thread ");
+                else if (signaler != nullptr) line.Add("; last signaled by thread %lld '%s' ", static_cast<long long>(signaler->tid), signaler->name);
+                else line.Add("; last signaled by a thread that has ended ");
+                line.AddMilliseconds(now, at);
+                line.Add(" ago");
+            }
+        }
+    }
+    line.Add("; called from ");
+    line.AddPlace(note.caller);
+}
+
+void describeRunning(Line& line, const ThreadView& thread, std::uint64_t now) noexcept {
+    const auto& note = thread.note;
+    line.Add("in no noted wait");
+    if (note.lastApi != nullptr) {
+        line.Add("; its last noted wait, %s from ", note.lastApi);
+        line.AddPlace(note.lastCaller);
+        line.Add(", ended ");
+        line.AddMilliseconds(now, note.lastEndNanos);
+        line.Add(" ago");
+    }
+    if (thread.pcCount == 0) return;
+    std::array<bool, PcSamples> counted{};
+    line.Add("; sampled at ");
+    for (std::size_t index = 0; index < thread.pcCount; ++index) {
+        if (counted[index]) continue;
+        std::size_t hits = 0;
+        for (std::size_t other = index; other < thread.pcCount; ++other) {
+            if (thread.pcs[other] != thread.pcs[index]) continue;
+            counted[other] = true;
+            ++hits;
+        }
+        if (index != 0) line.Add(", ");
+        line.AddPlace(thread.pcs[index]);
+        line.Add(" x%zu", hits);
+    }
+}
+
+void writeStderr(const char* text, std::size_t length, void*) {
+#ifdef _WIN32
+    const HANDLE handle = GetStdHandle(STD_ERROR_HANDLE);
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(handle, text, static_cast<DWORD>(length), &written, nullptr);
+#else
+    while (length != 0) {
+        const auto written = ::write(2, text, length);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return;
+        text += written;
+        length -= static_cast<std::size_t>(written);
+    }
+#endif
+}
+
+void appendString(const char* text, std::size_t length, void* context) {
+    static_cast<std::string*>(context)->append(text, length);
 }
 
 void reportFailure() noexcept {
@@ -85,11 +183,17 @@ void reportFailure() noexcept {
 }
 
 struct Registration {
-    Registration() { LibcRegisterFailureReport_nid_no_patch(reportFailure); }
+    Registration() {
+        PrepareGuestWaitNotes();
+        LibcRegisterFailureReport_nid_no_patch(reportFailure);
+    }
     ~Registration() { LibcUnregisterFailureReport_nid_no_patch(reportFailure); }
 };
 
 const Registration registration;
+
+std::atomic<bool> reporting{false};
+ThreadView reportThreads[MaxThreads];
 
 }
 
@@ -111,6 +215,21 @@ NoteView Read(const Note& note) noexcept {
         view.callNanos[index] = note.callNanos[slot].load(std::memory_order_relaxed);
     }
     return view;
+}
+
+void Name(Note& note, const char* name, std::size_t length) noexcept {
+    std::array<std::uint64_t, NameWords> words{};
+    std::memcpy(words.data(), name, std::min(length, sizeof(words)));
+    for (std::size_t index = 0; index < NameWords; ++index) note.name[index].store(words[index], std::memory_order_relaxed);
+}
+
+void ReadName(const Note& note, char* out, std::size_t capacity) noexcept {
+    if (capacity == 0) return;
+    std::array<std::uint64_t, NameWords> words{};
+    for (std::size_t index = 0; index < NameWords; ++index) words[index] = note.name[index].load(std::memory_order_relaxed);
+    const auto length = std::min(capacity - 1, sizeof(words));
+    std::memcpy(out, words.data(), length);
+    out[length] = '\0';
 }
 
 Scope::Scope(const char* api, const void* object, Describe describe, const void* caller, std::uint64_t detail) noexcept : note(CurrentGuestWaitNote()) {
@@ -146,55 +265,55 @@ void Signal(LastSignal& signal) noexcept {
     signal.by.store(CurrentGuestWaitNote(), std::memory_order_release);
 }
 
-std::string Report(const char* reason) {
-    bool complete = false;
-    const auto threads = SnapshotGuestWaitNotes(complete);
-    const auto now = TimedWait::NowNanos();
-    std::string out;
-    if (!complete) {
-        append(out, "[guest waits] %s: the guest thread registry stayed locked for 200 ms; no threads listed\n", reason);
-        return out;
+void Report(const char* reason, Sink sink, void* context) noexcept {
+    Line line(sink, context);
+    if (reporting.exchange(true, std::memory_order_acquire)) {
+        line.Add("[guest waits] %s: another report is being written", reason);
+        line.Write();
+        return;
     }
-    append(out, "[guest waits] %s: %zu guest thread(s)\n", reason, threads.size());
+    bool complete = false;
+    const auto count = SnapshotGuestWaitNotes(reportThreads, complete);
+    const std::span<const ThreadView> threads(reportThreads, count);
+    const auto now = TimedWait::NowNanos();
+    if (!complete && count == 0) {
+        line.Add("[guest waits] %s: the guest thread registry stayed locked for 200 ms; no threads listed", reason);
+        line.Write();
+        reporting.store(false, std::memory_order_release);
+        return;
+    }
+    line.Add("[guest waits] %s: %zu guest thread(s)%s", reason, count, complete ? "" : ", list cut short");
+    line.Write();
     for (const auto& thread : threads) {
         const auto& note = thread.note;
-        append(out, "[guest waits] thread %lld '%s': ", static_cast<long long>(thread.tid), thread.name.c_str());
-        if (note.api == nullptr) {
-            out += "in no noted wait";
-            if (note.lastApi != nullptr) append(out, "; its last noted wait, %s from %s, ended %.1f ms ago", note.lastApi, place(note.lastCaller).c_str(), millisecondsSince(now, note.lastEndNanos));
-            out += "\n";
-        } else {
-            append(out, "in %s for %.1f ms", note.api, millisecondsSince(now, note.sinceNanos));
-            if (note.object != nullptr) append(out, " on %p", note.object);
-            if (note.detail != 0) append(out, " (0x%llx)", static_cast<unsigned long long>(note.detail));
-            if (note.describe != nullptr && note.object != nullptr) {
-                Described described;
-                note.describe(note.object, described);
-                if (described.text[0] != 0) append(out, ": %s", described.text);
-                if (described.owner != std::thread::id{}) {
-                    const auto* owner = find(threads, described.owner);
-                    if (owner != nullptr) append(out, "; held by thread %lld '%s'", static_cast<long long>(owner->tid), owner->name.c_str());
-                    else out += "; held by a thread that is not a guest thread";
-                }
-                if (described.signal != nullptr) {
-                    const auto* by = described.signal->by.load(std::memory_order_acquire);
-                    const auto at = described.signal->nanos.load(std::memory_order_relaxed);
-                    const auto* signaler = by != nullptr ? find(threads, by) : nullptr;
-                    if (at == 0) out += "; never signaled";
-                    else if (by == nullptr) append(out, "; last signaled by a host thread %.1f ms ago", millisecondsSince(now, at));
-                    else if (signaler != nullptr) append(out, "; last signaled by thread %lld '%s' %.1f ms ago", static_cast<long long>(signaler->tid), signaler->name.c_str(), millisecondsSince(now, at));
-                    else append(out, "; last signaled %.1f ms ago by a thread that has ended", millisecondsSince(now, at));
-                }
+        line.Add("[guest waits] thread %lld '%s': ", static_cast<long long>(thread.tid), thread.name);
+        if (note.api == nullptr) describeRunning(line, thread, now);
+        else describeWait(line, threads, note, now);
+        line.Write();
+        if (thread.returnCount != 0) {
+            line.Add("[guest waits]   return addresses on its stack, innermost first: ");
+            for (std::size_t index = 0; index < thread.returnCount; ++index) {
+                if (index != 0) line.Add(", ");
+                line.AddPlace(thread.returns[index]);
             }
-            append(out, "; called from %s\n", place(note.caller).c_str());
+            line.Write();
         }
-        std::string calls;
+        bool calls = false;
         for (std::size_t index = 0; index < RecentCalls; ++index) {
             if (note.calls[index] == nullptr) continue;
-            append(calls, "%s%s %.1f ms ago", calls.empty() ? "" : ", ", note.calls[index], millisecondsSince(now, note.callNanos[index]));
+            line.Add("%s%s ", calls ? ", " : "[guest waits]   recent driver calls, oldest first: ", note.calls[index]);
+            line.AddMilliseconds(now, note.callNanos[index]);
+            line.Add(" ago");
+            calls = true;
         }
-        if (!calls.empty()) append(out, "[guest waits]   recent driver calls, oldest first: %s\n", calls.c_str());
+        if (calls) line.Write();
     }
+    reporting.store(false, std::memory_order_release);
+}
+
+std::string Report(const char* reason) {
+    std::string out;
+    Report(reason, appendString, &out);
     return out;
 }
 
@@ -210,12 +329,5 @@ extern "C" void LibkernelNoteGuestCall_nid_no_patch(const char* api) noexcept {
 }
 
 extern "C" void LibkernelReportGuestWaits_nid_no_patch(const char* reason) noexcept {
-    try {
-        const auto text = WaitNotes::Report(reason);
-        std::fwrite(text.data(), 1, text.size(), stderr);
-        std::fflush(stderr);
-    } catch (...) {
-        static constexpr char failed[] = "[guest waits] report failed\n";
-        std::fwrite(failed, 1, sizeof(failed) - 1, stderr);
-    }
+    WaitNotes::Report(reason, WaitNotes::writeStderr, nullptr);
 }

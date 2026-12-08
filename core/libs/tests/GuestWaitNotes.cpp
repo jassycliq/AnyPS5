@@ -17,7 +17,10 @@ static constexpr std::uint32_t EVF_WAITMODE_OR = 0x02;
 struct Shared {
     PthreadMutex mutex = nullptr;
     KernelEventFlag flag = nullptr;
+    PthreadSem sem = nullptr;
     std::atomic<bool> locked{false};
+    std::atomic<bool> spinning{false};
+    std::atomic<bool> stop{false};
 };
 
 static void Require(bool value, const char* what, const std::string& report = {}) {
@@ -45,6 +48,20 @@ static void* APS5_VABI Submit(void* arg) {
     return nullptr;
 }
 
+static void* APS5_VABI Flip(void* arg) {
+    auto& shared = *static_cast<Shared*>(arg);
+    Require(scePthreadSemWait(&shared.sem) == SCE_OK, "flip wait");
+    return nullptr;
+}
+
+static void* APS5_VABI Spin(void* arg) {
+    auto& shared = *static_cast<Shared*>(arg);
+    shared.spinning.store(true);
+    while (!shared.stop.load(std::memory_order_relaxed)) {
+    }
+    return nullptr;
+}
+
 static bool Contains(const std::string& text, const char* part) {
     return text.find(part) != std::string::npos;
 }
@@ -54,7 +71,7 @@ static std::string ReportWhenBlocked() {
     std::string report;
     for (;;) {
         report = WaitNotes::Report("test");
-        if (Contains(report, "'render': in sceKernelWaitEventFlag") && Contains(report, "'submit': in scePthreadMutexLock")) return report;
+        if (Contains(report, "'render': in sceKernelWaitEventFlag") && Contains(report, "'submit': in scePthreadMutexLock") && Contains(report, "'flip': in scePthreadSemWait")) return report;
         Require(std::chrono::steady_clock::now() < deadline, "both threads were not noted as blocked", report);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -64,11 +81,17 @@ int main() {
     Shared shared;
     Require(scePthreadMutexInit(&shared.mutex, nullptr, "submit lock") == SCE_OK, "mutex init");
     Require(sceKernelCreateEventFlag(&shared.flag, "frame ready", EVF_ATTR_FIFO_MULTI, 0, nullptr) == SCE_OK, "flag create");
+    Require(scePthreadSemInit(&shared.sem, 0, 0, "flip sem") == SCE_OK, "sem init");
     Pthread render = nullptr;
     Pthread submit = nullptr;
+    Pthread flip = nullptr;
+    Pthread spin = nullptr;
     Require(scePthreadCreate(&render, nullptr, Render, &shared, "render") == SCE_OK, "render create");
     while (!shared.locked.load()) std::this_thread::yield();
     Require(scePthreadCreate(&submit, nullptr, Submit, &shared, "submit") == SCE_OK, "submit create");
+    Require(scePthreadCreate(&flip, nullptr, Flip, &shared, "flip") == SCE_OK, "flip create");
+    Require(scePthreadCreate(&spin, nullptr, Spin, &shared, "spin") == SCE_OK, "spin create");
+    while (!shared.spinning.load()) std::this_thread::yield();
 
     auto report = ReportWhenBlocked();
     Require(Contains(report, "[guest waits] test: "), "report header", report);
@@ -78,17 +101,27 @@ int main() {
     Require(Contains(report, "'render'; called from "), "owner named", report);
     Require(Contains(report, "recent driver calls, oldest first: sceAgcDriverSubmitDcb "), "driver calls", report);
     Require(Contains(report, ", sceVideoOutSubmitFlip "), "driver call order", report);
+    Require(Contains(report, ": POSIX semaphore count 0, 1 waiter(s); never signaled"), "semaphore described", report);
+    Require(Contains(report, "'spin': in no noted wait"), "running thread", report);
+#ifdef _WIN32
+    Require(Contains(report, "'spin': in no noted wait; sampled at "), "running thread sampled", report);
+#endif
 
     Require(sceKernelSetEventFlag(shared.flag, 0x1) == SCE_OK, "set unrelated bit");
     report = ReportWhenBlocked();
     Require(Contains(report, "holds 0x1 (wanted bits in parentheses), 1 waiter(s); last signaled by a host thread "), "host signal noted", report);
 
     Require(sceKernelSetEventFlag(shared.flag, 0x4) == SCE_OK, "set wanted bit");
+    Require(scePthreadSemPost(&shared.sem) == SCE_OK, "sem post");
+    shared.stop.store(true);
+    Require(scePthreadJoin(flip, nullptr) == SCE_OK, "flip join");
+    Require(scePthreadJoin(spin, nullptr) == SCE_OK, "spin join");
     Require(scePthreadJoin(render, nullptr) == SCE_OK, "render join");
     Require(scePthreadJoin(submit, nullptr) == SCE_OK, "submit join");
     report = WaitNotes::Report("after");
     Require(!Contains(report, "'render'"), "ended threads are not listed", report);
     Require(sceKernelDeleteEventFlag(shared.flag) == SCE_OK, "flag delete");
     Require(scePthreadMutexDestroy(&shared.mutex) == SCE_OK, "mutex destroy");
+    Require(scePthreadSemDestroy(&shared.sem) == SCE_OK, "sem destroy");
     return 0;
 }

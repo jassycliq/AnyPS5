@@ -231,7 +231,8 @@ struct LiveGuestThreadName {
 };
 std::vector<LiveGuestThreadName> LiveGuestThreadNames();
 WaitNotes::Note* CurrentGuestWaitNote() noexcept;
-std::vector<WaitNotes::ThreadView> SnapshotGuestWaitNotes(bool& complete);
+std::size_t SnapshotGuestWaitNotes(std::span<WaitNotes::ThreadView> out, bool& complete) noexcept;
+void PrepareGuestWaitNotes() noexcept;
 bool GetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask& mask);
 bool GetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int& policy, int& priority);
 bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int priority);

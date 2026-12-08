@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <thread>
 
@@ -24,6 +25,10 @@ struct Described {
 using Describe = void (*)(const void* object, Described& out);
 
 constexpr std::size_t RecentCalls = 8;
+constexpr std::size_t NameWords = 4;
+constexpr std::size_t PcSamples = 8;
+constexpr std::size_t StackReturns = 10;
+constexpr std::size_t MaxThreads = 512;
 
 struct Note {
     std::atomic<const char*> api{nullptr};
@@ -38,6 +43,7 @@ struct Note {
     std::array<std::atomic<const char*>, RecentCalls> calls{};
     std::array<std::atomic<std::uint64_t>, RecentCalls> callNanos{};
     std::atomic<std::uint32_t> nextCall{0};
+    std::array<std::atomic<std::uint64_t>, NameWords> name{};
 };
 
 struct NoteView {
@@ -56,11 +62,17 @@ struct NoteView {
 
 struct ThreadView {
     std::int64_t tid = 0;
-    std::string name;
+    char name[NameWords * sizeof(std::uint64_t) + 1] = "";
     std::thread::id threadId{};
     const Note* address = nullptr;
     NoteView note;
+    std::array<std::uintptr_t, PcSamples> pcs{};
+    std::size_t pcCount = 0;
+    std::array<std::uintptr_t, StackReturns> returns{};
+    std::size_t returnCount = 0;
 };
+
+using Sink = void (*)(const char* text, std::size_t length, void* context);
 
 class Scope {
 public:
@@ -75,7 +87,10 @@ private:
 };
 
 NoteView Read(const Note& note) noexcept;
+void Name(Note& note, const char* name, std::size_t length) noexcept;
+void ReadName(const Note& note, char* out, std::size_t capacity) noexcept;
 void Signal(LastSignal& signal) noexcept;
+void Report(const char* reason, Sink sink, void* context) noexcept;
 std::string Report(const char* reason);
 
 }

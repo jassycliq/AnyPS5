@@ -7,6 +7,7 @@
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <cstdio>
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -115,7 +116,18 @@ const bool g_observerRegistered = [] {
     return true;
 }();
 
-int Wait(std::intptr_t id, bool once, const KernelTimespec* abstime) {
+void describeKsem(const void* object, WaitNotes::Described& out) {
+    auto* ksem = const_cast<Ksem*>(static_cast<const Ksem*>(object));
+    out.signal = &ksem->available.lastSignal;
+    std::unique_lock lock(ksem->lock, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        std::snprintf(out.text, sizeof(out.text), "ksem (its state was locked)");
+        return;
+    }
+    std::snprintf(out.text, sizeof(out.text), "ksem count %u, %u waiter(s)", ksem->count, ksem->waiters);
+}
+
+int Wait(std::intptr_t id, bool once, const KernelTimespec* abstime, const void* caller) {
     const auto ksem = Find(id);
     if (!ksem) return Fail(GuestEinval);
     std::unique_lock lock(ksem->lock);
@@ -124,6 +136,7 @@ int Wait(std::intptr_t id, bool once, const KernelTimespec* abstime) {
     if (ksem->count == 0) {
         if (once) return Fail(GuestEagain);
         ++ksem->waiters;
+        WaitNotes::Scope note(abstime == nullptr ? "ksem_wait" : "ksem_timedwait", ksem.get(), describeKsem, caller);
         bool ready = true;
         if (abstime == nullptr) {
             ksem->available.Wait(lock, [&] { return ksem->count > 0; });
@@ -242,17 +255,18 @@ int APS5_VABI ksem_post_nid_postfix(std::intptr_t id) {
     if (ksem->dead.load()) return Fail(GuestEinval);
     if (ksem->count == SemValueMax) return Fail(GuestEoverflow);
     ++ksem->count;
+    WaitNotes::Signal(ksem->available.lastSignal);
     ksem->available.NotifyOne();
     ksem->changed = Timestamp();
     return 0;
 }
 
 int APS5_VABI ksem_wait_nid_postfix(std::intptr_t id) {
-    return Wait(id, false, nullptr);
+    return Wait(id, false, nullptr, __builtin_return_address(0));
 }
 
 int APS5_VABI ksem_trywait_nid_postfix(std::intptr_t id) {
-    return Wait(id, true, nullptr);
+    return Wait(id, true, nullptr, __builtin_return_address(0));
 }
 
 int APS5_VABI ksem_timedwait_nid_postfix(std::intptr_t id, const KernelTimespec* abstime) {
@@ -261,7 +275,7 @@ int APS5_VABI ksem_timedwait_nid_postfix(std::intptr_t id, const KernelTimespec*
         if (!GuestCopyIn_nid_no_patch(&deadline, abstime, sizeof(deadline))) return Fail(GuestEfault);
         if (deadline.tv_nsec < 0 || deadline.tv_nsec >= 1000000000) return Fail(GuestEinval);
     }
-    return Wait(id, false, abstime != nullptr ? &deadline : nullptr);
+    return Wait(id, false, abstime != nullptr ? &deadline : nullptr, __builtin_return_address(0));
 }
 
 int APS5_VABI ksem_getvalue_nid_postfix(std::intptr_t id, int* value) {

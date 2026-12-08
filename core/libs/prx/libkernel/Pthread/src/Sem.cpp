@@ -4,6 +4,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <optional>
+#include <cstdio>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -116,6 +118,17 @@ int APS5_VABI scePthreadSemDestroy(PthreadSem* sem) {
     return 0;
 }
 
+static void describePthreadSem(const void* object, WaitNotes::Described& out) {
+    auto* sem = const_cast<PthreadSemPrivate*>(static_cast<const PthreadSemPrivate*>(object));
+    out.signal = &sem->_cv.lastSignal;
+    std::unique_lock lock(sem->_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        std::snprintf(out.text, sizeof(out.text), "POSIX semaphore (its state was locked)");
+        return;
+    }
+    std::snprintf(out.text, sizeof(out.text), "POSIX semaphore count %d, %d waiter(s)", sem->_count, sem->_waiters);
+}
+
 int APS5_VABI scePthreadSemPost(PthreadSem* sem) {
     const auto owner = resolveSem(sem);
     std::lock_guard lock(owner->_mutex);
@@ -124,6 +137,7 @@ int APS5_VABI scePthreadSemPost(PthreadSem* sem) {
     if (owner->_count == sceSemValueMax)
         return SCE_KERNEL_ERROR_EOVERFLOW;
     ++owner->_count;
+    WaitNotes::Signal(owner->_cv.lastSignal);
     owner->_cv.NotifyOne();
     return 0;
 }
@@ -141,6 +155,8 @@ int APS5_VABI scePthreadSemWait(PthreadSem* sem) {
     void* const cleanupMark = ThreadCancel::CleanupMark();
     __pthread_cleanup_push_imp_nid_postfix(CleanupSemaphoreWait, &cleanupContext, &cleanup);
     try {
+        std::optional<WaitNotes::Scope> note;
+        if (current->_count <= 0) note.emplace("scePthreadSemWait", current, describePthreadSem, __builtin_return_address(0));
         ThreadCancel::WaitUntil(current->_cv, lock, std::nullopt, [&] { return current->_count > 0 || current->_destroyed; });
         if (current->_destroyed) {
             finishSemaphoreWait(current, cleanupContext, cleanupMark);
@@ -185,6 +201,8 @@ int APS5_VABI scePthreadSemTimedwait(PthreadSem* sem, KernelUseconds usec) {
     void* const cleanupMark = ThreadCancel::CleanupMark();
     __pthread_cleanup_push_imp_nid_postfix(CleanupSemaphoreWait, &cleanupContext, &cleanup);
     try {
+        std::optional<WaitNotes::Scope> note;
+        if (current->_count <= 0) note.emplace("scePthreadSemTimedwait", current, describePthreadSem, __builtin_return_address(0));
         const auto acquired = ThreadCancel::WaitUntil(current->_cv, lock, TimedWait::DeadlineNanos(usec), [&] { return current->_count > 0 || current->_destroyed; });
         if (current->_destroyed) {
             finishSemaphoreWait(current, cleanupContext, cleanupMark);

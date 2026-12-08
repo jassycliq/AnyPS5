@@ -1072,12 +1072,10 @@ void PageStates::initialize() {
         bool arenaCached = arena.allocate();
         bool imageCached = false;
 #ifdef _WIN32
-        if (std::getenv("APS5_NO_MAPPER_PAGE_CACHE") == nullptr) {
-            int mapperError = 0;
-            GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapper.base, &mapper.size, &mapperError);
-            if (mapper.base == 0) mapper.size = 0;
-            arenaCached = mapper.allocate() || arenaCached;
-        }
+        int mapperError = 0;
+        GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapper.base, &mapper.size, &mapperError);
+        if (mapper.base == 0) mapper.size = 0;
+        arenaCached = mapper.allocate() || arenaCached;
         // The image extent is the run of regions sharing the module's allocation base, as the registry
         // walks it when it registers the main image.
         static const bool noImageCache = std::getenv("APS5_NO_IMAGE_PAGE_CACHE") != nullptr;
@@ -1708,17 +1706,15 @@ struct WriteTracker {
         if (!watched) return;
         const bool summarize = std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr;
         std::uint64_t limit = base + size;
-        if (std::getenv("APS5_NO_MAPPER_WRITE_WATCH") == nullptr) {
-            int mapperError = 0;
-            GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapperBase, &mapperSize, &mapperError);
-            if (mapperBase == 0 || mapperSize == 0 || mapperBase % WriteBlockBytes != 0 || mapperSize % WriteBlockBytes != 0 || mapperBase < base + size) {
-                mapperBase = 0;
-                mapperSize = 0;
-            }
-            if (mapperSize != 0) {
-                mapperCoverage.Initialize(mapperBase, mapperSize, summarize);
-                limit = mapperBase + mapperSize;
-            }
+        int mapperError = 0;
+        GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapperBase, &mapperSize, &mapperError);
+        if (mapperBase == 0 || mapperSize == 0 || mapperBase % WriteBlockBytes != 0 || mapperSize % WriteBlockBytes != 0 || mapperBase < base + size) {
+            mapperBase = 0;
+            mapperSize = 0;
+        }
+        if (mapperSize != 0) {
+            mapperCoverage.Initialize(mapperBase, mapperSize, summarize);
+            limit = mapperBase + mapperSize;
         }
         leaves.resize((limit / WriteBlockBytes + LeafBlocks) / LeafBlocks);
         coverage.Initialize(base, size, summarize);

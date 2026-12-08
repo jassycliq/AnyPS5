@@ -66,6 +66,54 @@
 namespace GuestWriteWatch {
 namespace {
 
+#if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
+template <typename TTrap, typename TThread, typename TBypassed>
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ClosedReaderRuns(const std::vector<TTrap>& traps, std::uintptr_t first, std::uintptr_t last, std::uintptr_t pageBytes, TThread self, TBypassed bypassed) {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+    const auto overlaps = [&](const TTrap& trap) { return trap.first < last && first < trap.last; };
+    auto low = last;
+    auto high = first;
+    for (const auto& trap : traps) {
+        if (!overlaps(trap)) continue;
+        low = std::min(low, std::max(first, trap.first));
+        high = std::max(high, std::min(last, trap.last));
+    }
+    if (low >= high) return runs;
+    const bool any = bypassed();
+    const auto pages = static_cast<std::size_t>((high - low) / pageBytes);
+    std::vector<std::uint8_t> allowed(pages, any ? 1 : 0);
+    if (!any) {
+        for (const auto& trap : traps) {
+            if (trap.owner != self || !overlaps(trap)) continue;
+            for (auto page = std::max(low, trap.first); page < std::min(high, trap.last); page += pageBytes) allowed[static_cast<std::size_t>((page - low) / pageBytes)] = 1;
+        }
+    }
+    std::vector<std::uint8_t> shut(pages, 0);
+    for (const auto& trap : traps) {
+        if (!overlaps(trap)) continue;
+        for (auto page = std::max(low, trap.first); page < std::min(high, trap.last); page += pageBytes) {
+            const auto at = static_cast<std::size_t>((page - low) / pageBytes);
+            if (allowed[at] != 0 && trap.open[static_cast<std::size_t>((page - trap.first) / pageBytes)] == 0) shut[at] = 1;
+        }
+    }
+    for (std::size_t at = 0; at < pages; ++at) {
+        if (shut[at] == 0) continue;
+        const auto page = low + at * pageBytes;
+        if (!runs.empty() && runs.back().second == page) runs.back().second = page + pageBytes;
+        else runs.emplace_back(page, page + pageBytes);
+    }
+    return runs;
+}
+
+template <typename TTrap>
+void MarkReaderOpen(std::vector<TTrap>& traps, std::uintptr_t first, std::uintptr_t last, std::uintptr_t pageBytes) {
+    for (auto& trap : traps) {
+        if (trap.last <= first || last <= trap.first) continue;
+        for (auto page = std::max(first, trap.first); page < std::min(last, trap.last); page += pageBytes) trap.open[static_cast<std::size_t>((page - trap.first) / pageBytes)] = 1;
+    }
+}
+#endif
+
 #if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
 constexpr std::uintptr_t PageBytes = 4096;
 
@@ -668,6 +716,7 @@ public:
                 for (auto& trap : _traps)
                     if (trap.first <= page && page < trap.last) trap.open[(page - trap.first) / PageBytes] = 1;
                 ++_generation;
+                _faultOpened.fetch_add(1, std::memory_order_relaxed);
                 return ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0;
             }
         }
@@ -729,6 +778,32 @@ public:
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < last && first < trap.last; })) return false;
         _hostWrites.emplace_back(first, last);
         return true;
+    }
+
+    std::size_t OpenForReader(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin || !_trapping.load(std::memory_order_acquire)) return 0;
+        const auto self = CurrentThread();
+        std::size_t opened = 0;
+        {
+            const std::lock_guard lock(_lock);
+            const auto runs = ClosedReaderRuns(_traps, pageStart(begin), pageEnd(end), PageBytes, self, [&] {
+                const auto bypass = _bypass.load(std::memory_order_acquire);
+                return self == _resolverThread.load(std::memory_order_acquire) || (bypass != nullptr && bypass());
+            });
+            for (const auto& [first, last] : runs) {
+                if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_READ | PROT_WRITE) != 0) continue;
+                MarkReaderOpen(_traps, first, last, PageBytes);
+                opened += static_cast<std::size_t>((last - first) / PageBytes);
+            }
+            if (opened != 0) ++_generation;
+        }
+        _spanOpened.fetch_add(opened, std::memory_order_relaxed);
+        return opened;
+    }
+
+    void Opens(std::uint64_t* faultOpened, std::uint64_t* spanOpened) const {
+        if (faultOpened != nullptr) *faultOpened = _faultOpened.load(std::memory_order_relaxed);
+        if (spanOpened != nullptr) *spanOpened = _spanOpened.load(std::memory_order_relaxed);
     }
 
 private:
@@ -1076,6 +1151,8 @@ private:
     std::uint64_t _generation = 0;
     std::uint64_t _batches = 0;
     std::atomic<bool> _trapping{false};
+    std::atomic<std::uint64_t> _faultOpened{0};
+    std::atomic<std::uint64_t> _spanOpened{0};
     std::atomic<void (*)(std::uintptr_t, std::uintptr_t)> _resolver{nullptr};
     std::atomic<bool (*)()> _bypass{nullptr};
     std::once_flag _started;
@@ -1982,6 +2059,7 @@ public:
                 for (auto& trap : _traps)
                     if (trap.first <= page && page < trap.last) trap.open[(page - trap.first) / PageBytes] = 1;
                 ++_generation;
+                _faultOpened.fetch_add(1, std::memory_order_relaxed);
                 return protect(page, page + PageBytes, PAGE_READWRITE);
             }
         }
@@ -2031,6 +2109,32 @@ public:
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < last && first < trap.last; })) return false;
         _hostWrites.emplace_back(first, last);
         return true;
+    }
+
+    std::size_t OpenForReader(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin || !_trapping.load(std::memory_order_acquire)) return 0;
+        const auto self = GetCurrentThreadId();
+        std::size_t opened = 0;
+        {
+            const std::lock_guard lock(_lock);
+            const auto runs = ClosedReaderRuns(_traps, pageStart(begin), pageEnd(end), PageBytes, self, [&] {
+                const auto bypass = _bypass.load(std::memory_order_acquire);
+                return self == _resolverThread.load(std::memory_order_acquire) || (bypass != nullptr && bypass());
+            });
+            for (const auto& [first, last] : runs) {
+                if (!protect(first, last, PAGE_READWRITE)) continue;
+                MarkReaderOpen(_traps, first, last, PageBytes);
+                opened += static_cast<std::size_t>((last - first) / PageBytes);
+            }
+            if (opened != 0) ++_generation;
+        }
+        _spanOpened.fetch_add(opened, std::memory_order_relaxed);
+        return opened;
+    }
+
+    void Opens(std::uint64_t* faultOpened, std::uint64_t* spanOpened) const {
+        if (faultOpened != nullptr) *faultOpened = _faultOpened.load(std::memory_order_relaxed);
+        if (spanOpened != nullptr) *spanOpened = _spanOpened.load(std::memory_order_relaxed);
     }
 
 private:
@@ -2263,6 +2367,8 @@ private:
     std::uint64_t _generation = 0;
     std::uint64_t _batches = 0;
     std::atomic<bool> _trapping{false};
+    std::atomic<std::uint64_t> _faultOpened{0};
+    std::atomic<std::uint64_t> _spanOpened{0};
     std::atomic<void (*)(std::uintptr_t, std::uintptr_t)> _resolver{nullptr};
     std::atomic<bool (*)()> _bypass{nullptr};
     std::once_flag _started;
@@ -2805,6 +2911,25 @@ void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
+#endif
+}
+
+std::size_t GuestWriteWatchOpenTrappedReads_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
+    return bytes != 0 && address + bytes > address ? ReadTraps::Get().OpenForReader(address, address + bytes) : 0;
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return 0;
+#endif
+}
+
+void GuestWriteWatchReadTrapOpens_nid_postfix(std::uint64_t* faultOpened, std::uint64_t* spanOpened) {
+#if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
+    ReadTraps::Get().Opens(faultOpened, spanOpened);
+#else
+    if (faultOpened != nullptr) *faultOpened = 0;
+    if (spanOpened != nullptr) *spanOpened = 0;
 #endif
 }
 

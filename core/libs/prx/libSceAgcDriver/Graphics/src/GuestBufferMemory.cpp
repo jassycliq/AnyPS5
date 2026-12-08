@@ -30,8 +30,10 @@
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <fcntl.h>
+#include <sys/resource.h>
 #ifdef __APPLE__
 struct udmabuf_create {
     std::uint32_t memfd;
@@ -9867,6 +9869,27 @@ std::uint64_t nanosecondsSince(std::chrono::steady_clock::time_point start) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
 }
 
+std::uint64_t processPageFaults() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) ? counters.PageFaultCount : 0;
+#else
+    rusage usage{};
+    return getrusage(RUSAGE_SELF, &usage) == 0 ? static_cast<std::uint64_t>(usage.ru_minflt + usage.ru_majflt) : 0;
+#endif
+}
+
+struct BigReadMark {
+    BigReadMark() {
+        GuestWriteWatch::GuestWriteWatchReadTrapOpens_nid_postfix(&faultOpened, &spanOpened);
+    }
+
+    std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
+    std::uint64_t pageFaults = processPageFaults();
+    std::uint64_t faultOpened = 0;
+    std::uint64_t spanOpened = 0;
+};
+
 class PhaseClock {
 public:
     PhaseClock(bool on, std::chrono::steady_clock::time_point start) : on(on), last(start) {}
@@ -10957,18 +10980,30 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     }
     // A buffer made by UploadPrepare for a GPU copy that fell back here (its import went) is kept.
     const bool shared = region.buffer == nullptr && !region.hostBacked && !region.writable && !region.sparse && region.bufferEnd == 0 && region.snapshot.size() == bytes;
+    std::uint64_t bigCopy = 0;
+    std::optional<BigReadMark> bigRead;
+    std::optional<BigReadMark> bigTouched;
+    std::chrono::steady_clock::time_point bigAllocated{};
     if (shared) region.buffer = snapshotCopy(context, region.begin, region.snapshot, usage);
     else if (region.buffer == nullptr) {
         if (allocated >= (std::uint64_t{1} << 30)) {
             static std::atomic<std::uint64_t> bigCopies{0};
             const auto count = bigCopies.fetch_add(1, std::memory_order_relaxed) + 1;
             if (count <= 32 || (count & (count - 1)) == 0) {
+                bigCopy = count;
+                bigRead.emplace();
                 std::uint64_t backedBytes = 0;
                 for (const auto& [first, last] : region.backed) backedBytes += last - first;
                 std::fprintf(stderr, "[bigcopy] #%llu copy of 0x%llx+0x%llx (%llu MiB) region 0x%llx+0x%llx sparse=%d written=%d writable=%d hostBacked=%d addressable=%d inImport=%d backed=%llu MiB pieces=%zu\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(allocated), static_cast<unsigned long long>(allocated >> 20), static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(bytes), region.sparse ? 1 : 0, written ? 1 : 0, region.writable ? 1 : 0, region.hostBacked ? 1 : 0, addressable ? 1 : 0, inImport ? 1 : 0, static_cast<unsigned long long>(backedBytes >> 20), region.backed.size());
             }
         }
         region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage);
+        if (bigRead) {
+            bigAllocated = std::chrono::steady_clock::now();
+            const auto target = region.buffer->Bytes();
+            for (std::size_t at = 0; at < target.size(); at += 4096) target[at] = std::byte{0};
+            bigTouched.emplace();
+        }
     }
     const auto readStart = std::chrono::steady_clock::now();
     if (profile) allocateUs.fetch_add(microsecondsSince(allocateStart), std::memory_order_relaxed);
@@ -11000,6 +11035,11 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     else {
         if (!shared) std::memcpy(region.buffer->Bytes().data(), region.snapshot.data(), region.snapshot.size());
         readBytes += region.snapshot.size();
+    }
+    if (bigTouched) {
+        const BigReadMark after;
+        const auto ms = [](std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+        std::fprintf(stderr, "[bigcopy] #%llu allocated in %.0f ms, its pages touched in %.0f ms (%llu page faults), read %llu MiB in %.0f ms (%llu page faults): %llu read-trapped pages opened in one pass, %llu opened one fault at a time\n", static_cast<unsigned long long>(bigCopy), ms(bigRead->at, bigAllocated), ms(bigAllocated, bigTouched->at), static_cast<unsigned long long>(bigTouched->pageFaults - bigRead->pageFaults), static_cast<unsigned long long>(readBytes >> 20), ms(readStart, after.at), static_cast<unsigned long long>(after.pageFaults - bigTouched->pageFaults), static_cast<unsigned long long>(after.spanOpened - bigTouched->spanOpened), static_cast<unsigned long long>(after.faultOpened - bigTouched->faultOpened));
     }
     if (sparseSpans) insertUploaded(context, region.begin, region.backed, allocated, usage, region.buffer, 0, std::move(sparseSpans));
     region.snapshot.clear();

@@ -286,6 +286,39 @@ void CheckBypassOnly() {
     Require(Protection(region.base + Page) == PAGE_READWRITE, "a resolved trap did not give back the page a bypass left trapped");
 }
 
+void CheckSpan() {
+    GuestWriteWatchSetReadTrapBypass_nid_postfix(+[] { return bypassing; });
+    Region region(Block);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(1), 2 * Page), "a read-write range was not trapped");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(4), Page), "a read-write page was not trapped");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(6), Page), "a read-write page was not trapped");
+    Require(GuestWriteWatchOpenTrappedReads_nid_postfix(region.Address(), 6 * Page) == 0, "a thread that may not bypass the traps opened trapped pages");
+    Require(Protection(region.base + Page) == PAGE_NOACCESS && resolved.load() == 0, "a refused span open changed a trapped page");
+    std::uint64_t faults = 0;
+    GuestWriteWatchReadTrapOpens_nid_postfix(&faults, nullptr);
+    std::size_t opened = 0;
+    std::uint64_t sum = 0;
+    std::thread reader([&] {
+        bypassing = true;
+        opened = GuestWriteWatchOpenTrappedReads_nid_postfix(region.Address() + 5, 5 * Page - 10);
+        for (std::size_t at = 0; at < 5 * Page; at += 64) sum += static_cast<volatile std::uint8_t*>(region.base)[at];
+    });
+    reader.join();
+    std::uint64_t faultsAfter = 0;
+    GuestWriteWatchReadTrapOpens_nid_postfix(&faultsAfter, nullptr);
+    Require(opened == 3, "the span open did not open exactly its three trapped pages");
+    Require(sum == 0x11ull * (5 * Page / 64), "a read of the opened span did not see the bytes under the traps");
+    Require(faultsAfter == faults, "a read of an opened span still faulted page by page");
+    Require(resolved.load() == 0, "opening a span for a bypassing thread ran the resolver");
+    for (std::size_t page = 0; page < 6; ++page) Require(Protection(region.base + page * Page) == PAGE_READWRITE, "a page of the opened span stayed trapped");
+    Require(Protection(region.base + 6 * Page) == PAGE_NOACCESS, "the span open took a trapped page past its end");
+    Require(region.ReadFromThread(6 * Page + 1) == Stored, "a read of the page past the span did not see the resolver's store");
+    Require(resolved.load() == 1, "the trap past the span was not resolved exactly once");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(1), 2 * Page);
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(4), Page);
+    Require(Protection(region.base + Page) == PAGE_READWRITE && resolved.load() == 1, "releasing opened traps changed their pages or ran the resolver");
+}
+
 std::vector<std::uintptr_t> Written(const Region& region, std::size_t pages) {
     std::vector<void*> written(pages);
     ULONG_PTR count = written.size();
@@ -420,7 +453,7 @@ void CheckThreads() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly or releasewatch");
+        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch or span");
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
@@ -455,6 +488,7 @@ int main(int argc, char** argv) {
         else if (mode == "untrapped") CheckUntrapped();
         else if (mode == "store") CheckStore();
         else if (mode == "bypassonly") CheckBypassOnly();
+        else if (mode == "span") CheckSpan();
         else if (mode == "releasewatch") CheckReleaseWatch();
         else throw std::runtime_error("unknown mode");
         return 0;

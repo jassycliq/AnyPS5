@@ -713,7 +713,13 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 if (records.countIndirect && finisher.PendingOverlaps(records.countAddress, records.countAddress + 4)) return false;
             }
             if (Graphics::IndirectRecordsPending(context, records.arguments, argumentBytes)) return false;
-            return !records.countIndirect || !Graphics::IndirectRecordsPending(context, records.countAddress, 4);
+            if (records.countIndirect && Graphics::IndirectRecordsPending(context, records.countAddress, 4)) return false;
+            const bool argumentsWritten = Graphics::Recorder::SnapshotWriteOverlaps(records.arguments, argumentBytes);
+            const bool countWritten = records.countIndirect && Graphics::Recorder::SnapshotWriteOverlaps(records.countAddress, 4);
+            if (!argumentsWritten && !countWritten) return true;
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::DrawRecords);
+            std::lock_guard gpuLock(GuestMemory::GpuMutex());
+            return (!argumentsWritten || localDevice->RecordedWritesSettled(records.arguments, argumentBytes)) && (!countWritten || localDevice->RecordedWritesSettled(records.countAddress, 4));
         };
         const bool learned = known != cpuIndirectPrograms.end() && !known->second.classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant) && settledRecords();
         if (known != cpuIndirectPrograms.end() && (known->second.classified || learned)) {

@@ -105,12 +105,14 @@ struct Case {
     Shape shape;
     Path path;
     Producer producer;
+    bool readBefore = false;
 };
 
 constexpr Case GpuPath{"a draw whose records the GPU reads", Shape::Direct, Path::Gpu, Producer::Writer};
 constexpr Case CpuRecords{"an indexed draw with no INDEX_BUFFER_SIZE, its records read by the driver", Shape::Indexed, Path::IndexLimitUnknown, Producer::Writer};
 constexpr Case CpuCount{"an indexed multi-draw with no INDEX_BUFFER_SIZE, its count read by the driver before it decides the draw is not empty", Shape::IndexedCount, Path::IndexLimitUnknown, Producer::Writer};
 constexpr Case CpuRecordsReadOnly{"an indexed draw with no INDEX_BUFFER_SIZE behind a dispatch that only reads through addresses", Shape::Indexed, Path::IndexLimitUnknown, Producer::Reader};
+constexpr Case GpuPathAfterCpuRead{"a draw whose records the driver read on the CPU last time, behind a producer still writing them", Shape::Direct, Path::Gpu, Producer::Writer, true};
 constexpr Case DisabledRecords{"a draw whose records are read on the CPU with APS5_NO_GPU_INDIRECT_DRAW", Shape::Direct, Path::Disabled, Producer::Writer};
 
 std::byte* AllocateWatched(std::size_t bytes) {
@@ -278,8 +280,19 @@ void PrimeCpuPath(const Case& test) {
     Require(taken == 1 && WrittenPixels() == Width * Height, std::string(test.name) + ": the indexed draw that marks its vertex program as read by the driver did not draw through the " + AgcDriver::Graphics::IndirectDrawPathName(test.path) + " path");
 }
 
+void PrimeSettledRead(const Case& test) {
+    ResetPool(true);
+    std::memset(ColorMemory, 0, ColorBytes);
+    const auto paths = AgcDriver::Graphics::IndirectDrawCounts();
+    Submit(test, Shape::Direct, false);
+    const auto after = AgcDriver::Graphics::IndirectDrawCounts();
+    const auto read = after[static_cast<std::size_t>(Path::Settled)] - paths[static_cast<std::size_t>(Path::Settled)] + after[static_cast<std::size_t>(Path::NotImported)] - paths[static_cast<std::size_t>(Path::NotImported)];
+    Require(read == 1 && WrittenPixels() == Width * Height, std::string(test.name) + ": the draw that marks its vertex program as read on the CPU did not read its settled records there");
+}
+
 std::string Run(const Case& test) {
     if (test.shape == Shape::IndexedCount) PrimeCpuPath(test);
+    if (test.readBefore) PrimeSettledRead(test);
     const bool reader = test.producer == Producer::Reader;
     ResetPool(test.shape == Shape::IndexedCount || reader);
     std::memset(ColorMemory, 0, ColorBytes);
@@ -331,7 +344,7 @@ int main(int argc, char** argv) {
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
         for (std::size_t i = 0; i < Vertices.size(); ++i) Vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {-1.0f, -1.0f, -1.0f, 0.0f}};
-        const std::vector<Case> cases = disabled ? std::vector<Case>{DisabledRecords} : std::vector<Case>{GpuPath, CpuRecords, CpuCount, CpuRecordsReadOnly};
+        const std::vector<Case> cases = disabled ? std::vector<Case>{DisabledRecords} : std::vector<Case>{GpuPath, CpuRecords, CpuCount, CpuRecordsReadOnly, GpuPathAfterCpuRead};
         std::size_t failed = 0;
         for (const auto& test : cases) {
             const auto failure = Run(test);

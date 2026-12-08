@@ -3511,7 +3511,10 @@ void promoteGrowth(const Context& context, HostImports& state, const GuestAlloca
             state.growth.erase(found);
             continue;
         }
-        if (const auto refused = state.refusals.find({begin, end - begin}); found->second.blocked == GrowthBlock::Failed && refused != state.refusals.end()) found->second = GrowthRun{end, GrowthBlock::Budget, refused->second.budget, refused->second.pinnedBytes};
+        if (const auto refused = state.refusals.find({begin, end - begin}); found->second.blocked == GrowthBlock::Failed && refused != state.refusals.end()) {
+            restampRefusal(state, refused->second, budget);
+            found->second = GrowthRun{end, GrowthBlock::Budget, refused->second.budget, refused->second.pinnedBytes};
+        }
     }
     resetGrowthFloor(state);
     state.growthDue = false;

@@ -523,6 +523,28 @@ void ReleaseWithoutRoomKeepsTheSpace() {
     ClearHostImports(context.device);
 }
 
+void RefusalFromALowerLineRebuildsOnce() {
+    constexpr std::uint64_t budget = 3 * RangeBytes;
+    const RestoreBudget restore;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heaps[3];
+    SetHostImportBudget(budget);
+    const auto promoted = [&](Heap& heap) { return ExistingHostImportFor(context, heap.Address(), 2 * RangeBytes) != nullptr; };
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (auto& heap : heaps) Expect(HostImportFor(context, heap.Address(), 4096) != nullptr, "a first range was not imported");
+    heaps[0].Grow();
+    PromoteThroughBuild(context);
+    Expect(!promoted(heaps[0]), "a grown run past the budget was imported");
+    SetHostImportBudget(budget + RangeBytes / 2);
+    const auto before = AddressSpaceCounters();
+    for (int build = 0; build < 4; ++build) PromoteThroughBuild(context);
+    const auto after = AddressSpaceCounters();
+    Expect(!promoted(heaps[0]), "a grown run that still does not fit under the raised line was imported");
+    Expect(after.rebuiltGrowth == before.rebuiltGrowth + 1 && after.hits >= before.hits + 3, "a run refused at a lower line and still refused at the raised one rebuilt the address space on every build: " + std::to_string(after.rebuiltGrowth - before.rebuiltGrowth) + " growth rebuilds and " + std::to_string(after.hits - before.hits) + " hits in 4 builds");
+    ClearHostImports(context.device);
+}
+
 void RepeatedPromotionsStayInTheBudget() {
     constexpr std::uint64_t budget = 4 * RangeBytes;
     const RestoreBudget restore;
@@ -626,6 +648,7 @@ int main() {
         RecentImportFollowsReplacement();
         PinnedBytesBoundTheBudget();
         ReleaseWithoutRoomKeepsTheSpace();
+        RefusalFromALowerLineRebuildsOnce();
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();

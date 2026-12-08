@@ -347,6 +347,8 @@ struct AddressSpaceStats {
     std::uint64_t dissolvedPartialView = 0;
     std::uint64_t dissolvedWriteOverRead = 0;
     std::uint64_t dissolvedPartialSnapshot = 0;
+    std::uint64_t releasesWithoutRoom = 0;
+    std::uint64_t rebuiltGrowthRelease = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 

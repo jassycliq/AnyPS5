@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libkernel/Pthread/include/WaitNotes.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
@@ -3483,6 +3484,37 @@ void testPredicatedIndirectBufferKeepsBusyPipeline() {
     check(std::atomic_ref<std::uint32_t>(done).load() == 1, "the predicated indirect buffer behind a busy draw pipeline did not run");
 }
 
+void testWaitDescribers() {
+    alignas(8) static std::uint32_t target = 0;
+    alignas(8) static std::uint32_t untouched = 0;
+    auto words = writeWord(target, 0x5c000002u);
+    submitWords(words);
+    AgcDriverWaitIdle_nid_postfix();
+    using AgcDriver::DriverDetail::DescribeDriverState;
+    using AgcDriver::DriverDetail::DescribeGuestAddress;
+    char text[640];
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&target));
+    check(DescribeGuestAddress(address, std::atomic_ref<std::uint32_t>(target).load(), text, sizeof(text)), "a label written by a WRITE_DATA is not described");
+    char expected[96];
+    std::snprintf(expected, sizeof(expected), "WRITE_DATA on queue 0x0 to 0x%llx+0x4, ", static_cast<unsigned long long>(address));
+    const std::string described(text);
+    check(described.starts_with("1 packet write(s) in the write history; the last, ") && described.find(expected) != std::string::npos, "the description does not name the WRITE_DATA that wrote the label");
+    check(described.find(" ms ago, wrote 0x5c000002 here; ") != std::string::npos, "the description does not give the written value and its age");
+    check(described.find("; our last label store here, queue 0x0, ") != std::string::npos && described.find(", stored 0x5c000002; memory holds it") != std::string::npos, "the description does not say the stored label reached memory");
+    check(described.find("still queued") == std::string::npos, "a stored label is described as still queued");
+    check(DescribeGuestAddress(address, 0x5c000001u, text, sizeof(text)) && std::string_view(text).find("memory does not hold it") != std::string_view::npos, "a label whose memory differs from the store is not reported");
+    check(!DescribeGuestAddress(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&untouched)), 0, text, sizeof(text)), "an address no packet or store wrote is described");
+    char tiny[24];
+    check(DescribeGuestAddress(address, 0, tiny, sizeof(tiny)) && std::strlen(tiny) == sizeof(tiny) - 1, "a short buffer is not filled and terminated");
+    DescribeDriverState(text, sizeof(text));
+    const std::string state(text);
+    check(state.starts_with("queue 0 worker ") && state.find("; 0 label(s) deferred on host threads; ") != std::string::npos, "the driver state does not count deferred labels");
+    check(state.find("; packet write history holds ") != std::string::npos && state.find("; label store history holds ") != std::string::npos, "the driver state does not give the write and store history windows");
+    CapturedStderr capture;
+    LibkernelReportGuestWaits_nid_no_patch("describer test");
+    check(capture.Text().find("[guest waits] driver: queue 0 worker ") != std::string::npos, "the guest wait report does not carry the driver state");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {
@@ -3549,6 +3581,7 @@ int main(int argc, char** argv) {
         testIndirectDraw();
         testIndexAttributesIndirect();
         testMemory();
+        testWaitDescribers();
         testTraceRegisterWrites();
         testTagMarkers();
         testUserDataWriters();

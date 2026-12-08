@@ -66,6 +66,19 @@ static bool Contains(const std::string& text, const char* part) {
     return text.find(part) != std::string::npos;
 }
 
+static bool DescribeAddress(std::uint64_t, std::uint64_t value, char* out, std::size_t capacity) noexcept {
+    std::snprintf(out, capacity, "fake label holding 0x%llx", static_cast<unsigned long long>(value));
+    return true;
+}
+
+static void DescribeState(char* out, std::size_t capacity) noexcept {
+    std::snprintf(out, capacity, "fake driver state");
+}
+
+static void OtherState(char* out, std::size_t capacity) noexcept {
+    std::snprintf(out, capacity, "other driver state");
+}
+
 static std::string ReportWhenBlocked() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     std::string report;
@@ -93,7 +106,9 @@ int main() {
     Require(scePthreadCreate(&spin, nullptr, Spin, &shared, "spin") == SCE_OK, "spin create");
     while (!shared.spinning.load()) std::this_thread::yield();
 
+    LibkernelRegisterWaitDescribers_nid_no_patch(DescribeAddress, DescribeState);
     auto report = ReportWhenBlocked();
+    Require(Contains(report, "\n[guest waits] driver: fake driver state\n"), "driver state line", report);
     Require(Contains(report, "[guest waits] test: "), "report header", report);
     Require(Contains(report, "(0x4): event flag 'frame ready' holds 0x0"), "event flag described", report);
     Require(Contains(report, "1 waiter(s); never signaled"), "unsignaled flag", report);
@@ -105,6 +120,11 @@ int main() {
     Require(Contains(report, "'spin': in no noted wait"), "running thread", report);
 #ifdef _WIN32
     Require(Contains(report, "'spin': in no noted wait; sampled at "), "running thread sampled", report);
+    Require(Contains(report, "[guest waits]   registers: rax 0x") && Contains(report, " r15 0x") && Contains(report, " rip 0x"), "running thread registers", report);
+    Require(Contains(report, "[guest waits]   8 bytes at each register that points at readable memory:") && Contains(report, " [rsp] 0x"), "memory at registers", report);
+    Require(Contains(report, "[guest waits]   [rsp] 0x") && Contains(report, ": fake label holding 0x"), "register address described", report);
+#else
+    Require(!Contains(report, "registers: "), "no registers without sampling", report);
 #endif
 
     Require(sceKernelSetEventFlag(shared.flag, 0x1) == SCE_OK, "set unrelated bit");
@@ -118,8 +138,13 @@ int main() {
     Require(scePthreadJoin(spin, nullptr) == SCE_OK, "spin join");
     Require(scePthreadJoin(render, nullptr) == SCE_OK, "render join");
     Require(scePthreadJoin(submit, nullptr) == SCE_OK, "submit join");
+    LibkernelUnregisterWaitDescribers_nid_no_patch(DescribeAddress, OtherState);
     report = WaitNotes::Report("after");
     Require(!Contains(report, "'render'"), "ended threads are not listed", report);
+    Require(Contains(report, "[guest waits] driver: fake driver state"), "another state describer cannot unregister this one", report);
+    LibkernelUnregisterWaitDescribers_nid_no_patch(DescribeAddress, DescribeState);
+    report = WaitNotes::Report("after");
+    Require(!Contains(report, "driver: "), "unregistered describers are not called", report);
     Require(sceKernelDeleteEventFlag(shared.flag) == SCE_OK, "flag delete");
     Require(scePthreadMutexDestroy(&shared.mutex) == SCE_OK, "mutex destroy");
     Require(scePthreadSemDestroy(&shared.sem) == SCE_OK, "sem destroy");

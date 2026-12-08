@@ -119,6 +119,7 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
     auto& labels = ShaderRecompiler::ThreadOwned(recording);
     labels.clear();
     labels.swap(deferred.labels);
+    deferredLabelsHeld.fetch_sub(labels.size(), std::memory_order_relaxed);
     struct Clear {
         std::vector<DeferredLabel>& labels;
         std::uint32_t queue;

@@ -963,18 +963,41 @@ static void scanStack(WaitNotes::ThreadView& view, std::uintptr_t stack) {
     }
 }
 
+static bool readWord(std::uint64_t address, std::uint64_t& value) {
+    constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (address < 0x10000 || address > 0x7ffffffffff8ull) return false;
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) == 0 || memory.State != MEM_COMMIT) return false;
+    if ((memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 || (memory.Protect & readable) == 0) return false;
+    if (address + sizeof(value) > reinterpret_cast<std::uint64_t>(memory.BaseAddress) + memory.RegionSize) return false;
+    SIZE_T read = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), &value, sizeof(value), &read) && read == sizeof(value);
+}
+
+static void readRegisters(WaitNotes::ThreadView& view, const CONTEXT& context) {
+    view.registers = {context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.Rbp, context.Rsp, context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15, context.Rip};
+    view.registersRead = true;
+    for (std::size_t index = 0; index + 1 < WaitNotes::Registers; ++index) {
+        if (readWord(view.registers[index], view.pointed[index])) view.pointedRead |= 1u << index;
+    }
+}
+
 static void sampleRunning(std::span<WaitNotes::ThreadView> threads, std::span<HANDLE> handles) {
     for (std::size_t round = 0; round < WaitNotes::PcSamples; ++round) {
+        const bool last = round + 1 == WaitNotes::PcSamples;
         for (std::size_t index = 0; index < threads.size(); ++index) {
             auto& view = threads[index];
             const HANDLE handle = handles[index];
             if (handle == nullptr || view.note.api != nullptr || GetThreadId(handle) == GetCurrentThreadId()) continue;
             if (SuspendThread(handle) == static_cast<DWORD>(-1)) continue;
             CONTEXT context{};
-            context.ContextFlags = CONTEXT_CONTROL;
+            context.ContextFlags = last ? CONTEXT_CONTROL | CONTEXT_INTEGER : CONTEXT_CONTROL;
             if (GetThreadContext(handle, &context)) {
                 view.pcs[view.pcCount++] = static_cast<std::uintptr_t>(context.Rip);
-                if (round + 1 == WaitNotes::PcSamples) scanStack(view, static_cast<std::uintptr_t>(context.Rsp));
+                if (last) {
+                    readRegisters(view, context);
+                    scanStack(view, static_cast<std::uintptr_t>(context.Rsp));
+                }
             }
             ResumeThread(handle);
         }

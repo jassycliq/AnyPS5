@@ -29,6 +29,11 @@ constexpr std::size_t NameWords = 4;
 constexpr std::size_t PcSamples = 8;
 constexpr std::size_t StackReturns = 10;
 constexpr std::size_t MaxThreads = 512;
+constexpr std::size_t Registers = 17;
+inline constexpr const char* RegisterNames[Registers] = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip"};
+
+using AddressDescriber = bool (*)(std::uint64_t address, std::uint64_t value, char* out, std::size_t capacity) noexcept;
+using StateDescriber = void (*)(char* out, std::size_t capacity) noexcept;
 
 struct Note {
     std::atomic<const char*> api{nullptr};
@@ -70,6 +75,10 @@ struct ThreadView {
     std::size_t pcCount = 0;
     std::array<std::uintptr_t, StackReturns> returns{};
     std::size_t returnCount = 0;
+    bool registersRead = false;
+    std::array<std::uint64_t, Registers> registers{};
+    std::array<std::uint64_t, Registers> pointed{};
+    std::uint32_t pointedRead = 0;
 };
 
 using Sink = void (*)(const char* text, std::size_t length, void* context);
@@ -97,5 +106,7 @@ std::string Report(const char* reason);
 
 extern "C" void LibkernelNoteGuestCall_nid_no_patch(const char* api) noexcept;
 extern "C" void LibkernelReportGuestWaits_nid_no_patch(const char* reason) noexcept;
+extern "C" void LibkernelRegisterWaitDescribers_nid_no_patch(WaitNotes::AddressDescriber address, WaitNotes::StateDescriber state) noexcept;
+extern "C" void LibkernelUnregisterWaitDescribers_nid_no_patch(WaitNotes::AddressDescriber address, WaitNotes::StateDescriber state) noexcept;
 
 #endif

@@ -67,6 +67,8 @@ class Driver {
 public:
     static Driver& Get();
     static std::uint64_t GpuMapImportThreads();
+    friend bool DescribeGuestAddress(std::uint64_t address, std::uint64_t value, char* out, std::size_t capacity) noexcept;
+    friend void DescribeDriverState(char* out, std::size_t capacity) noexcept;
     ~Driver();
     void Shutdown();
     void WaitIdle();

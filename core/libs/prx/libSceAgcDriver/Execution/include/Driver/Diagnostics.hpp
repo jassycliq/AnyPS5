@@ -17,6 +17,9 @@ namespace AgcDriver::DriverDetail {
 
 double TraceMs();
 
+bool DescribeGuestAddress(std::uint64_t address, std::uint64_t value, char* out, std::size_t capacity) noexcept;
+void DescribeDriverState(char* out, std::size_t capacity) noexcept;
+
 bool SkippedShader(std::uint64_t address);
 
 class RefusedDraw final : public std::runtime_error {

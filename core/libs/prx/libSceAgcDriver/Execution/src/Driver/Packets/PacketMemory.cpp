@@ -135,6 +135,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 entry.size = bytes.size();
                 std::memcpy(entry.bytes.data(), bytes.data(), bytes.size());
                 ++queuedLabels;
+                deferredLabelsHeld.fetch_add(1, std::memory_order_relaxed);
                 wroteOnGpu = true;
             } else {
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);

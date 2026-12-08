@@ -31,6 +31,7 @@ struct WriteRecord {
     std::uint64_t order = 0;
     std::uint64_t value = 0;
     bool valued = false;
+    std::uint64_t nanos = 0;
 };
 
 struct PollStats {

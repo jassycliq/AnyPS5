@@ -157,6 +157,43 @@ void describeRunning(Line& line, const ThreadView& thread, std::uint64_t now) no
     }
 }
 
+std::atomic<AddressDescriber> addressDescriber{nullptr};
+std::atomic<StateDescriber> stateDescriber{nullptr};
+
+void describeRegisters(Line& line, const ThreadView& thread) noexcept {
+    line.Add("[guest waits]   registers:");
+    for (std::size_t index = 0; index < Registers; ++index) line.Add(" %s 0x%llx", RegisterNames[index], static_cast<unsigned long long>(thread.registers[index]));
+    line.Write();
+    if (thread.pointedRead == 0) {
+        line.Add("[guest waits]   no register points at readable memory");
+        line.Write();
+        return;
+    }
+    line.Add("[guest waits]   8 bytes at each register that points at readable memory:");
+    for (std::size_t index = 0; index < Registers; ++index) {
+        if ((thread.pointedRead & (1u << index)) != 0) line.Add(" [%s] 0x%llx", RegisterNames[index], static_cast<unsigned long long>(thread.pointed[index]));
+    }
+    line.Write();
+    const auto describer = addressDescriber.load(std::memory_order_acquire);
+    if (describer == nullptr) return;
+    bool described = false;
+    for (std::size_t index = 0; index < Registers; ++index) {
+        if ((thread.pointedRead & (1u << index)) == 0) continue;
+        bool repeated = false;
+        for (std::size_t earlier = 0; earlier < index && !repeated; ++earlier) repeated = (thread.pointedRead & (1u << earlier)) != 0 && thread.registers[earlier] == thread.registers[index];
+        if (repeated) continue;
+        char text[640] = "";
+        if (!describer(thread.registers[index], thread.pointed[index], text, sizeof(text))) continue;
+        line.Add("[guest waits]   [%s] 0x%llx: %s", RegisterNames[index], static_cast<unsigned long long>(thread.registers[index]), text);
+        line.Write();
+        described = true;
+    }
+    if (!described) {
+        line.Add("[guest waits]   no register points at an address in the driver's label write history");
+        line.Write();
+    }
+}
+
 void writeStderr(const char* text, std::size_t length, void*) {
 #ifdef _WIN32
     const HANDLE handle = GetStdHandle(STD_ERROR_HANDLE);
@@ -298,6 +335,7 @@ void Report(const char* reason, Sink sink, void* context) noexcept {
             }
             line.Write();
         }
+        if (thread.registersRead) describeRegisters(line, thread);
         bool calls = false;
         for (std::size_t index = 0; index < RecentCalls; ++index) {
             if (note.calls[index] == nullptr) continue;
@@ -307,6 +345,14 @@ void Report(const char* reason, Sink sink, void* context) noexcept {
             calls = true;
         }
         if (calls) line.Write();
+    }
+    if (const auto describer = stateDescriber.load(std::memory_order_acquire)) {
+        char text[768] = "";
+        describer(text, sizeof(text));
+        if (text[0] != 0) {
+            line.Add("[guest waits] driver: %s", text);
+            line.Write();
+        }
     }
     reporting.store(false, std::memory_order_release);
 }
@@ -330,4 +376,14 @@ extern "C" void LibkernelNoteGuestCall_nid_no_patch(const char* api) noexcept {
 
 extern "C" void LibkernelReportGuestWaits_nid_no_patch(const char* reason) noexcept {
     WaitNotes::Report(reason, WaitNotes::writeStderr, nullptr);
+}
+
+extern "C" void LibkernelRegisterWaitDescribers_nid_no_patch(WaitNotes::AddressDescriber address, WaitNotes::StateDescriber state) noexcept {
+    WaitNotes::addressDescriber.store(address, std::memory_order_release);
+    WaitNotes::stateDescriber.store(state, std::memory_order_release);
+}
+
+extern "C" void LibkernelUnregisterWaitDescribers_nid_no_patch(WaitNotes::AddressDescriber address, WaitNotes::StateDescriber state) noexcept {
+    WaitNotes::addressDescriber.compare_exchange_strong(address, nullptr, std::memory_order_acq_rel);
+    WaitNotes::stateDescriber.compare_exchange_strong(state, nullptr, std::memory_order_acq_rel);
 }

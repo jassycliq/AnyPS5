@@ -68,6 +68,7 @@ struct KernelEventFlagPrivate {
     bool _shared = false;
     bool _deleted = false;
     int _waiters = 0;
+    WaitNotes::LastSignal _lastSet;
     WaiterNode* _waiterHead = nullptr;
     WaiterNode* _waiterTail = nullptr;
 
@@ -279,6 +280,7 @@ int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
     std::lock_guard lock(flag->_mutex);
     if (flag->_deleted) return entry->opened ? SCE_OK : SCE_KERNEL_ERROR_ESRCH;
     flag->_pattern |= bit_pattern;
+    WaitNotes::Signal(flag->_lastSet);
     if (TraceSync()) std::fprintf(stderr, "[evf] set %p '%s' |=0x%llx -> 0x%llx\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), static_cast<unsigned long long>(flag->_pattern));
     for (auto* waiter = flag->_waiterHead; waiter != nullptr;) {
         auto* const next = waiter->next;
@@ -339,6 +341,17 @@ int APS5_VABI sceKernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     return ReportPattern(result_pat, Consume(flag, bit_pattern, wait_mode), SCE_OK);
 }
 
+static void describeEventFlag(const void* object, WaitNotes::Described& out) {
+    auto* flag = const_cast<KernelEventFlagPrivate*>(static_cast<const KernelEventFlagPrivate*>(object));
+    out.signal = &flag->_lastSet;
+    std::unique_lock lock(flag->_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        std::snprintf(out.text, sizeof(out.text), "event flag '%s' (wanted bits in parentheses; its state was locked)", flag->_name.c_str());
+        return;
+    }
+    std::snprintf(out.text, sizeof(out.text), "event flag '%s' holds 0x%llx (wanted bits in parentheses), %d waiter(s)", flag->_name.c_str(), static_cast<unsigned long long>(flag->_pattern), flag->_waiters);
+}
+
 int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, uint32_t wait_mode, uint64_t* result_pat, KernelUseconds* timeout) {
     const auto entry = ResolveEventFlag(ef);
     if (!entry) return SCE_KERNEL_ERROR_ESRCH;
@@ -358,6 +371,7 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
         if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), 0, true);
         return ReportPattern(result_pat, flag->_pattern, SCE_KERNEL_ERROR_ETIMEDOUT);
     }
+    WaitNotes::Scope note("sceKernelWaitEventFlag", flag, describeEventFlag, __builtin_return_address(0), bit_pattern);
     ++flag->_waiters;
     WaiterNode waiter;
     waiter.bitPattern = bit_pattern;

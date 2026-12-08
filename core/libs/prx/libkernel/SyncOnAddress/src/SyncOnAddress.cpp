@@ -237,6 +237,7 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
 
 template <class TReady>
 bool WaitOnKeyUntil(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
+    WaitNotes::Scope note("address wait", reinterpret_cast<const void*>(key), nullptr, caller);
     bool woken = false;
     std::optional<std::chrono::nanoseconds> waited;
     DeferringDelivery([&] { waited = WaitOnKeyLocked(key, ready, deadlineNanos, woken); });

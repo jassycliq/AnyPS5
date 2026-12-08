@@ -36,6 +36,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <chrono>
 #include <system_error>
 
 #ifndef _WIN32
@@ -931,6 +932,44 @@ std::vector<LiveGuestThreadName> LiveGuestThreadNames() {
     return threads;
 }
 
+WaitNotes::Note* CurrentGuestWaitNote() noexcept {
+#ifdef _WIN32
+    auto* state = WindowsThreadLocal<GuestThreadState>::Peek();
+    auto* thread = state != nullptr ? state->current : nullptr;
+#else
+    auto* thread = CurrentGuestState().current;
+#endif
+    return thread != nullptr ? &thread->waitNote : nullptr;
+}
+
+std::vector<WaitNotes::ThreadView> SnapshotGuestWaitNotes(bool& complete) {
+    auto& registry = CpuClocks();
+    std::unique_lock lock(registry.lock, std::defer_lock);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (!lock.try_lock()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            complete = false;
+            return {};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    complete = true;
+    std::vector<WaitNotes::ThreadView> threads;
+    threads.reserve(registry.threads.size());
+    for (const auto& [id, thread] : registry.threads) {
+        if (GuestThreadEnded(thread)) continue;
+        WaitNotes::ThreadView view;
+        view.tid = thread->tid;
+        view.threadId = thread->threadId;
+        view.address = &thread->waitNote;
+        std::unique_lock nameLock(thread->nameLock, std::try_to_lock);
+        if (nameLock.owns_lock()) view.name = thread->name;
+        view.note = WaitNotes::Read(thread->waitNote);
+        threads.push_back(std::move(view));
+    }
+    return threads;
+}
+
 bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
@@ -1585,7 +1624,14 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     return stored ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
+static void describeJoin(const void* object, WaitNotes::Described& out) {
+    const auto* target = static_cast<const PthreadPrivate*>(object);
+    std::snprintf(out.text, sizeof(out.text), "the end of thread %lld", static_cast<long long>(target->tid));
+    out.owner = target->threadId;
+}
+
 int APS5_VABI scePthreadJoin(Pthread thread, void** retval) {
+    WaitNotes::Scope note("scePthreadJoin", thread, describeJoin, __builtin_return_address(0));
     return JoinThread_nid_no_patch(thread, retval, nullptr);
 }
 

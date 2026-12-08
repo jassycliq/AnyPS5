@@ -4,6 +4,7 @@
 #include <sched.h>
 #include "SceTypes.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include "prx/libkernel/Pthread/include/WaitNotes.hpp"
 #include <atomic>
 #include <bit>
 #include <condition_variable>
@@ -188,6 +189,7 @@ struct PthreadPrivate {
     TimedWait::Condition* cancelWait = nullptr;
     bool cancelWaitExiting = false;
     std::uint32_t hostMxcsr = 0x1f80;
+    WaitNotes::Note waitNote;
 
     explicit PthreadPrivate(const PthreadAttrPrivate* attr = nullptr);
     ~PthreadPrivate();
@@ -228,6 +230,8 @@ struct LiveGuestThreadName {
     std::string name;
 };
 std::vector<LiveGuestThreadName> LiveGuestThreadNames();
+WaitNotes::Note* CurrentGuestWaitNote() noexcept;
+std::vector<WaitNotes::ThreadView> SnapshotGuestWaitNotes(bool& complete);
 bool GetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask& mask);
 bool GetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int& policy, int& priority);
 bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int priority);

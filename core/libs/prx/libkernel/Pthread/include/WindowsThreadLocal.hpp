@@ -16,6 +16,11 @@ public:
         return *value.release();
     }
 
+    static T* Peek() noexcept {
+        const DWORD slot = slotIndex();
+        return slot == FLS_OUT_OF_INDEXES ? nullptr : static_cast<T*>(FlsGetValue(slot));
+    }
+
 private:
     static void WINAPI Destroy(void* value) {
         FlsSetValue(slotIndex(), value);

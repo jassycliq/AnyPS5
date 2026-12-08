@@ -116,6 +116,7 @@ void KernelEqueuePrivate::Close() {
         }
     }
     m_events.clear();
+    WaitNotes::Signal(m_cond.lastSignal);
     m_cond.NotifyAll();
     WakePollers();
 }
@@ -566,6 +567,7 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
         m_events.push_back(event);
         if (event.triggered) ++m_activations;
     }
+    WaitNotes::Signal(m_cond.lastSignal);
     m_cond.NotifyAll();
     WakePollers();
     return EQUEUE_OK;
@@ -600,6 +602,7 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
             if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
         }
     }
+    WaitNotes::Signal(m_cond.lastSignal);
     m_cond.NotifyAll();
     WakePollers();
     return EQUEUE_OK;
@@ -637,6 +640,7 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
         }
     } activation{*this, *it, it->enabled && it->triggered};
     edit(*it);
+    WaitNotes::Signal(m_cond.lastSignal);
     m_cond.NotifyAll();
     WakePollers();
     return EQUEUE_OK;
@@ -764,6 +768,12 @@ int APS5_VABI sceKernelDeleteEqueue(KernelEqueue eq) {
     return sceKernelClose(static_cast<int>(static_cast<std::uint32_t>(eq)));
 }
 
+static void describeEqueue(const void* object, WaitNotes::Described& out) {
+    const auto* queue = static_cast<const KernelEqueuePrivate*>(object);
+    std::snprintf(out.text, sizeof(out.text), "equeue '%s'", queue->GetName().c_str());
+    out.signal = &queue->LastWake();
+}
+
 int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int* out, const KernelUseconds* timo) {
     const auto fail = [out](int error) {
         if (out != nullptr) {
@@ -808,6 +818,8 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
         heapEvents = std::make_unique<KernelEvent[]>(static_cast<std::size_t>(capacity));
         target = heapEvents.get();
     }
+    std::optional<WaitNotes::Scope> note;
+    if (timo == nullptr || localTimo != 0) note.emplace("sceKernelWaitEqueue", owner.get(), describeEqueue, __builtin_return_address(0));
     if (timo == nullptr) {
         result = owner->WaitForEvents(target, capacity, 0);
     } else if (localTimo == 0) {

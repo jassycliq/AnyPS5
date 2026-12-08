@@ -87,6 +87,7 @@ public:
 
     KernelEqueue Handle() const { return m_handle; }
     const std::string& GetName() const { return m_name; }
+    const WaitNotes::LastSignal& LastWake() const { return m_cond.lastSignal; }
     void SetName(std::string name) { m_name = std::move(name); }
     std::uint64_t DroppedPendingEvents() const { return m_droppedPendingEvents; }
 

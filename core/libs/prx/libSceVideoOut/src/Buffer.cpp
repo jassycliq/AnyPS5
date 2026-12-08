@@ -1,4 +1,5 @@
 #include "prx/libSceVideoOut/include/Buffer.hpp"
+#include "prx/libkernel/Pthread/include/WaitNotes.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdio>
@@ -405,6 +406,7 @@ int APS5_VABI sceVideoOutUnregisterBuffers(int handle, int setIndex) try {
 }
 
 int APS5_VABI sceVideoOutSubmitEopFlip(int handle, int index, int flipMode, int64_t flipArg, std::uint32_t* token) try {
+    LibkernelNoteGuestCall_nid_no_patch("sceVideoOutSubmitEopFlip");
     if (token == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return VideoOutDriver::Get().SubmitEopFlip(handle, index, flipMode, flipArg, token);
 } catch (const ProcessShutdown&) {
@@ -412,6 +414,7 @@ int APS5_VABI sceVideoOutSubmitEopFlip(int handle, int index, int flipMode, int6
 }
 
 int APS5_VABI sceVideoOutSubmitFlip(int handle, int index, int flipMode, int64_t flipArg) try {
+    LibkernelNoteGuestCall_nid_no_patch("sceVideoOutSubmitFlip");
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     if (cfg == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");

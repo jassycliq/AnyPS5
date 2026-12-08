@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libkernel/Pthread/include/WaitNotes.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -484,6 +485,21 @@ void NoteWorkerIdle(std::uint32_t queue) noexcept {
     rings().queues[queue].working.store(false, std::memory_order_release);
 }
 
+namespace {
+
+void reportGuestWaits(std::uint32_t queue) {
+    static std::atomic<std::int64_t> lastReport{0};
+    const auto now = steadyNs();
+    auto last = lastReport.load(std::memory_order_relaxed);
+    if (last != 0 && now - last < 10'000'000'000LL) return;
+    if (!lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+    char reason[64];
+    std::snprintf(reason, sizeof(reason), "stall watchdog on queue 0x%x", queue);
+    LibkernelReportGuestWaits_nid_no_patch(reason);
+}
+
+}
+
 void StallWatch::Check(const char* waiter, std::uint64_t value, std::unique_lock<std::mutex>* held) {
     if (finished) return;
     const auto period = StallWatchdogPeriod();
@@ -499,6 +515,7 @@ void StallWatch::Check(const char* waiter, std::uint64_t value, std::unique_lock
         std::snprintf(detail, sizeof(detail), "this wait began %lld ms ago and last saw progress %lld ms ago", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - began).count()),
                       static_cast<long long>(since == std::chrono::steady_clock::time_point{} ? 0 : std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count()));
         DumpSubmissionRings(reason, detail);
+        reportGuestWaits(queue);
     }
     if (since == std::chrono::steady_clock::time_point{}) {
         since = now;
@@ -512,6 +529,7 @@ void StallWatch::Check(const char* waiter, std::uint64_t value, std::unique_lock
         char detail[96];
         std::snprintf(detail, sizeof(detail), "this wait began %lld ms ago", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - began).count()));
         DumpSubmissionRings(reason, detail);
+        reportGuestWaits(queue);
     }
     if (!StallPromptEnabled()) {
         finished = true;

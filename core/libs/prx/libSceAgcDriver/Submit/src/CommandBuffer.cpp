@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Submit/include/CommandBuffer.hpp"
+#include "prx/libkernel/Pthread/include/WaitNotes.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
@@ -34,6 +35,7 @@ void validateQueue(std::uint32_t queue, const char* caller) {
 extern "C" {
 
 int APS5_VABI sceAgcDriverSubmitCommandBuffer(void* queue_context, const Packet* packet) {
+    LibkernelNoteGuestCall_nid_no_patch("sceAgcDriverSubmitCommandBuffer");
     if (!queue_context || !packet) return EINVAL;
     std::uint32_t queue = 0;
     if (!readQueueId(queue_context, queue)) return EINVAL;
@@ -43,6 +45,7 @@ int APS5_VABI sceAgcDriverSubmitCommandBuffer(void* queue_context, const Packet*
 }
 
 int APS5_VABI sceAgcDriverSubmitMultiCommandBuffers(void* queue_context, uint32_t* const* command_buffers, const uint32_t* sizes_in_dwords, uint32_t count) {
+    LibkernelNoteGuestCall_nid_no_patch("sceAgcDriverSubmitMultiCommandBuffers");
     if (count == 0) return 0;
     if (!queue_context || !command_buffers || !sizes_in_dwords) return EINVAL;
     std::uint32_t queue = 0;

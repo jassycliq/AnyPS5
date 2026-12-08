@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -86,6 +87,13 @@ bool spinAcquire(PthreadMutex mutex, TNative& native) {
     });
 }
 
+void DescribeMutex(const void* object, WaitNotes::Described& out) {
+    const auto* mutex = static_cast<const PthreadMutexPrivate*>(object);
+    const bool named = !mutex->_name.empty();
+    std::snprintf(out.text, sizeof(out.text), "mutex%s%s%s", named ? " '" : "", named ? mutex->_name.c_str() : "", named ? "'" : "");
+    out.owner = mutex->_owner.load(std::memory_order_acquire);
+}
+
 template<typename TAcquire>
 int acquireMutex(PthreadMutex mutex, TAcquire acquire, int unavailable, bool tryOnly) {
     if (!mutex)
@@ -154,7 +162,9 @@ int MutexOperations::Timedlock(PthreadMutex* mutex, const KernelTimespec* abstim
         throw std::overflow_error("Absolute mutex timeout exceeds the host clock range");
     const auto deadline = std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(duration));
     auto* current = resolveMutex(mutex, true);
+    const void* caller = __builtin_return_address(0);
     return acquireMutex(current, [&](auto& native) {
+        WaitNotes::Scope note("scePthreadMutexTimedlock", current, DescribeMutex, caller);
 #ifdef _WIN32
         for (;;) {
             const auto now = std::chrono::system_clock::now();
@@ -214,7 +224,7 @@ int APS5_VABI scePthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
     return 0;
 }
 
-int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* attr, const char*) {
+int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* attr, const char* name) {
     if (!mutex)
         throw std::invalid_argument("Mutex pointer is null");
     PthreadMutexattr handle = nullptr;
@@ -231,6 +241,8 @@ int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* a
         replacement->_protocol = attributes.protocol;
         replacement->_ceiling = attributes.ceiling;
     }
+    if (name && CopyGuestString_nid_no_patch(name, MaxObjectNameBytes, replacement->_name) != 0)
+        replacement->_name.clear();
     std::lock_guard lock(InitializationMutex());
     PthreadMutex current = nullptr;
     if (!GuestCopyIn_nid_no_patch(&current, mutex, sizeof(current)) || !GuestCopyOut_nid_no_patch(mutex, &current, sizeof(current)))
@@ -265,7 +277,9 @@ int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
 
 int APS5_VABI scePthreadMutexLock(PthreadMutex* mutex) {
     auto* current = resolveMutex(mutex, true);
-    return acquireMutex(current, [current](auto& native) {
+    const void* caller = __builtin_return_address(0);
+    return acquireMutex(current, [current, caller](auto& native) {
+        WaitNotes::Scope note("scePthreadMutexLock", current, DescribeMutex, caller);
 #ifdef _WIN32
         return TimedWait::ParkAcquire(current, [&] { return native.try_lock(); }, nullptr);
 #else

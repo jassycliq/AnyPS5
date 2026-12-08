@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include "prx/libkernel/Pthread/include/WaitNotes.hpp"
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
@@ -90,6 +91,8 @@ public:
 
     void NotifyOne();
     void NotifyAll();
+
+    WaitNotes::LastSignal lastSignal;
 
     template <class TLock>
     void Wait(TLock& lock) {

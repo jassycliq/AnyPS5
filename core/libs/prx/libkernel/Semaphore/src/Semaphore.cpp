@@ -83,6 +83,7 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
  }
  const auto before = sem->tokenCount;
  sem->tokenCount += count;
+ WaitNotes::Signal(sem->condition.lastSignal);
  if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), count, before, sem->tokenCount, caller);
  for (auto it = sem->queue.begin(); it != sem->queue.end();) {
   KernelSemaWaiter* waiter = *it;
@@ -93,6 +94,17 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
  }
  sem->condition.NotifyAll();
  return KERNEL_SEMA_OK;
+}
+
+static void describeSema(const void* object, WaitNotes::Described& out) {
+ auto* sem = const_cast<KernelSemaPrivate*>(static_cast<const KernelSemaPrivate*>(object));
+ out.signal = &sem->condition.lastSignal;
+ std::unique_lock lock(sem->mutex, std::try_to_lock);
+ if (!lock.owns_lock()) {
+  std::snprintf(out.text, sizeof(out.text), "semaphore '%s' (count needed in parentheses; its state was locked)", sem->name.c_str());
+  return;
+ }
+ std::snprintf(out.text, sizeof(out.text), "semaphore '%s' has %d of %d (count needed in parentheses), %d waiter(s)", sem->name.c_str(), sem->tokenCount, sem->maxCount, sem->waiterCount);
 }
 
 int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) {
@@ -123,6 +135,7 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
   traceSyncWaitEnd(SCE_KERNEL_ERROR_ETIMEDOUT);
   return SCE_KERNEL_ERROR_ETIMEDOUT;
  }
+ WaitNotes::Scope note("sceKernelWaitSema", sem, describeSema, caller, static_cast<std::uint64_t>(need));
  const std::uint64_t generation = sem->cancelGeneration;
  KernelSemaWaiter waiter{need};
  if (sem->priorityQueue && scePthreadGetprio(scePthreadSelf(), &waiter.priority) == 0) {

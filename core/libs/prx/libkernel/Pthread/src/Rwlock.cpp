@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -106,12 +107,26 @@ int APS5_VABI scePthreadRwlockInit(PthreadRwlock* rwlock, const PthreadRwlockatt
     return SCE_OK;
 }
 
+namespace {
+
+void describeRwlock(const void* object, WaitNotes::Described& out) {
+    const auto* lock = static_cast<const PthreadRwlockPrivate*>(object);
+    std::snprintf(out.text, sizeof(out.text), "rwlock%s%s%s, %d reader(s) inside", lock->_named ? " '" : "", lock->_named ? lock->_name.c_str() : "", lock->_named ? "'" : "", lock->_readers.load(std::memory_order_relaxed));
+    out.owner = lock->_writer.load(std::memory_order_acquire);
+    out.signal = &lock->_changed.lastSignal;
+}
+
+}
+
 int APS5_VABI scePthreadRwlockRdlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
     std::unique_lock state(lock->_state);
-    lock->_changed.Wait(state, [&] { return ReaderMayEnter(lock); });
+    if (!ReaderMayEnter(lock)) {
+        WaitNotes::Scope note("scePthreadRwlockRdlock", lock, describeRwlock, __builtin_return_address(0));
+        lock->_changed.Wait(state, [&] { return ReaderMayEnter(lock); });
+    }
     return EnterRead(lock);
 }
 
@@ -132,7 +147,10 @@ int APS5_VABI scePthreadRwlockTimedrdlock(PthreadRwlock* rwlock, KernelUseconds 
         return SCE_KERNEL_ERROR_ETIMEDOUT;
     }
     std::unique_lock state(lock->_state);
-    if (!lock->_changed.WaitUntil(state, deadline, [&] { return ReaderMayEnter(lock); })) return SCE_KERNEL_ERROR_ETIMEDOUT;
+    if (!ReaderMayEnter(lock)) {
+        WaitNotes::Scope note("scePthreadRwlockTimedrdlock", lock, describeRwlock, __builtin_return_address(0));
+        if (!lock->_changed.WaitUntil(state, deadline, [&] { return ReaderMayEnter(lock); })) return SCE_KERNEL_ERROR_ETIMEDOUT;
+    }
     return EnterRead(lock);
 }
 
@@ -142,7 +160,10 @@ int APS5_VABI scePthreadRwlockWrlock(PthreadRwlock* rwlock) {
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
     std::unique_lock state(lock->_state);
     ++lock->_waitingWriters;
-    lock->_changed.Wait(state, [&] { return WriterMayEnter(lock); });
+    if (!WriterMayEnter(lock)) {
+        WaitNotes::Scope note("scePthreadRwlockWrlock", lock, describeRwlock, __builtin_return_address(0));
+        lock->_changed.Wait(state, [&] { return WriterMayEnter(lock); });
+    }
     --lock->_waitingWriters;
     return EnterWrite(lock);
 }
@@ -165,9 +186,14 @@ int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds 
     }
     std::unique_lock state(lock->_state);
     ++lock->_waitingWriters;
-    const bool acquired = lock->_changed.WaitUntil(state, deadline, [&] { return WriterMayEnter(lock); });
+    bool acquired = WriterMayEnter(lock);
+    if (!acquired) {
+        WaitNotes::Scope note("scePthreadRwlockTimedwrlock", lock, describeRwlock, __builtin_return_address(0));
+        acquired = lock->_changed.WaitUntil(state, deadline, [&] { return WriterMayEnter(lock); });
+    }
     --lock->_waitingWriters;
     if (acquired) return EnterWrite(lock);
+    WaitNotes::Signal(lock->_changed.lastSignal);
     lock->_changed.NotifyAll();
     return SCE_KERNEL_ERROR_ETIMEDOUT;
 }
@@ -184,6 +210,7 @@ int APS5_VABI scePthreadRwlockUnlock(PthreadRwlock* rwlock) {
         if (readLocksHeld != 0) --readLocksHeld;
         if (lock->_readers.fetch_sub(1, std::memory_order_acq_rel) != 1) return SCE_OK;
     }
+    WaitNotes::Signal(lock->_changed.lastSignal);
     lock->_changed.NotifyAll();
     return SCE_OK;
 }

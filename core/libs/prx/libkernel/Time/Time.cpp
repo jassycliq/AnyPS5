@@ -496,6 +496,7 @@ static void SleepUntilComplete(std::uint64_t nanos) {
 }
 
 int APS5_VABI sceKernelUsleep_nid_postfix(KernelUseconds microseconds) {
+    WaitNotes::Scope note("sceKernelUsleep", nullptr, nullptr, __builtin_return_address(0), microseconds);
     TraceSleep(__builtin_return_address(0), microseconds);
     SleepUntilComplete(static_cast<std::uint64_t>(microseconds) * 1000ULL);
     return 0;
@@ -523,11 +524,13 @@ static int SleepForRequest(const KernelTimespec* rqtp, bool cancellable) {
 }
 
 int APS5_VABI sceKernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rmtp) {
+    WaitNotes::Scope note("sceKernelNanosleep", nullptr, nullptr, __builtin_return_address(0));
     const int error = SleepForRequest(rqtp, false);
     return error == 0 ? 0 : SceKernelError(error);
 }
 
 int APS5_VABI nanosleep_nid_postfix(const KernelTimespec* rqtp, KernelTimespec* rmtp) {
+    WaitNotes::Scope note("nanosleep", nullptr, nullptr, __builtin_return_address(0));
     const int error = SleepForRequest(rqtp, true);
     if (error == 0) return 0;
     *__error_nid_postfix() = error;
@@ -539,6 +542,7 @@ int APS5_VABI _nanosleep_nid_postfix(const KernelTimespec* rqtp, KernelTimespec*
 }
 
 int APS5_VABI usleep_nid_postfix(KernelUseconds microseconds) {
+    WaitNotes::Scope note("usleep", nullptr, nullptr, __builtin_return_address(0), microseconds);
     CancellableSleep(static_cast<std::uint64_t>(microseconds) * 1000ULL);
     return 0;
 }
@@ -1058,6 +1062,7 @@ std::int64_t APS5_VABI sceKernelGetCpuFrequency(void) {
 }
 
 unsigned int APS5_VABI sceKernelSleep(unsigned int seconds) {
+    WaitNotes::Scope note("sceKernelSleep", nullptr, nullptr, __builtin_return_address(0), seconds);
     SleepUntilComplete(static_cast<std::uint64_t>(seconds) * 1000000000ULL);
     return 0;
 }

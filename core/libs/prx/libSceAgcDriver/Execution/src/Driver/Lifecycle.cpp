@@ -435,6 +435,10 @@ bool Driver::Settled() {
     return failure != nullptr || stopping || completed >= accepted || parkedOnTitle();
 }
 
+bool Driver::QueuesRunning() const {
+    return runningWorkers.load(std::memory_order_acquire) != 0 || completionsPending() || DrawPipeline::Queue0().Busy() || DrawFinisher::Busy();
+}
+
 void Driver::ReleaseSettled() {
     if (!captureHold.load(std::memory_order_relaxed)) return;
     {

@@ -22,6 +22,10 @@
 
 namespace AgcDriver {
 
+namespace DriverDetail {
+class Driver;
+}
+
 class FrameRecorder {
 public:
     static constexpr std::uint64_t DefaultFrames = 10;
@@ -29,6 +33,7 @@ public:
     static constexpr std::size_t SnapshotPieceBytes = 64u * 1024u * 1024u;
     static constexpr std::uint64_t MinimumFreeBytes = std::uint64_t{4} << 30;
     static constexpr std::size_t HostPageBytes = 4096;
+    static constexpr std::chrono::milliseconds SettlePoll{250};
 
     static FrameRecorder* Active();
 
@@ -82,6 +87,7 @@ private:
     void readGuest(std::uint64_t address, std::span<std::byte> bytes);
     void writeReferenceFrames();
     bool abandonIfDiskLow();
+    bool waitSettled(DriverDetail::Driver& driver);
     void stop(const char* reason);
     std::string header() const;
     std::vector<Range> committedRanges();

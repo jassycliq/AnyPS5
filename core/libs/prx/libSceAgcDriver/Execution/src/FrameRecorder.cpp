@@ -36,6 +36,27 @@ extern char** environ;
 namespace AgcDriver {
 namespace {
 
+struct GuestWindows {
+    std::uintptr_t arenaBase = 0;
+    std::size_t arenaBytes = 0;
+    std::uintptr_t mapperBase = 0;
+    std::size_t mapperBytes = 0;
+
+    static GuestWindows Get() {
+        GuestWindows windows;
+        GuestArena::GuestArenaRange_nid_postfix(&windows.arenaBase, &windows.arenaBytes);
+        int error = 0;
+        GuestArena::GuestArenaMapperWindow_nid_no_patch(&windows.mapperBase, &windows.mapperBytes, &error);
+        if (windows.mapperBase == 0) windows.mapperBytes = 0;
+        return windows;
+    }
+
+    bool Contains(std::uint64_t address, std::uint64_t bytes) const {
+        const auto within = [&](std::uint64_t base, std::uint64_t size) { return address >= base && bytes <= size && address - base <= size - bytes; };
+        return within(arenaBase, arenaBytes) || within(mapperBase, mapperBytes);
+    }
+};
+
 std::uint64_t readNumber(const char* text, std::uint64_t fallback) {
     if (text == nullptr || *text == '\0') return fallback;
     std::uint64_t value = 0;
@@ -396,13 +417,11 @@ std::vector<FrameRecorder::Range> FrameRecorder::newRanges() {
 }
 
 void FrameRecorder::collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages) {
-    std::uintptr_t arenaBase = 0;
-    std::size_t arenaBytes = 0;
-    GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
+    const auto windows = GuestWindows::Get();
     const auto note = [&](const void* address, std::uint64_t bytes = 0) {
         if (address == nullptr) return;
         const auto at = pointer(address);
-        const bool arena = at >= arenaBase && at - arenaBase < arenaBytes;
+        const bool arena = windows.Contains(at, 1);
         const auto blockBytes = arena ? FrameCaptureWriter::BlockBytes : HostPageBytes;
         const auto begin = at & ~std::uint64_t{blockBytes - 1};
         const auto count = bytes != 0 ? (at - begin + bytes + blockBytes - 1) / blockBytes : 2;
@@ -475,10 +494,7 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     } hold{driver};
     auto [accepted, completed] = driver.SerialProgress();
     if (completed < accepted && (!added.empty() || !blocks.empty())) {
-        if (!driver.WaitSettledFor(std::chrono::seconds(10))) {
-            stop("stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within 10 s");
-            return;
-        }
+        if (!waitSettled(driver)) return;
         std::tie(accepted, completed) = driver.SerialProgress();
     }
     std::vector<std::uint64_t> parked;
@@ -567,6 +583,33 @@ bool FrameRecorder::abandonIfDiskLow() {
     static const auto minimumFree = readNumber(std::getenv("APS5_FRAME_CAPTURE_MIN_FREE_BYTES"), MinimumFreeBytes);
     if (error || space.available >= minimumFree) return false;
     stop("stopped: less than 4 GiB free on the capture volume");
+    return true;
+}
+
+bool FrameRecorder::waitSettled(DriverDetail::Driver& driver) {
+    using Clock = std::chrono::steady_clock;
+    FrameSettleWatch watch(Clock::now(), driver.SerialProgress().second);
+    auto reported = Clock::now();
+    while (!driver.WaitSettledFor(SettlePoll)) {
+        const auto now = Clock::now();
+        const auto [accepted, completed] = driver.SerialProgress();
+        const auto verdict = watch.Observe(now, completed, driver.QueuesRunning());
+        const auto waited = std::chrono::duration<double>(watch.Waited(now)).count();
+        if (verdict == FrameSettleWatch::Verdict::Wait) {
+            if (now - reported >= FrameSettleWatch::StillTimeout) {
+                reported = now;
+                std::fprintf(stderr, "[frame-capture] still waiting for the GPU work before a memory delta after %.0f s: serials %llu/%llu completed, the queues are making progress\n", waited,
+                             static_cast<unsigned long long>(completed), static_cast<unsigned long long>(accepted));
+            }
+            continue;
+        }
+        std::string reason = "stopped: the GPU work submitted before a memory delta ";
+        reason += verdict == FrameSettleWatch::Verdict::Still ? "made no progress (no queue ran and no submission completed) for " + std::to_string(FrameSettleWatch::StillTimeout.count() / 1000) + " s"
+                                                              : "was still running after " + std::to_string(FrameSettleWatch::Limit.count() / 1000) + " s";
+        reason += " without finishing or waiting for the title; serials " + std::to_string(completed) + "/" + std::to_string(accepted) + " completed, " + std::to_string(driver.AwaitedWaits().size()) + " queues waiting on memory";
+        stop(reason.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -714,13 +757,14 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
     std::size_t size = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &size);
     if (size == 0) throw std::runtime_error("frame capture: the guest arena is not reserved");
+    const auto windows = GuestWindows::Get();
     std::vector<Range> result;
     for (const auto& allocation : GuestAllocations::GuestAllocationsAcquireAll_nid_postfix()) {
         if (!allocation->readable && !allocation->gpu) continue;
         const auto first = allocation->address;
         const auto end = first + allocation->bytes;
         const auto firstRange = result.size();
-        const bool host = first < base || end > base + size;
+        const bool host = !windows.Contains(first, end - first);
         const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u);
         for (auto address = first; address < end;) {
             MEMORY_BASIC_INFORMATION info{};
@@ -750,13 +794,14 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
     std::size_t size = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &size);
     if (size == 0) throw std::runtime_error("frame capture: the guest arena is not reserved");
+    const auto windows = GuestWindows::Get();
     std::vector<Range> result;
     for (const auto& allocation : GuestAllocations::GuestAllocationsAcquireAll_nid_postfix()) {
         if (!allocation->readable && !allocation->gpu) continue;
         const auto first = allocation->address;
         const auto end = first + allocation->bytes;
         const auto firstRange = result.size();
-        const bool host = first < base || end > base + size;
+        const bool host = !windows.Contains(first, end - first);
         const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u);
         HostMapping::Walk(first, end, "frame capture", [&](const HostMapping::Mapping& mapping) {
             if (!mapping.readable && !mapping.writable && !mapping.executable) return;

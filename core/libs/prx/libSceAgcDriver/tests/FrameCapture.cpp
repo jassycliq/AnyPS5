@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -386,6 +387,23 @@ void testReusedStreams(const std::filesystem::path& directory) {
 
 }
 
+void testSettleWatch() {
+    using AgcDriver::FrameSettleWatch;
+    using namespace std::chrono_literals;
+    const auto start = std::chrono::steady_clock::time_point{} + 1h;
+    FrameSettleWatch busy(start, 5, 10s, 60s);
+    check(busy.Observe(start + 9s, 5, false) == FrameSettleWatch::Verdict::Wait, "the settle watch gave up before 10 s without progress");
+    check(busy.Observe(start + 15s, 5, true) == FrameSettleWatch::Verdict::Wait, "the settle watch gave up while a queue ran");
+    check(busy.Observe(start + 24s, 5, false) == FrameSettleWatch::Verdict::Wait, "a running queue did not count as progress");
+    check(busy.Observe(start + 30s, 6, false) == FrameSettleWatch::Verdict::Wait, "a completed submission did not count as progress");
+    check(busy.Observe(start + 39s, 6, false) == FrameSettleWatch::Verdict::Wait, "the settle watch did not restart its still time at the completion");
+    check(busy.Observe(start + 40s, 6, false) == FrameSettleWatch::Verdict::Still, "the settle watch kept waiting 10 s after the last progress");
+    FrameSettleWatch steady(start, 0, 10s, 60s);
+    for (int second = 1; second < 60; ++second) check(steady.Observe(start + std::chrono::seconds(second), static_cast<std::uint64_t>(second), false) == FrameSettleWatch::Verdict::Wait, "a steadily completing wait gave up early");
+    check(steady.Observe(start + 60s, 60, true) == FrameSettleWatch::Verdict::Limit, "the settle watch waited past its limit");
+    check(FrameSettleWatch::StillTimeout == 10s && FrameSettleWatch::Limit == 600s, "the settle watch defaults are not the replay's pacing times");
+}
+
 int main(int argc, char** argv) {
     const auto root = std::filesystem::temp_directory_path() / ("aps5-frame-capture-test-" + std::to_string(getpid()));
     std::filesystem::remove_all(root);
@@ -398,6 +416,7 @@ int main(int argc, char** argv) {
     }
     testAllZero();
     testReadAroundRanges();
+    testSettleWatch();
     testRoundTrip(root / "capture");
     testTruncated(root / "capture", root / "truncated");
     testVersionOne(root / "capture", root / "version-one");

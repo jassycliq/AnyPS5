@@ -147,9 +147,7 @@ struct Layout {
     std::uint32_t* label = nullptr;
 };
 
-Layout allocate(std::size_t bytes = BlockBytes, std::size_t registrationBytes = 0, bool cpu = true) {
-    auto* const block = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
-    check(block != nullptr, "cannot allocate guest memory");
+Layout layoutAt(std::byte* block, std::size_t bytes, std::size_t registrationBytes, bool cpu) {
     GuestArena::GuestArenaCommit_nid_postfix(block, bytes, 0x04, bytes);
 #ifdef __linux__
     GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
@@ -169,6 +167,21 @@ Layout allocate(std::size_t bytes = BlockBytes, std::size_t registrationBytes = 
     layout.secondTarget = layout.firstTarget + DataBytes;
     layout.label = reinterpret_cast<std::uint32_t*>(layout.secondTarget + DataBytes);
     return layout;
+}
+
+Layout allocate(std::size_t bytes = BlockBytes, std::size_t registrationBytes = 0, bool cpu = true) {
+    auto* const block = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
+    check(block != nullptr, "cannot allocate guest memory");
+    return layoutAt(block, bytes, registrationBytes, cpu);
+}
+
+Layout allocateInMapperWindow() {
+    std::uintptr_t base = 0;
+    std::size_t bytes = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&base, &bytes, &error);
+    if (base == 0 || bytes < BlockBytes) throw Inconclusive("the AMM mapper window is not reserved (error " + std::to_string(error) + ")");
+    return layoutAt(reinterpret_cast<std::byte*>(base), BlockBytes, 0, true);
 }
 
 std::vector<std::byte> pattern(std::uint8_t seed) {
@@ -1570,6 +1583,37 @@ void testGpuOnlyRange(const std::filesystem::path& tool) {
     check(dumped == expected, "the replay did not copy the GPU-only range's bytes");
 }
 
+void testMapperWindowRange(const std::filesystem::path& tool) {
+    const auto layout = allocate();
+    const auto mapped = allocateInMapperWindow();
+    const auto first = pattern(67);
+    const auto second = pattern(149);
+    std::memcpy(mapped.source, first.data(), first.size());
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    flip();
+    copy(layout.firstCommands, CommandBytes, mapped.source, mapped.firstTarget, layout.label);
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    std::memcpy(mapped.source, second.data(), second.size());
+    copy(layout.secondCommands, CommandBytes, mapped.source, layout.firstTarget, layout.label);
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    check(equal(mapped.firstTarget, first) && equal(layout.firstTarget, second), "the driver did not run the copies out of the mapper window");
+
+    const auto capture = checkCapture(0);
+    const FrameCaptureReader reader(capture);
+    const bool guest = std::any_of(reader.Chunks().begin(), reader.Chunks().end(), [&](const auto& chunk) {
+        return chunk.kind == FrameMemoryKind::Range && chunk.address <= at(mapped.base) && at(mapped.base) + BlockBytes <= chunk.address + chunk.bytes &&
+               chunk.rangeKind != AgcDriver::FrameRangeKind::Host && (chunk.access & AgcDriver::FrameRangeAccess::Gpu) != 0;
+    });
+    check(guest, "the capture left out the mapper window block or recorded it as a host range");
+    std::memset(layout.firstTarget, 0, DataBytes);
+    check(replayed(tool, capture, mapped.firstTarget, DataBytes) == first, "the replay did not copy the mapper window block's captured bytes");
+    check(replayed(tool, capture, layout.firstTarget, DataBytes) == second, "the replay did not apply the CPU store into the mapper window made during the capture");
+}
+
 void testQueueBusyPastPacing(const std::filesystem::path& tool) {
     constexpr std::uint32_t ComputeQueue = 0x20;
     constexpr std::size_t CopyBytes = 64u << 20;
@@ -1689,11 +1733,11 @@ void testSettledBesideReleasedTail() {
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
-        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}};
+        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"mapper_window", testMapperWindowRange}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|mapper_window]\n");
         return 2;
     }
     int status = 0;

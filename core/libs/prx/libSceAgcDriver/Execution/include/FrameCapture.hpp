@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_FRAMECAPTURE_HPP
 
 #include "SceShaders.hpp"
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -141,6 +142,35 @@ private:
     std::string header;
     std::uint32_t version = 2;
     bool truncated = false;
+};
+
+class FrameSettleWatch {
+public:
+    enum class Verdict { Wait, Still, Limit };
+    static constexpr std::chrono::milliseconds StillTimeout{10000};
+    static constexpr std::chrono::milliseconds Limit{600000};
+
+    FrameSettleWatch(std::chrono::steady_clock::time_point now, std::uint64_t completed, std::chrono::milliseconds still = StillTimeout, std::chrono::milliseconds limit = Limit)
+        : began(now), progressed(now), completed(completed), still(still), limit(limit) {}
+
+    Verdict Observe(std::chrono::steady_clock::time_point now, std::uint64_t completedNow, bool running) {
+        if (running || completedNow != completed) {
+            completed = completedNow;
+            progressed = now;
+        }
+        if (now - began >= limit) return Verdict::Limit;
+        if (now - progressed >= still) return Verdict::Still;
+        return Verdict::Wait;
+    }
+
+    std::chrono::steady_clock::duration Waited(std::chrono::steady_clock::time_point now) const { return now - began; }
+
+private:
+    std::chrono::steady_clock::time_point began;
+    std::chrono::steady_clock::time_point progressed;
+    std::uint64_t completed = 0;
+    std::chrono::milliseconds still;
+    std::chrono::milliseconds limit;
 };
 
 std::string_view FrameCallName(FrameCallKind kind);

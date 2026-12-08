@@ -162,6 +162,18 @@ std::uint64_t headerNumber(const std::string& header, std::string_view key) {
     return std::strtoull(header.c_str() + at + quoted.size(), nullptr, 10);
 }
 
+bool inMapperWindow(const FrameMemoryChunk& chunk) {
+    std::uintptr_t base = 0;
+    std::size_t bytes = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&base, &bytes, &error);
+    return base != 0 && chunk.address >= base && chunk.bytes <= bytes && chunk.address - base <= bytes - chunk.bytes;
+}
+
+bool guestRange(const FrameMemoryChunk& chunk) {
+    return chunk.kind == FrameMemoryKind::Range && (chunk.rangeKind != FrameRangeKind::Host || inMapperWindow(chunk));
+}
+
 void restore(const FrameCaptureReader& reader, const FrameMemoryChunk& chunk) {
     reader.Read(chunk, std::span(reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(chunk.address)), static_cast<std::size_t>(chunk.bytes)));
 }
@@ -233,7 +245,7 @@ struct Skipped {
 void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     std::vector<const FrameMemoryChunk*> host;
     for (const auto& chunk : reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == FrameRangeKind::Host) host.push_back(&chunk);
+        if (chunk.kind == FrameMemoryKind::Range && !guestRange(chunk)) host.push_back(&chunk);
     }
 #ifdef _WIN32
     constexpr std::uint64_t Granularity = 64u * 1024u;
@@ -321,12 +333,12 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
     Skipped skipped;
     mapHostRanges(reader, skipped);
     std::vector<bool> owned;
-    for (const auto& chunk : reader.Chunks()) owned.push_back(chunk.kind == FrameMemoryKind::Range && chunk.rangeKind != FrameRangeKind::Host && committedWritable(chunk.address, chunk.bytes));
+    for (const auto& chunk : reader.Chunks()) owned.push_back(guestRange(chunk) && committedWritable(chunk.address, chunk.bytes));
     {
         GuestAllocations::Mutation mutation;
         for (std::size_t index = 0; index < reader.Chunks().size(); ++index) {
             const auto& chunk = reader.Chunks()[index];
-            if (chunk.kind != FrameMemoryKind::Range || chunk.rangeKind == FrameRangeKind::Host) continue;
+            if (!guestRange(chunk)) continue;
             const bool gpu = (chunk.access & FrameRangeAccess::Gpu) != 0;
             if (owned[index]) {
                 if (!gpu) {
@@ -342,7 +354,7 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
             auto* const pointer = reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk.address));
             const auto bytes = static_cast<std::size_t>(chunk.bytes);
             try {
-                GuestArena::GuestArenaMarkUsed_nid_postfix(pointer, bytes);
+                if (!inMapperWindow(chunk)) GuestArena::GuestArenaMarkUsed_nid_postfix(pointer, bytes);
             } catch (const std::exception&) {
                 if (gpu) throw;
                 skipped.Add(chunk);

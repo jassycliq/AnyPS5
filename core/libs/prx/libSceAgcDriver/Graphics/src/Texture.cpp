@@ -6714,8 +6714,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
 
 bool StorageTexture::LabelReadbackPrewait() {
     static const bool enabled = [] {
-        const char* value = std::getenv("APS5_LABEL_READBACK_PREWAIT");
-        return value != nullptr && value[0] == '1' && std::getenv("APS5_NO_LABEL_READBACK_STORE") == nullptr && std::getenv("APS5_NO_FLUSH_GPU_ORDERED") == nullptr;
+        return std::getenv("APS5_NO_LABEL_READBACK_PREWAIT") == nullptr && std::getenv("APS5_NO_LABEL_READBACK_STORE") == nullptr && std::getenv("APS5_NO_FLUSH_GPU_ORDERED") == nullptr;
     }();
     return enabled;
 }

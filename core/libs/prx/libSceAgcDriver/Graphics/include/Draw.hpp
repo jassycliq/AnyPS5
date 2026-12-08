@@ -163,7 +163,7 @@ bool IndirectRecordsReadOnCpu(std::uint64_t variant);
 // An indirect draw's CPU record read found writing leases pending and finished them under the draw's
 // hold (`waited`, taking `ms`); whether any such read of the variant did since its draws last took
 // the GPU-side path (`gpuPath` above), so the driver can finish them without the hold first
-// (APS5_INDIRECT_LEASE_PREWAIT); and the count of those early finishes.
+// (APS5_NO_INDIRECT_LEASE_PREWAIT unset); and the count of those early finishes.
 void NoteIndirectLeaseWait(std::uint64_t variant, bool waited, double ms);
 bool IndirectLeaseWaitLikely(std::uint64_t variant);
 void CountIndirectLeasePrewait(double ms);

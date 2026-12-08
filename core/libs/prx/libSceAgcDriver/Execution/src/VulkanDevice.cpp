@@ -4397,7 +4397,7 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
         if (Graphics::Recorder::UnlockedSiteSync()) {
-            // The wait may run without the GpuMutex (APS5_UNLOCKED_SITE_SYNC): the recorder is checked again.
+            // The wait may run without the GpuMutex (APS5_NO_UNLOCKED_SITE_SYNC unset): the recorder is checked again.
             if (!Graphics::FinishLeaseWorkUnlockedIfOutermost() || state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
         } else {
             Graphics::FinishLeaseWork();
@@ -8063,7 +8063,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
     if (SyncEachDispatch() || (resources->HoldsLease() && Graphics::SyncLeaseWork())) {
         Graphics::Recorder::CountSync(3);
         const auto syncStart = std::chrono::steady_clock::now();
-        // The wait may run without the GpuMutex (APS5_UNLOCKED_PACKET_SYNC): the code below uses
+        // The wait may run without the GpuMutex (APS5_NO_UNLOCKED_PACKET_SYNC unset): the code below uses
         // only this call's own objects; a recorder torn down meanwhile ends the dispatch here.
         if (!recorder.SyncUnlockedIfOutermost()) return outcome;
         timer.phase(PhaseSync);

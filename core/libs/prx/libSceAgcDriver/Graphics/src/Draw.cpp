@@ -893,7 +893,7 @@ struct DrawProfile {
     std::uint64_t indirectEmpty = 0;
     double indirectReadUs = 0;
     // CPU record reads whose lease finish ran under the draw's hold with writing leases pending, and
-    // the unlocked lease finishes run before taking the hold (APS5_INDIRECT_LEASE_PREWAIT).
+    // the unlocked lease finishes run before taking the hold (APS5_NO_INDIRECT_LEASE_PREWAIT unset).
     std::uint64_t indirectLeaseLocked = 0;
     double indirectLeaseLockedUs = 0;
     // Of those: the variant was not marked yet (no early finish was tried), or it was and leases

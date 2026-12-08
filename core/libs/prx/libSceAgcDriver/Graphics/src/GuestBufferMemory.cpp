@@ -3702,7 +3702,7 @@ struct ImageMirrors {
     // APS5_REFRESH_SKIP_OPEN: open-batch mirror spans skipped like submitted ones, the open batch
     // having no render pass and no dispatch run open (counted in cleanSkips as well).
     std::uint64_t cleanOpenSkipped = 0;
-    // APS5_UNLOCKED_REFRESH_SYNC: a refresh's residual wait for recorded work writing the range,
+    // APS5_NO_UNLOCKED_REFRESH_SYNC unset: a refresh's residual wait for recorded work writing the range,
     // made through SyncThrough's unlocked wait, or (still pending after two) as a locked Sync().
     std::uint64_t unlockedSyncs = 0;
     std::uint64_t lockedSyncs = 0;
@@ -4528,14 +4528,10 @@ private:
     std::vector<std::jthread> threads;
 };
 
-// APS5_UNLOCKED_REFRESH_SYNC=1: syncRange's wait for recorded work still writing the range after the
-// flush hook runs through SyncThrough's unlocked wait instead of a full Sync() under the GpuMutex.
+// syncRange's wait for recorded work still writing the range after the flush hook runs through
+// SyncThrough's unlocked wait; APS5_NO_UNLOCKED_REFRESH_SYNC makes it a full Sync() under the GpuMutex.
 bool unlockedRefreshSync() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_UNLOCKED_REFRESH_SYNC");
-        return value != nullptr && value[0] == '1';
-    }();
-    return enabled;
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoUnlockedRefreshSync);
 }
 
 // The device-lock work before [address, address + bytes) of a writable mirror can be compared with
@@ -6951,7 +6947,7 @@ void finishLeaseBatches(std::uint64_t target, const void* site) {
 }
 
 // As finishLeaseBatches, the GPU wait made without the GpuMutex when the caller's acquisition is the
-// outermost one (APS5_UNLOCKED_SITE_SYNC); false when the recorder was torn down meanwhile.
+// outermost one (APS5_NO_UNLOCKED_SITE_SYNC unset); false when the recorder was torn down meanwhile.
 bool finishLeaseBatchesUnlocked(std::uint64_t target, const void* site) {
     const auto& state = Leases();
     auto* recorder = Recorder::Active();
@@ -9087,7 +9083,7 @@ void GuestBufferMemory::AcquireRegistered() {
     const auto heapRefreshStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (served) {
         // Kept across the refresh, whose syncs may wait with the GPU mutex released
-        // (APS5_UNLOCKED_REFRESH_SYNC).
+        // (APS5_NO_UNLOCKED_REFRESH_SYNC unset).
         const auto pinned = space;
         checked = refreshSpaceHeapRuns(*space, blocks, HeapRefreshCaller::Build);
         if (profile) timing.heapsRefreshed += space->heapRuns.size();
@@ -9664,7 +9660,7 @@ bool GuestBufferMemory::RetakeSpace() {
     spaces.hits.fetch_add(1, std::memory_order_relaxed);
     space = std::move(current);
     // Kept for the refresh: a preparation or a heap run's sync may wait with the GPU mutex released
-    // (APS5_UNLOCKED_REFRESH_SYNC), and the space must outlive that wait whatever happens to `space`.
+    // (APS5_NO_UNLOCKED_REFRESH_SYNC unset), and the space must outlive that wait whatever happens to `space`.
     const auto pinned = space;
     if (!space->base.empty()) {
         const auto begin = space->base.front().begin;
@@ -10543,7 +10539,7 @@ void GuestBufferMemory::completeSpaceWrites() const {
     std::vector<std::size_t> candidates;
     std::size_t next = 0;
     while (next < base.size()) {
-        // Read again each pass: a wait below may release the GpuMutex (APS5_UNLOCKED_SITE_SYNC).
+        // Read again each pass: a wait below may release the GpuMutex (APS5_NO_UNLOCKED_SITE_SYNC unset).
         auto* recorder = Recorder::Active();
         if (recorder == nullptr) return;
         recorder->PendingWriteRanges(writes);

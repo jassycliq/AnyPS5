@@ -294,7 +294,7 @@ bool SyncLeaseWork();
 void CountLeaseOutcome(bool synced, std::uint64_t batchSerial, bool writes);
 void FinishLeaseWork();
 void FinishLeaseWrites();
-// APS5_UNLOCKED_SITE_SYNC=1: the two above with the GPU wait made without the GpuMutex when the
+// Unless APS5_NO_UNLOCKED_SITE_SYNC is set: the two above with the GPU wait made without the GpuMutex when the
 // caller's acquisition is the outermost one on this thread. False when the recorder was torn down
 // while the mutex was free.
 bool FinishLeaseWorkUnlockedIfOutermost();

@@ -424,17 +424,14 @@ void FinishLeaseWritesBeforeRead() {
     else Graphics::FinishLeaseWrites();
 }
 
-// APS5_INDIRECT_LEASE_PREWAIT=1: an indirect draw whose variant has finished writing leases under the
-// draw's hold (its CPU record read in prepareDraw) finishes them first thing in that hold, while it
-// is the thread's outermost one and no draw state is built yet, with the GPU mutex released for the
-// wait (APS5_UNLOCKED_SITE_SYNC). Leases noted while it was free are finished in a second pass; the
-// hold then runs on into the draw, so no other thread can note one between the finish and the read.
+// Unless APS5_NO_INDIRECT_LEASE_PREWAIT is set, an indirect draw whose variant has finished writing
+// leases under the draw's hold (its CPU record read in prepareDraw) finishes them first thing in that
+// hold, while it is the thread's outermost one and no draw state is built yet, with the GPU mutex
+// released for the wait (unless APS5_NO_UNLOCKED_SITE_SYNC is set). Leases noted while it was free
+// are finished in a second pass; the hold then runs on into the draw, so no other thread can note
+// one between the finish and the read.
 bool indirectLeasePrewait() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_INDIRECT_LEASE_PREWAIT");
-        return value != nullptr && value[0] == '1';
-    }();
-    return enabled;
+    return !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoIndirectLeasePrewait);
 }
 
 void prewaitIndirectLeases(const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages) {

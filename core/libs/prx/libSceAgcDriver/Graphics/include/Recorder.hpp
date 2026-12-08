@@ -470,7 +470,7 @@ public:
     void FinishUpTo(std::uint64_t serial);
     // Submits and waits for every batch, running completions in order.
     void Sync();
-    // APS5_UNLOCKED_PACKET_SYNC=1: Sync() for the wait a draw or dispatch makes at its very end (the
+    // Unless APS5_NO_UNLOCKED_PACKET_SYNC is set: Sync() for the wait a draw or dispatch makes at its very end (the
     // "address-based" source), with the GPU wait made WITHOUT the GpuMutex when the caller's
     // acquisition is the outermost one on this thread and the device has a timeline (as
     // SyncThrough's unlocked wait does); the completions run under it again. Anything else (the
@@ -478,13 +478,13 @@ public:
     // Returns false when the recorder was torn down while the mutex was free: the caller must not
     // touch it again (every completion ran in its teardown).
     bool SyncUnlockedIfOutermost();
-    // APS5_UNLOCKED_SITE_SYNC=1: FinishUpTo with the GPU wait made WITHOUT the GpuMutex when the
+    // Unless APS5_NO_UNLOCKED_SITE_SYNC is set: FinishUpTo with the GPU wait made WITHOUT the GpuMutex when the
     // caller's acquisition is the outermost one on this thread (as SyncUnlockedIfOutermost); the
     // open batch is submitted first when it is the target. Returns false when the recorder was torn
     // down while the mutex was free (the caller must not touch it again).
     bool FinishUpToUnlockedIfOutermost(std::uint64_t serial);
     static bool UnlockedSiteSync();
-    // APS5_UNLOCKED_RESOURCE_SYNC=1 (CompletePendingCpuWrites' wait, see Recorder.cpp).
+    // Off with APS5_NO_UNLOCKED_RESOURCE_SYNC (CompletePendingCpuWrites' wait, see Recorder.cpp).
     static bool UnlockedResourceSync();
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }

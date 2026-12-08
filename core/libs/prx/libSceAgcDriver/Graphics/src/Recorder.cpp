@@ -313,37 +313,27 @@ bool HookLockedWait() {
     return locked;
 }
 
-// APS5_UNLOCKED_PACKET_SYNC=1: the wait a draw or dispatch makes at its end runs without the
-// GpuMutex (Recorder::SyncUnlockedIfOutermost).
+// The wait a draw or dispatch makes at its end runs without the GpuMutex
+// (Recorder::SyncUnlockedIfOutermost); APS5_NO_UNLOCKED_PACKET_SYNC makes it a full Sync() under it.
 bool unlockedPacketSync() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_UNLOCKED_PACKET_SYNC");
-        return value != nullptr && value[0] == '1';
-    }();
-    return enabled;
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoUnlockedPacketSync);
 }
 
-// APS5_UNLOCKED_SITE_SYNC=1: finishing the lease batches before a CPU read of indirect arguments
+// Finishing the lease batches before a CPU read of indirect arguments
 // (Recorder::FinishUpToUnlockedIfOutermost) waits without the GpuMutex when the caller's
 // acquisition is the outermost one on this thread; the callers check the recorder again after it.
+// APS5_NO_UNLOCKED_SITE_SYNC keeps that wait under the GpuMutex.
 bool unlockedSiteSync() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_UNLOCKED_SITE_SYNC");
-        return value != nullptr && value[0] == '1';
-    }();
+    static const bool enabled = std::getenv("APS5_NO_UNLOCKED_SITE_SYNC") == nullptr;
     return enabled;
 }
 
-// APS5_UNLOCKED_RESOURCE_SYNC=1: the targeted wait for a copied writer's or a completion label's
-// batch before a resource is read (CompletePendingCpuWrites) goes through SyncThrough's unlocked
-// wait, while no pass or dispatch run of the open batch is open. Its callers are in the middle of
-// gathering a draw's resources, which another thread can then change: a switch of its own.
+// The targeted wait for a copied writer's or a completion label's batch before a resource is read
+// (CompletePendingCpuWrites) goes through SyncThrough's unlocked wait, while no pass or dispatch
+// run of the open batch is open. Its callers are in the middle of gathering a draw's resources,
+// which another thread can then change: a switch of its own, APS5_NO_UNLOCKED_RESOURCE_SYNC.
 bool unlockedResourceSync() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_UNLOCKED_RESOURCE_SYNC");
-        return value != nullptr && value[0] == '1';
-    }();
-    return enabled;
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoUnlockedResourceSync);
 }
 
 // APS5_HOOK_FULL_SYNC=1: the flush hook's recorded-store wait is a full Sync() under the GpuMutex
@@ -392,7 +382,7 @@ struct HoldCounters {
     std::uint64_t hookUnlockedTornDown = 0;
     // Genuine nested hooks (depth >= 2 outside a completion action) that had to wait locked.
     std::uint64_t hookLockedWaits = 0;
-    // SyncUnlockedIfOutermost (APS5_UNLOCKED_PACKET_SYNC): the end-of-packet waits made with the
+    // SyncUnlockedIfOutermost (APS5_NO_UNLOCKED_PACKET_SYNC): the end-of-packet waits made with the
     // mutex released (GPU wait, relock wait, those that found the recorder torn down), the ones
     // with nothing unsignaled left after the submit, and the ones that stayed locked by reason.
     std::uint64_t packetUnlockedWaits = 0;
@@ -403,7 +393,7 @@ struct HoldCounters {
     std::uint64_t packetLockedOff = 0;
     std::uint64_t packetLockedNested = 0;
     std::uint64_t packetLockedOther = 0;
-    // FinishUpToUnlockedIfOutermost (APS5_UNLOCKED_SITE_SYNC): as the end-of-packet counters.
+    // FinishUpToUnlockedIfOutermost (APS5_NO_UNLOCKED_SITE_SYNC): as the end-of-packet counters.
     std::uint64_t siteUnlockedWaits = 0;
     double siteUnlockedWaitMs = 0;
     double siteRelockMs = 0;

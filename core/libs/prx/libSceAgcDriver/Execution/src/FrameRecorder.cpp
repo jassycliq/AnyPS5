@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -188,7 +189,7 @@ FrameRecorder* FrameRecorder::Active() {
 }
 
 FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames)
-    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), origin(std::chrono::steady_clock::now()) {}
+    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), origin(std::chrono::steady_clock::now()), steady(FrameSteadyGate::Parse(std::getenv("APS5_FRAME_CAPTURE_STEADY"))) {}
 
 FrameCall FrameRecorder::make(FrameCallKind kind) {
     FrameCall call;
@@ -317,7 +318,7 @@ void FrameRecorder::writeReferenceFrames() {
 void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept) {
     std::unique_lock lock(mutex);
     if (accept && state == State::Waiting && beforeFirstSubmit && call.kind == FrameCallKind::Submit &&
-        boundaries == 0 && atBoundary == 0 && unrecordedAccepts.load(std::memory_order_acquire) == 0 &&
+        boundaries == 0 && atBoundary == 0 && !steady && unrecordedAccepts.load(std::memory_order_acquire) == 0 &&
         DriverDetail::Driver::Get().SerialProgress().first == 0 && (trigger.empty() || triggered())) start();
     if (accept && !prologueCall && state != State::Recording) {
         unrecordedAccepts.fetch_add(1, std::memory_order_relaxed);
@@ -363,7 +364,31 @@ void FrameRecorder::frameBoundaryLocked() {
         if (++recordedFrames >= frames) finish();
         return;
     }
-    if (state == State::Waiting && triggered()) start();
+    if (state != State::Waiting) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto frame = lastBoundaryAt == std::chrono::steady_clock::time_point{} ? now - origin : now - lastBoundaryAt;
+    lastBoundaryAt = now;
+    if (!triggered() || (steady && !steadyNow(now, frame))) return;
+    start();
+}
+
+bool FrameRecorder::steadyNow(std::chrono::steady_clock::time_point now, std::chrono::steady_clock::duration frame) {
+    const auto ms = [](auto duration) { return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()); };
+    if (!steadyArmed) {
+        steadyArmed = true;
+        steady->Reset();
+        steadyNoticeAt = now;
+        std::fprintf(stderr, "[frame-capture] armed at frame boundary %llu; starting after %llu frames in a row of %llu to %llu ms\n", static_cast<unsigned long long>(boundaries), static_cast<unsigned long long>(steady->Frames()), ms(steady->Minimum()), ms(steady->Maximum()));
+        return false;
+    }
+    const bool ready = steady->Observe(frame);
+    if (ready) {
+        std::fprintf(stderr, "[frame-capture] steady at frame boundary %llu: the last %llu frames took %llu to %llu ms each (last %llu ms)\n", static_cast<unsigned long long>(boundaries), static_cast<unsigned long long>(steady->Run()), ms(steady->Minimum()), ms(steady->Maximum()), ms(frame));
+    } else if (now - steadyNoticeAt >= std::chrono::seconds(60)) {
+        steadyNoticeAt = now;
+        std::fprintf(stderr, "[frame-capture] still waiting for steady frames at boundary %llu: last frame %llu ms, %llu of %llu in a row inside %llu to %llu ms\n", static_cast<unsigned long long>(boundaries), ms(frame), static_cast<unsigned long long>(steady->Run()), static_cast<unsigned long long>(steady->Frames()), ms(steady->Minimum()), ms(steady->Maximum()));
+    }
+    return ready;
 }
 
 void FrameRecorder::RewindTailFlips(std::uint64_t flips) {
@@ -670,6 +695,9 @@ void FrameRecorder::start() {
     GuestMemory::SetOwnStoreCompare(true);
     GuestMemory::SetLeftWatchCompare(true);
     startedAt = std::chrono::steady_clock::now();
+    const auto imports = Graphics::HostImportCounters();
+    importBudget = imports.budgetBytes;
+    importPinned = imports.liveBytes;
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     ranges = committedRanges();
@@ -753,6 +781,8 @@ std::string FrameRecorder::header() const {
     text += ",\"calls\":" + std::to_string(recordedCalls) + ",\"prologue_calls\":" + std::to_string(prologue.size());
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
     text += ",\"gpu_write_access\":1,\"read_trap_bytes\":" + std::to_string(readTrapBytes);
+    const auto budget = importBudget != 0 ? importBudget : Graphics::HostImportCounters().budgetBytes;
+    text += ",\"host_import_budget\":" + std::to_string(budget) + ",\"host_import_pinned\":" + std::to_string(importPinned);
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes);
     text += ",\"capture_seconds\":" + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
     text += ",\"env\":{";

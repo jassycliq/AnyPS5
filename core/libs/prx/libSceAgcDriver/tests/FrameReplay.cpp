@@ -1615,34 +1615,31 @@ void testMapperWindowRange(const std::filesystem::path& tool) {
 }
 
 alignas(256) constexpr std::array<std::uint32_t, 5> GlobalStoreCode{0x34020082u, 0x4a100081u, 0xdc708000u, 0x00000801u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 8> LoadedAddressStoreCode{0x34020083u, 0xdc348000u, 0x02000001u, 0xbf8c3f70u, 0x4a100081u, 0xdc700000u, 0x007d0802u, 0xbf810000u};
 
-void testGpuWritableRange(const std::filesystem::path& tool) {
+std::vector<std::byte> storeLanes(const Layout& layout, std::byte* target, std::span<const std::uint32_t> code = GlobalStoreCode, std::byte* addresses = nullptr) {
     constexpr std::uint32_t Lanes = 32;
-    const auto layout = allocate();
-    const auto target = allocate(BlockBytes, 0, true, false);
     std::vector<std::byte> expected(Lanes * 4u);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         const auto value = lane + 1u;
         std::memcpy(expected.data() + lane * 4u, &value, 4);
+        if (addresses == nullptr) continue;
+        const auto address = at(target) + lane * 4u;
+        std::memcpy(addresses + lane * 8u, &address, 8);
     }
-    const auto* const code = registerShader(reinterpret_cast<std::byte*>(layout.secondCommands), GlobalStoreCode, 0);
-    const auto codeAddress = at(code);
-    const auto stored = at(target.firstTarget);
-    const std::array<std::uint32_t, 19> dispatch{
+    const auto codeAddress = at(registerShader(reinterpret_cast<std::byte*>(layout.secondCommands), code, 0));
+    const auto stored = at(target);
+    const auto userData = addresses == nullptr ? stored : at(addresses);
+    const std::array<std::uint32_t, 21> dispatch{
         0xc0027600u, 0x20cu, static_cast<std::uint32_t>(codeAddress >> 8u), static_cast<std::uint32_t>(codeAddress >> 40u),
         0xc0037600u, 0x207u, Lanes, 1u, 1u,
         0xc0017600u, 0x213u, 2u << 1u,
-        0xc0027600u, 0x240u, static_cast<std::uint32_t>(stored), static_cast<std::uint32_t>(stored >> 32u),
-        0xc0031500u, 1u, 1u,
+        0xc0027600u, 0x240u, static_cast<std::uint32_t>(userData), static_cast<std::uint32_t>(userData >> 32u),
+        0xc0031500u, 1u, 1u, 1u, 0x8041u,
     };
     std::copy(dispatch.begin(), dispatch.end(), layout.firstCommands);
-    layout.firstCommands[dispatch.size()] = 1u;
-    layout.firstCommands[dispatch.size() + 1] = 0x8041u;
-    auto buffer = commands(layout.firstCommands + dispatch.size() + 2);
+    auto buffer = commands(layout.firstCommands + dispatch.size());
     sceAgcDcbWriteData(&buffer, GraphicsMemory, 0, at(layout.label), &Done, 1, 0, 1);
-    auto output = std::make_shared<Output>();
-    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
-
     flip();
     Packet packet{layout.firstCommands, static_cast<std::uint32_t>(buffer.cursor_up - layout.firstCommands), 0, {}};
     check(sceAgcDriverSubmitDcb(&packet) == 0, "submission failed");
@@ -1651,6 +1648,15 @@ void testGpuWritableRange(const std::filesystem::path& tool) {
     flip();
     AgcDriverWaitIdle_nid_postfix();
     AgcDriver::GuestMemory::FlushGpuWrites(stored, expected.size());
+    return expected;
+}
+
+void testGpuWritableRange(const std::filesystem::path& tool) {
+    const auto layout = allocate();
+    const auto target = allocate(BlockBytes, 0, true, false);
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    const auto expected = storeLanes(layout, target.firstTarget);
     check(equal(target.firstTarget, expected), "the compute shader did not store into the range only the GPU may write");
 
     const auto capture = checkCapture(0);
@@ -1661,6 +1667,102 @@ void testGpuWritableRange(const std::filesystem::path& tool) {
     });
     check(recorded, "the capture did not record that only the GPU may write the range");
     check(replayed(tool, capture, target.firstTarget, expected.size()) == expected, "the replay did not store into the range only the GPU may write");
+}
+
+void testImportBudgetHeld(const std::filesystem::path& tool) {
+    constexpr std::uint64_t Budget = std::uint64_t{3} << 30u;
+    AgcDriverSetHostImportBudget_nid_postfix(Budget);
+    const auto layout = allocate();
+    const auto target = allocate();
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    const auto expected = storeLanes(layout, target.firstTarget);
+    check(equal(target.firstTarget, expected), "the compute shader did not store its lanes");
+    check(AgcDriverHostImportBudget_nid_postfix() == Budget, "the driver does not report the import budget the test set");
+
+    const auto capture = checkCapture(0);
+    const FrameCaptureReader reader(capture);
+    check(reader.Header().find("\"host_import_budget\":" + std::to_string(Budget)) != std::string::npos, "the capture did not record the title's host import budget");
+    const auto json = capture / "replay.json";
+    const auto log = capture / "replay.log";
+    auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict > \"" + json.string() + "\" 2> \"" + log.string() + "\"";
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+    _putenv_s("APS5_ADDRESS_COPY_MAX_MIB", "4096");
+#else
+    setenv("APS5_ADDRESS_COPY_MAX_MIB", "4096", 1);
+#endif
+    const auto code = std::system(command.c_str());
+#ifdef _WIN32
+    _putenv_s("APS5_ADDRESS_COPY_MAX_MIB", "");
+#else
+    unsetenv("APS5_ADDRESS_COPY_MAX_MIB");
+#endif
+    check(code == 0, "agc_frame_replay exited with " + std::to_string(code));
+    const auto logged = readFile(log);
+    const std::string notes(reinterpret_cast<const char*>(logged.data()), logged.size());
+    check(notes.find("[frame-replay] APS5_ADDRESS_COPY_MAX_MIB: the title ran with unset, this replay with \"4096\"") != std::string::npos, "the replay did not name a driver setting it runs with and the title did not: " + notes);
+    check(notes.find("APS5_NO_PIPELINE_JOURNAL:") == std::string::npos, "the replay named a setting it shares with the title");
+    const auto bytes = readFile(json);
+    const std::string line(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const auto expectedField = "\"host_import_budget_mib\":" + std::to_string(Budget >> 20u) + "}";
+    check(line.find(expectedField) != std::string::npos, "the replay did not hold the captured host import budget: " + line);
+}
+
+void testSteadyStart(const std::filesystem::path& tool) {
+    const auto layout = allocate();
+    const auto expected = pattern(83);
+    std::memcpy(layout.source, expected.data(), expected.size());
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    for (int frame = 0; frame < 3; ++frame) flip();
+    copy(layout.firstCommands, CommandBytes, layout.source, layout.firstTarget, layout.label);
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    check(equal(layout.firstTarget, expected), "the driver did not run the copy");
+    const auto capture = checkCapture(0);
+    const FrameCaptureReader reader(capture);
+    check(reader.Header().find("\"start_boundary\":3,") != std::string::npos, "the capture did not start after the boundary that armed it and two steady frames: " + reader.Header());
+    check(replayed(tool, capture, layout.firstTarget, DataBytes) == expected, "the replay did not run the copy recorded after the steady frames");
+}
+
+void testStoreReachCeiling(const std::filesystem::path& tool) {
+    const auto layout = allocate();
+    const auto target = allocate();
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    const auto expected = storeLanes(layout, target.firstTarget, LoadedAddressStoreCode, layout.source);
+    check(equal(target.firstTarget, expected), "the compute shader did not store its lanes through the addresses it loaded");
+
+    const auto capture = checkCapture(0);
+    const auto dump = capture / "dump.bin";
+    const auto log = capture / "ceiling.log";
+#ifdef _WIN32
+    _putenv_s("APS5_NARROW_STORE_REACH", "ceiling");
+#else
+    setenv("APS5_NARROW_STORE_REACH", "ceiling", 1);
+#endif
+    auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --dump " + std::to_string(at(target.firstTarget)) + ":" + std::to_string(expected.size()) + ":\"" + dump.string() + "\" 2> \"" + log.string() + "\"";
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
+    const auto code = std::system(command.c_str());
+#ifdef _WIN32
+    _putenv_s("APS5_NARROW_STORE_REACH", "");
+#else
+    unsetenv("APS5_NARROW_STORE_REACH");
+#endif
+    check(code == 0, "agc_frame_replay exited with " + std::to_string(code));
+    const auto bytes = readFile(log);
+    const std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    constexpr std::string_view Named = "[store-reach] ceiling (measurement only): the first address-storing use noted none of its ";
+    const auto line = text.find(Named);
+    check(line != std::string::npos, "the replay did not run the store-reach ceiling");
+    check(text.compare(line + Named.size(), 2, "0 ") != 0, "the ceiling dropped no address-store reach: " + text.substr(line, text.find('\n', line) - line));
+    check(readFile(dump) == expected, "the ceiling replay did not store the lanes");
 }
 
 void testQueueBusyPastPacing(const std::filesystem::path& tool) {
@@ -1782,11 +1884,11 @@ void testSettledBesideReleasedTail() {
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
-        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"mapper_window", testMapperWindowRange}, {"gpu_writable", testGpuWritableRange}};
+        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"mapper_window", testMapperWindowRange}, {"gpu_writable", testGpuWritableRange}, {"import_budget", testImportBudgetHeld}, {"steady_start", testSteadyStart}, {"store_reach_ceiling", testStoreReachCeiling}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|mapper_window|gpu_writable]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|mapper_window|gpu_writable|import_budget|steady_start|store_reach_ceiling]\n");
         return 2;
     }
     int status = 0;

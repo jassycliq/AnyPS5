@@ -51,6 +51,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#ifndef _WIN32
+extern char** environ;
+#endif
 
 namespace {
 
@@ -164,6 +167,86 @@ std::uint64_t headerNumber(const std::string& header, std::string_view key) {
 
 bool headerHas(const std::string& header, std::string_view key) {
     return header.find("\"" + std::string(key) + "\":") != std::string::npos;
+}
+
+void holdImportBudget(const std::string& header) {
+    constexpr unsigned MiB = 20;
+    std::uint64_t bytes = 0;
+    const char* source = "APS5_HOST_IMPORT_MIB";
+    if (const char* set = std::getenv("APS5_HOST_IMPORT_MIB"); set != nullptr) bytes = std::strtoull(set, nullptr, 10) << MiB;
+    if (bytes == 0 && headerHas(header, "host_import_budget")) {
+        bytes = headerNumber(header, "host_import_budget");
+        source = "the title's budget at the snapshot";
+    }
+    if (bytes == 0) {
+        std::fprintf(stderr, "[frame-replay] the capture does not record the title's host import budget, so the driver keeps its own, which follows this process's free memory; set APS5_HOST_IMPORT_MIB to hold it\n");
+        return;
+    }
+    AgcDriverSetHostImportBudget_nid_postfix(bytes);
+    const auto pinned = headerHas(header, "host_import_pinned") ? headerNumber(header, "host_import_pinned") : 0;
+    std::fprintf(stderr, "[frame-replay] host import budget held at %llu MiB from %s (the title had %llu MiB pinned then), not following this process's free memory\n", static_cast<unsigned long long>(bytes >> MiB), source, static_cast<unsigned long long>(pinned >> MiB));
+}
+
+std::map<std::string, std::string> titleSettings(const std::string& header) {
+    std::map<std::string, std::string> settings;
+    auto at = header.find("\"env\":{");
+    if (at == std::string::npos) return settings;
+    at += 7;
+    const auto text = [&]() -> std::optional<std::string> {
+        while (at < header.size() && (header[at] == ',' || header[at] == ' ')) ++at;
+        if (at >= header.size() || header[at] != '"') return std::nullopt;
+        std::string value;
+        for (++at; at < header.size() && header[at] != '"'; ++at) {
+            if (header[at] != '\\' || at + 1 >= header.size()) {
+                value += header[at];
+            } else if (header[++at] == 'u' && at + 4 < header.size()) {
+                value += static_cast<char>(std::strtoul(header.substr(at + 1, 4).c_str(), nullptr, 16));
+                at += 4;
+            } else {
+                value += header[at];
+            }
+        }
+        ++at;
+        return value;
+    };
+    while (const auto name = text()) {
+        if (at >= header.size() || header[at] != ':') break;
+        ++at;
+        const auto value = text();
+        if (!value) break;
+        settings.emplace(*name, *value);
+    }
+    return settings;
+}
+
+void noteSettingDifferences(const std::string& header) {
+    if (header.find("\"env\":{") == std::string::npos) return;
+    const auto title = titleSettings(header);
+    std::map<std::string, std::string> own;
+#ifdef _WIN32
+    char** entries = _environ;
+#else
+    char** entries = environ;
+#endif
+    for (; entries != nullptr && *entries != nullptr; ++entries) {
+        const std::string_view entry = *entries;
+        const auto equals = entry.find('=');
+        if (entry.starts_with("APS5_") && equals != std::string_view::npos) own.emplace(std::string(entry.substr(0, equals)), std::string(entry.substr(equals + 1)));
+    }
+    std::set<std::string> names;
+    for (const auto& [name, value] : title) names.insert(name);
+    for (const auto& [name, value] : own) names.insert(name);
+    std::size_t differing = 0;
+    for (const auto& name : names) {
+        if (name.starts_with("APS5_FRAME_CAPTURE") || name == "APS5_HEADLESS_PIPELINE_CACHE") continue;
+        const auto theirs = title.find(name);
+        const auto ours = own.find(name);
+        if (theirs != title.end() && ours != own.end() && theirs->second == ours->second) continue;
+        const auto quoted = [](const auto& found, const auto& map) { return found == map.end() ? std::string("unset") : "\"" + found->second + "\""; };
+        std::fprintf(stderr, "[frame-replay] %s: the title ran with %s, this replay with %s\n", name.c_str(), quoted(theirs, title).c_str(), quoted(ours, own).c_str());
+        ++differing;
+    }
+    if (differing != 0) std::fprintf(stderr, "[frame-replay] %zu APS5_ settings differ from the title's; a driver setting that differs can change what the replay measures\n", differing);
 }
 
 bool inMapperWindow(const FrameMemoryChunk& chunk) {
@@ -1688,6 +1771,8 @@ int run(const Options& options) {
     relaunchIfHostRegionBlocks(reader);
 #endif
     if (reader.Truncated()) std::fprintf(stderr, "[frame-replay] the capture is truncated; replaying the complete records\n");
+    noteSettingDifferences(reader.Header());
+    holdImportBudget(reader.Header());
     AgcDriverTrackRewindTails_nid_postfix();
     auto skipped = restoreMemory(reader);
     auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
@@ -1778,14 +1863,14 @@ int run(const Options& options) {
         frames += measured.frames;
     }
     const auto slowest = frameMs.empty() ? 0.0 : *std::max_element(frameMs.begin(), frameMs.end());
-    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f}\n",
+    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"host_import_budget_mib\":%llu}\n",
                 frames, seconds, seconds > 0 ? static_cast<double>(frames) / seconds : 0.0, percentile(frameMs, 0.5), percentile(frameMs, 0.9), slowest, frameList.c_str(), passList.c_str(),
                 static_cast<unsigned long long>(replay.keptReservations.load()),
                 static_cast<unsigned long long>(replay.submits.load()), static_cast<double>(replay.deltaBytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.keptWords.load()), static_cast<unsigned long long>(replay.parkRestores.load()), static_cast<unsigned long long>(replay.paceTimeouts.load()),
                 replay.paceWaitedSeconds(), static_cast<unsigned long long>(replay.staleRegistrations.load()), static_cast<unsigned long long>(replay.failedRegistrations.load()),
                 static_cast<double>(replay.skipped.bytes) / (1024.0 * 1024.0), replay.threads, static_cast<unsigned long long>(replay.earlyReleases.load()), static_cast<unsigned long long>(replay.lateReleases.load()),
                 static_cast<unsigned long long>(replay.syntheticReleases.load()),
-                static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds);
+                static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds, static_cast<unsigned long long>(AgcDriverHostImportBudget_nid_postfix() >> 20u));
     std::fflush(stdout);
     AgcDriver::ReportNanSpeculationCounters("replay");
     return replay.unfinished == 0 ? 0 : 3;

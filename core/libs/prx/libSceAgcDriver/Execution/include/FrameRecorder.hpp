@@ -18,6 +18,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <optional>
 #include <vector>
 
 namespace AgcDriver {
@@ -81,6 +82,7 @@ private:
     void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {});
     void frameBoundaryLocked();
     bool triggered();
+    bool steadyNow(std::chrono::steady_clock::time_point now, std::chrono::steady_clock::duration frame);
     void start();
     void finish();
     void snapshot(const Range& range);
@@ -126,6 +128,8 @@ private:
     inline static std::function<bool()> startIdleWaitForTest;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t readTrapBytes = 0;
+    std::uint64_t importBudget = 0;
+    std::uint64_t importPinned = 0;
     std::uint64_t unreadableReported = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t allocationsGeneration = 0;
@@ -133,6 +137,10 @@ private:
     std::vector<std::string> warnings;
     std::chrono::steady_clock::time_point origin;
     std::chrono::steady_clock::time_point startedAt;
+    std::optional<FrameSteadyGate> steady;
+    bool steadyArmed = false;
+    std::chrono::steady_clock::time_point lastBoundaryAt;
+    std::chrono::steady_clock::time_point steadyNoticeAt;
 };
 
 }

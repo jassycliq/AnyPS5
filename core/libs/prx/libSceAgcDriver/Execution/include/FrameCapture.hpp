@@ -9,7 +9,9 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -172,6 +174,44 @@ private:
     std::uint64_t completed = 0;
     std::chrono::milliseconds still;
     std::chrono::milliseconds limit;
+};
+
+class FrameSteadyGate {
+public:
+    FrameSteadyGate(std::uint64_t frames, std::chrono::milliseconds minimum, std::chrono::milliseconds maximum) : frames(frames), minimum(minimum), maximum(maximum) {
+        if (frames == 0 || maximum.count() <= 0 || minimum > maximum) throw std::invalid_argument("frame capture: APS5_FRAME_CAPTURE_STEADY needs <frames>:<minimum ms>:<maximum ms> with at least one frame and a minimum not above the maximum");
+    }
+
+    static std::optional<FrameSteadyGate> Parse(const char* text) {
+        if (text == nullptr || *text == '\0') return std::nullopt;
+        const std::string value(text);
+        const auto first = value.find(':');
+        const auto second = first == std::string::npos ? std::string::npos : value.find(':', first + 1);
+        const auto number = [&](std::size_t begin, std::size_t end) -> std::uint64_t {
+            const auto part = value.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+            if (part.empty() || part.find_first_not_of("0123456789") != std::string::npos) throw std::invalid_argument("frame capture: APS5_FRAME_CAPTURE_STEADY is not <frames>:<minimum ms>:<maximum ms>: " + value);
+            return std::stoull(part);
+        };
+        if (second == std::string::npos) number(0, 0);
+        return FrameSteadyGate(number(0, first), std::chrono::milliseconds(number(first + 1, second)), std::chrono::milliseconds(number(second + 1, std::string::npos)));
+    }
+
+    bool Observe(std::chrono::steady_clock::duration frame) {
+        run = frame >= minimum && frame <= maximum ? run + 1 : 0;
+        return run >= frames;
+    }
+
+    void Reset() { run = 0; }
+    std::uint64_t Run() const { return run; }
+    std::uint64_t Frames() const { return frames; }
+    std::chrono::milliseconds Minimum() const { return minimum; }
+    std::chrono::milliseconds Maximum() const { return maximum; }
+
+private:
+    std::uint64_t frames;
+    std::chrono::milliseconds minimum;
+    std::chrono::milliseconds maximum;
+    std::uint64_t run = 0;
 };
 
 std::string_view FrameCallName(FrameCallKind kind);

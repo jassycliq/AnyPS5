@@ -8618,12 +8618,13 @@ namespace {
 // 16 MiB (APS5_NARROW_STORE_SPAN_KIB), so allocations sliding inside a pool stay in one span.
 namespace StoreReach {
 
-enum class Mode { Off, Shadow, Live };
+enum class Mode { Off, Shadow, Live, Ceiling };
 
 Mode ModeSetting() {
     static const Mode mode = [] {
         const char* value = std::getenv("APS5_NARROW_STORE_REACH");
         if (value == nullptr || *value == '\0' || std::string_view(value) == "0") return Mode::Off;
+        if (std::string_view(value) == "ceiling") return Mode::Ceiling;
         return std::string_view(value) == "shadow" ? Mode::Shadow : Mode::Live;
     }();
     return mode;
@@ -8686,6 +8687,7 @@ struct State {
     std::unordered_map<std::uint64_t, Program> programs;
     Window window;
     unsigned missPrints = 0;
+    bool ceilingNamed = false;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
 
@@ -8827,7 +8829,11 @@ void Narrow(std::uint64_t programAddress, std::uint64_t firstStage, bool complet
         reach.window.keptBytes += reachBytes;
         if (program != nullptr) ++program->fullSubmissions;
     };
-    if (program == nullptr) full(reach.window.fullNoProgram);
+    if (mode == Mode::Ceiling) {
+        ++reach.window.emptySubmissions;
+        if (!std::exchange(reach.ceilingNamed, true)) std::fprintf(stderr, "[store-reach] ceiling (measurement only): the first address-storing use noted none of its %llu KiB reach, and no later use notes any\n", static_cast<unsigned long long>(reachBytes >> 10u));
+        reachable.clear();
+    } else if (program == nullptr) full(reach.window.fullNoProgram);
     else if (!completes) full(reach.window.fullNoCompletion);
     else if (program->demoted) full(reach.window.fullDemoted);
     else if (!program->narrowed) full(reach.window.fullLearning);
@@ -8853,10 +8859,10 @@ void Narrow(std::uint64_t programAddress, std::uint64_t firstStage, bool complet
     const auto& w = reach.window;
     const auto fullTotal = w.fullNoProgram + w.fullNoCompletion + w.fullLearning + w.fullDemoted;
     std::fprintf(stderr, "[store-reach] %s, %llu KiB spans, soak %u: programs learning %zu, narrowed %zu, empty-store %zu, demoted %zu; submissions narrowed %llu, empty %llu, full reach %llu (no program %llu, no completion %llu, learning %llu, demoted %llu); reach noted %llu of %llu MiB%s; heap mirror spans noted %llu of %llu MiB; finished uses checked %llu, unchecked %llu; misses outside spans %llu, overflow or unchecked %llu; re-learns on remap %llu\n",
-        mode == Mode::Live ? "live" : "shadow", static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), Soak(), learning, narrowed, empty, demoted,
+        mode == Mode::Ceiling ? "ceiling (measurement only: no use notes its address-store reach)" : mode == Mode::Live ? "live" : "shadow", static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), Soak(), learning, narrowed, empty, demoted,
         static_cast<unsigned long long>(w.narrowedSubmissions), static_cast<unsigned long long>(w.emptySubmissions), static_cast<unsigned long long>(fullTotal),
         static_cast<unsigned long long>(w.fullNoProgram), static_cast<unsigned long long>(w.fullNoCompletion), static_cast<unsigned long long>(w.fullLearning), static_cast<unsigned long long>(w.fullDemoted),
-        static_cast<unsigned long long>(w.keptBytes >> 20u), static_cast<unsigned long long>(w.reachBytes >> 20u), mode == Mode::Live ? "" : " (would be; shadow notes all)",
+        static_cast<unsigned long long>(w.keptBytes >> 20u), static_cast<unsigned long long>(w.reachBytes >> 20u), mode == Mode::Shadow ? " (would be; shadow notes all)" : "",
         static_cast<unsigned long long>(w.mirrorKept >> 20u), static_cast<unsigned long long>(w.mirrorBytes >> 20u),
         static_cast<unsigned long long>(w.verified), static_cast<unsigned long long>(w.unverified), static_cast<unsigned long long>(w.missesOutside), static_cast<unsigned long long>(w.missesOverflow), static_cast<unsigned long long>(w.relearned));
     if (!busiest.empty()) {

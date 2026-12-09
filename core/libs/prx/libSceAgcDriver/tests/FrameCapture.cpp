@@ -404,6 +404,28 @@ void testSettleWatch() {
     check(FrameSettleWatch::StillTimeout == 10s && FrameSettleWatch::Limit == 600s, "the settle watch defaults are not the replay's pacing times");
 }
 
+void testSteadyGate() {
+    using AgcDriver::FrameSteadyGate;
+    using namespace std::chrono_literals;
+    check(!FrameSteadyGate::Parse(nullptr) && !FrameSteadyGate::Parse(""), "an unset steady gate was parsed as set");
+    const auto rejects = [](const char* text) {
+        try {
+            FrameSteadyGate::Parse(text);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    for (const char* text : {"3", "3:2000", "x:1:2", "3:-1:2", "0:1:2", "3:7000:6000", "3:0:0", "3:1:2:4"}) check(rejects(text), std::string("the steady gate accepted ") + text);
+    auto gate = FrameSteadyGate::Parse("3:2000:6000");
+    check(gate && gate->Frames() == 3 && gate->Minimum() == 2000ms && gate->Maximum() == 6000ms, "the steady gate did not parse frames, minimum and maximum");
+    check(!gate->Observe(16ms) && !gate->Observe(16ms), "loading-screen frames below the band counted as steady");
+    check(!gate->Observe(3s) && !gate->Observe(4s), "the steady gate opened before its third frame in the band");
+    check(!gate->Observe(120s) && gate->Run() == 0, "a stalled frame above the band did not restart the run");
+    check(!gate->Observe(2s) && !gate->Observe(6s) && gate->Observe(5s), "three frames in a row inside the band, edges included, did not open the gate");
+    check(gate->Observe(3s), "the gate closed again on a fourth steady frame");
+}
+
 int main(int argc, char** argv) {
     const auto root = std::filesystem::temp_directory_path() / ("aps5-frame-capture-test-" + std::to_string(getpid()));
     std::filesystem::remove_all(root);
@@ -417,6 +439,7 @@ int main(int argc, char** argv) {
     testAllZero();
     testReadAroundRanges();
     testSettleWatch();
+    testSteadyGate();
     testRoundTrip(root / "capture");
     testTruncated(root / "capture", root / "truncated");
     testVersionOne(root / "capture", root / "version-one");

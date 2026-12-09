@@ -2027,6 +2027,55 @@ const Remembered* rememberedRun(const std::map<std::pair<std::uint64_t, std::uin
 }
 
 constexpr std::uint64_t HotRunMaxBytes = 32ull << 20u;
+
+struct LargeImportExit {
+    std::uint64_t base = 0;
+    std::uint64_t bytes = 0;
+    const char* reason = nullptr;
+    ImportRequester requester = ImportRequester::Map;
+    bool joined = false;
+    std::chrono::steady_clock::time_point at{};
+};
+
+struct LargeImportExits {
+    std::mutex mutex;
+    std::array<LargeImportExit, 16> recent{};
+    std::size_t next = 0;
+    std::map<std::tuple<std::uint64_t, std::uint64_t, const char*>, std::uint64_t> seen;
+};
+
+LargeImportExits& LargeExits() {
+    static auto* exits = new LargeImportExits();
+    return *exits;
+}
+
+void noteLargeImportExit(std::uint64_t base, std::uint64_t bytes, bool joined, ImportRequester requester, const char* reason, const char* detail = "") {
+    if (bytes <= HotRunMaxBytes) return;
+    auto& exits = LargeExits();
+    std::uint64_t count = 0;
+    {
+        std::lock_guard lock(exits.mutex);
+        exits.recent[exits.next++ % exits.recent.size()] = LargeImportExit{base, bytes, reason, requester, joined, std::chrono::steady_clock::now()};
+        if (exits.seen.size() > 4096) exits.seen.clear();
+        count = ++exits.seen[{base, bytes, reason}];
+    }
+    if ((count & (count - 1)) != 0) return;
+    std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx (%llu MiB, %s, by %s) not made: %s%s (#%llu for this run and reason)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20u), joined ? "a join across allocations" : "one run", ImportRequesterName(requester), reason, detail, static_cast<unsigned long long>(count));
+}
+
+std::string largeImportExitOver(std::uint64_t begin, std::uint64_t end) {
+    auto& exits = LargeExits();
+    std::lock_guard lock(exits.mutex);
+    const LargeImportExit* newest = nullptr;
+    for (const auto& exit : exits.recent) {
+        if (exit.reason == nullptr || exit.base >= end || exit.base + exit.bytes <= begin) continue;
+        if (newest == nullptr || exit.at > newest->at) newest = &exit;
+    }
+    if (newest == nullptr) return "no large import attempt over it recorded";
+    char text[320];
+    std::snprintf(text, sizeof(text), "%s (0x%llx+0x%llx, %s, by %s, %.0f ms before)", newest->reason, static_cast<unsigned long long>(newest->base), static_cast<unsigned long long>(newest->bytes), newest->joined ? "join" : "run", ImportRequesterName(newest->requester), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - newest->at).count());
+    return text;
+}
 constexpr std::uint64_t HotTierBytes = 2 * HotRunMaxBytes;
 constexpr std::uint64_t HotImportNeeds = 2;
 std::atomic<std::uint64_t> hotTierOverride{0};
@@ -2889,8 +2938,14 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
     if (const auto* low = peekImport(state, begin, begin + 1); low != nullptr && low->joined) begin = low->base;
     if (const auto* high = peekImport(state, end - 1, end); high != nullptr && high->joined) end = high->base + high->bytes;
     auto run = joinedRun(lease, begin, end, straddling);
-    if (run.ranges.empty()) return nullptr;
-    if (const auto failed = state.failedJoins.find(run.base); failed != state.failedJoins.end() && sameRun(failed->second, run)) return nullptr;
+    if (run.ranges.empty()) {
+        noteLargeImportExit(begin, end - begin, true, ImportRequester::Join, "not a run of allocations a join may cover");
+        return nullptr;
+    }
+    if (const auto failed = state.failedJoins.find(run.base); failed != state.failedJoins.end() && sameRun(failed->second, run)) {
+        noteLargeImportExit(run.base, run.bytes, true, ImportRequester::Join, "this join failed before and is not retried until the registry changes there");
+        return nullptr;
+    }
     const auto existing = state.imports.find(run.base);
     const bool existed = existing != state.imports.end() && sameRun(existing->second, run);
     const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, true, ImportRequester::Join);
@@ -2927,19 +2982,23 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const bool stepDown = !joined && run.ranges.size() > 1 && importWindow.load(std::memory_order_relaxed) != 0;
     const bool hotRun = state.hotAdmit && bytes <= HotRunMaxBytes;
     const auto alignment = context.hostImportAlignment;
+    const auto gaveUp = [&](const char* reason, const char* detail = "") -> const HostImport* {
+        noteLargeImportExit(base, bytes, joined, requester, reason, detail);
+        return nullptr;
+    };
     if (joined && (alignment == 0 || base % alignment != 0 || bytes % alignment != 0)) {
         failures.insert_or_assign(base, ImportFailure{base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end())});
-        return nullptr;
+        return gaveUp("not aligned to the host import alignment");
     }
     if (const auto found = state.imports.find(base); found != state.imports.end() && sameRun(found->second, run)) {
         found->second.lastUse = ++state.useCounter;
         noteImportUse(state, found->second, address, end != 0 ? end : address);
         return &found->second;
     }
-    if (alignment == 0 || base % alignment != 0 || bytes % alignment != 0) return nullptr;
-    if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0 && bytes > limit) return nullptr;
+    if (alignment == 0 || base % alignment != 0 || bytes % alignment != 0) return gaveUp("not aligned to the host import alignment");
+    if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0 && bytes > limit) return gaveUp("larger than the device's largest allocation");
     if (const auto failed = failures.find(base); !stepDown && failed != failures.end()) {
-        if (sameRun(failed->second, run)) return nullptr;
+        if (sameRun(failed->second, run)) return gaveUp("it failed before and is not retried until the registry changes there");
         failures.erase(failed);
     }
     // A promoted run may fill the reserve; every other import stops at the normal line effectiveBudget returns.
@@ -2954,6 +3013,11 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             ++counts.remembered;
             if (!joined) oweGrowth(context, state, lease, base, bytes, GrowthBlock::Budget, budget);
             const auto room = remembered->second.room - std::min(remembered->second.room, remembered->second.budget - budget);
+            if (bytes > HotRunMaxBytes) {
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), "; refused at %llu MiB pinned of %llu MiB, the budget now %llu MiB", static_cast<unsigned long long>(remembered->second.pinnedBytes >> 20u), static_cast<unsigned long long>(remembered->second.budget >> 20u), static_cast<unsigned long long>(budget >> 20u));
+                noteLargeImportExit(base, bytes, joined, requester, "refused over budget before and that refusal still stands", detail);
+            }
             if (stepDown && containing != run.ranges.end() && room >= (*containing)->bytes) return importAllocation(context, state, address, lease, requester, end, evict, std::min(bytes / 2, room));
             return nullptr;
         }
@@ -2967,10 +3031,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #endif
         const auto watches = GuestMemory::UnwatchSerial();
         const std::pair key{base, bytes};
-        if (const auto refused = state.gateRefusals.find(key); refused != state.gateRefusals.end() && refused->second.commits == commits && refused->second.watches == watches && sameRun(refused->second, run)) return nullptr;
+        if (const auto refused = state.gateRefusals.find(key); refused != state.gateRefusals.end() && refused->second.commits == commits && refused->second.watches == watches && sameRun(refused->second, run)) return gaveUp("refused by the render target gate before");
         if (!importStaysWatched(context, state, run)) {
             state.gateRefusals.insert_or_assign(key, GateRefusal{base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end()), commits, watches});
-            return nullptr;
+            return gaveUp("refused by the render target gate");
         }
         state.gateRefusals.erase(key);
     }
@@ -2988,6 +3052,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     for (auto it = first; it != state.imports.end() && it->first < base + bytes; ++it) {
         if (held(it->second)) {
             oweGrowth(context, state, lease, base, bytes, GrowthBlock::Held, budget);
+            noteLargeImportExit(base, bytes, joined, requester, "an import it would replace is held by this build");
             return stepDown ? importAllocation(context, state, address, lease, requester, end, evict, bytes / 2) : nullptr;
         }
         if (!it->second.label) replaced += it->second.pinnedBytes;
@@ -3027,6 +3092,11 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             }
         }
         noteHeadroom(state, budget, bytes, false);
+        if (bytes > HotRunMaxBytes) {
+            char detail[256];
+            std::snprintf(detail, sizeof(detail), "; %llu MiB pinned (%llu retired, %llu in the imports it replaces, %s), budget %llu MiB, %llu MiB evictable, retire credit %s", static_cast<unsigned long long>(pinned >> 20u), static_cast<unsigned long long>(retired >> 20u), static_cast<unsigned long long>(replaced >> 20u), immediate ? "those counted as gone" : "those still counted", static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(evictable >> 20u), importRetireCredit.load(std::memory_order_relaxed) ? "on" : "off");
+            noteLargeImportExit(base, bytes, joined, requester, "over budget", detail);
+        }
         // A refused import turns every later use of the range into CPU copies, so say so.
         static auto lastReport = std::chrono::steady_clock::now() - std::chrono::seconds(60);
         ++counts.refused;
@@ -3056,7 +3126,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         return nullptr;
     }
     const UntrappedImport untrapped(base, bytes);
-    if (!untrapped.Held()) return nullptr;
+    if (!untrapped.Held()) return gaveUp("read traps over its pages");
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
     ImportConstruction owner(context, base, bytes);
     auto& entry = owner.entry;
@@ -3065,13 +3135,15 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     entry.memoryBase = base;
     entry.pinnedBytes = bytes;
     entry.backingSerial = entry.ranges.size() == 1 ? entry.range->backingSerial : 0;
-    const auto failedBlockImport = [&]() -> const HostImport* {
+    const auto failedBlockImport = [&](const char* reason) -> const HostImport* {
+        noteLargeImportExit(base, bytes, joined, requester, reason, ", so a smaller block is tried");
         ++counts.failed;
         state.failedBlocks.insert_or_assign(std::pair{base, bytes}, ImportFailure{base, bytes, GuestAllocations::Mapped(entry.ranges.begin(), entry.ranges.end())});
         return importAllocation(context, state, address, lease, requester, end, evict);
     };
-    const auto failedImport = [&]() -> const HostImport* {
-        if (stepDown) return failedBlockImport();
+    const auto failedImport = [&](const char* reason) -> const HostImport* {
+        if (stepDown) return failedBlockImport(reason);
+        noteLargeImportExit(base, bytes, joined, requester, reason);
         ++counts.failed;
         failures.insert_or_assign(base, ImportFailure{base, bytes, GuestAllocations::Mapped(entry.ranges.begin(), entry.ranges.end())});
         if (!joined) oweGrowth(context, state, lease, base, bytes, GrowthBlock::Failed, budget);
@@ -3081,9 +3153,9 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     // Drivers pin imported pages, so every page must be committed and accessible.
     const GuestArena::HostImportAccess importAccess(reinterpret_cast<void*>(base), static_cast<std::size_t>(bytes));
     const auto pages = importPages(base, bytes);
-    if (!pages.committed) return failedImport();
+    if (!pages.committed) return failedImport("not every page is committed");
     const bool writable = pages.writable;
-    if (!writable && pages.readOnly) return failedImport();
+    if (!writable && pages.readOnly) return failedImport("read-only pages");
     if (!writable) {
         if (pages.refused.BaseAddress != nullptr) {
             char text[256];
@@ -3091,6 +3163,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             throw std::runtime_error(text);
         }
         if (stepDown && !pages.shared) {
+            noteLargeImportExit(base, bytes, joined, requester, "not every page is writable and it spans allocations", ", so a smaller block is tried");
             state.failedBlocks.insert_or_assign(std::pair{base, bytes}, ImportFailure{base, bytes, GuestAllocations::Mapped(entry.ranges.begin(), entry.ranges.end())});
             return importAllocation(context, state, address, lease, requester, end, evict);
         }
@@ -3103,14 +3176,14 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         } catch (const std::runtime_error&) {
             if (entry.ranges.size() == 1) {
                 if (!boundsRefused) throw;
-                return failedImport();
+                return failedImport("its alias mapping was refused");
             }
-            return joined ? failedImport() : failedBlockImport();
+            return joined ? failedImport("its alias mapping failed") : failedBlockImport("its alias mapping failed");
         }
-        if (entry.alias == nullptr) return nullptr;
+        if (entry.alias == nullptr) return gaveUp("no alias mapping was made for its pages");
     }
 #else
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(base), static_cast<std::size_t>(bytes), true)) return failedImport();
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(base), static_cast<std::size_t>(bytes), true)) return failedImport("pages not accessible");
 #endif
     VkResult result = VK_SUCCESS;
     const char* step = nullptr;
@@ -3140,7 +3213,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #endif
         return step == nullptr;
     }, watchedHostPointer);
-    if (step == readTrapped) return nullptr;
+    if (step == readTrapped) return gaveUp("read traps found while its pages were being watched");
 #ifndef _WIN32
     if (dmaBufOnly) {
         const bool hostFallback = GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
@@ -3156,7 +3229,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         }, watchedDmaBuf);
         const bool refused = step != nullptr && (std::strcmp(step, "UDMABUF_CREATE") == 0 || std::strcmp(step, "UDMABUF_CREATE_LIST") == 0);
         if (step != nullptr && (refused || hostFallback)) {
-            if (requester == ImportRequester::ColorTarget && !watchedHostPointer) return failedImport();
+            if (requester == ImportRequester::ColorTarget && !watchedHostPointer) return failedImport("the dma-buf import was refused");
             std::fprintf(stderr, "[gpu] dma-buf import of 0x%llx+0x%llx %s at %s; host-pointer import\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), refused ? "refused by udmabuf" : "of flexible memory failed", step);
             discardFailedImport(context, entry);
             GuestMemory::ImportWatched(base, bytes, [&] {
@@ -3235,9 +3308,9 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             std::fclose(maps);
         }
 #endif
-        return failedImport();
+        return failedImport("the Vulkan import failed");
     }
-    if (requester == ImportRequester::ColorTarget && !GuestMemory::Watched(base, static_cast<std::size_t>(bytes))) return failedImport();
+    if (requester == ImportRequester::ColorTarget && !GuestMemory::Watched(base, static_cast<std::size_t>(bytes))) return failedImport("its pages are no longer watched");
     first = state.imports.lower_bound(base);
     if (first != state.imports.begin() && std::prev(first)->second.base + std::prev(first)->second.bytes > base) --first;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
@@ -10975,7 +11048,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
                 bigRead.emplace();
                 std::uint64_t backedBytes = 0;
                 for (const auto& [first, last] : region.backed) backedBytes += last - first;
-                std::fprintf(stderr, "[bigcopy] #%llu copy of 0x%llx+0x%llx (%llu MiB) region 0x%llx+0x%llx sparse=%d written=%d writable=%d hostBacked=%d addressable=%d inImport=%d backed=%llu MiB pieces=%zu\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(allocated), static_cast<unsigned long long>(allocated >> 20), static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(bytes), region.sparse ? 1 : 0, written ? 1 : 0, region.writable ? 1 : 0, region.hostBacked ? 1 : 0, addressable ? 1 : 0, inImport ? 1 : 0, static_cast<unsigned long long>(backedBytes >> 20), region.backed.size());
+                std::fprintf(stderr, "[bigcopy] #%llu copy of 0x%llx+0x%llx (%llu MiB) region 0x%llx+0x%llx sparse=%d written=%d writable=%d hostBacked=%d addressable=%d inImport=%d backed=%llu MiB pieces=%zu; last import attempt over it: %s\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(allocated), static_cast<unsigned long long>(allocated >> 20), static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(bytes), region.sparse ? 1 : 0, written ? 1 : 0, region.writable ? 1 : 0, region.hostBacked ? 1 : 0, addressable ? 1 : 0, inImport ? 1 : 0, static_cast<unsigned long long>(backedBytes >> 20), region.backed.size(), largeImportExitOver(region.begin, region.end).c_str());
             }
         }
         region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage);

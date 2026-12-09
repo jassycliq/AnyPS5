@@ -19,7 +19,9 @@
 #include <stdexcept>
 #include <string>
 
-#if defined(__linux__)
+#if defined(_WIN32)
+#include <io.h>
+#elif defined(__linux__)
 #include <unistd.h>
 #endif
 
@@ -28,7 +30,7 @@ namespace {
 using namespace AgcDriver::Graphics;
 namespace Memory = AgcDriver::GuestMemory;
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
 constexpr std::size_t Piece = 65536;
 constexpr std::size_t Low = std::size_t{16} << 20u;
 constexpr std::size_t Bytes = std::size_t{64} << 20u;
@@ -161,7 +163,7 @@ int JoinStoresReadTrappedImages() {
         return VulkanTestSkipped;
     }
     if (!trappedImage) {
-        std::cout << "skipped, the label did not trap the image's reads (no userfaultfd read traps)\n";
+        std::cout << "skipped, the label did not trap the image's reads\n";
         return VulkanTestSkipped;
     }
     if (!joined) throw std::runtime_error("a large region across two allocations was copied instead of joined: the join met a label read trap and the trapped image was not stored first");
@@ -273,7 +275,7 @@ int SmallJoinAfterLabelStore() {
         return VulkanTestSkipped;
     }
     if (!trappedImage) {
-        std::cout << "skipped, the label did not trap the image's reads (no userfaultfd read traps)\n";
+        std::cout << "skipped, the label did not trap the image's reads\n";
         return VulkanTestSkipped;
     }
     if (joinedAtFirst) throw std::runtime_error("a small join across two imports was made over a label read trap at the first upload");
@@ -292,14 +294,14 @@ int SmallJoinAfterLabelStore() {
 
 int main() {
     try {
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
         const auto large = JoinStoresReadTrappedImages();
         const auto small = SmallJoinAfterLabelStore();
         if (large != 0 && large != VulkanTestSkipped) return large;
         if (small != 0 && small != VulkanTestSkipped) return small;
         return large == VulkanTestSkipped && small == VulkanTestSkipped ? VulkanTestSkipped : 0;
 #else
-        std::cout << "skipped, the read traps this test sets are the Linux ones\n";
+        std::cout << "skipped, this platform has no label read traps over host imports\n";
         return 77;
 #endif
     } catch (const std::exception& error) {

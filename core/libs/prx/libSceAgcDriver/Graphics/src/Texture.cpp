@@ -8984,6 +8984,38 @@ void StorageTexture::storeTrappedOverlaps(const char* reason) {
 #endif
 }
 
+StorageTexture::TrappedStores StorageTexture::StoreReadTrapped(std::uint64_t address, std::size_t bytes, const char* reason) {
+    TrappedStores result;
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!labelTrapsSet.load(std::memory_order_relaxed) || bytes == 0) return result;
+    std::vector<std::shared_ptr<StorageTexture>> trapped;
+    {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        for (auto* texture : pending.textures) {
+            if (!texture->readTrapped.load(std::memory_order_acquire) || !texture->overlaps(address, bytes)) continue;
+            if (auto alive = texture->weak_from_this().lock()) trapped.push_back(std::move(alive));
+        }
+    }
+    result.trapped = trapped.size();
+    for (const auto& texture : trapped) {
+        const auto base = texture->descriptor.baseAddress;
+        const auto size = static_cast<std::size_t>(texture->guestBytes);
+        if (AgcDriver::DriverDetail::DrawPipeline::HeldReads(base, size)) {
+            ++result.held;
+            continue;
+        }
+        static_cast<void>(FlushPending(base, size, nullptr, reason));
+        if (!texture->readTrapped.load(std::memory_order_acquire)) ++result.released;
+    }
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    static_cast<void>(reason);
+#endif
+    return result;
+}
+
 void StorageTexture::writeBack(std::uint64_t address, std::size_t bytes) {
     if (readTrapped.load(std::memory_order_acquire)) {
         address = descriptor.baseAddress;

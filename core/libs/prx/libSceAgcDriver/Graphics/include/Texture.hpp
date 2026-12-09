@@ -374,6 +374,12 @@ public:
     static constexpr std::uint64_t OccasionalStoreBytes = 1024 * 1024;
     static constexpr std::uint64_t OccasionalWriteFlips = 8;
     static std::size_t StoreSmallPending(const char* reason);
+    struct TrappedStores {
+        std::size_t trapped = 0;
+        std::size_t released = 0;
+        std::size_t held = 0;
+    };
+    static TrappedStores StoreReadTrapped(std::uint64_t address, std::size_t bytes, const char* reason);
     static void StoreReadbackBeforeLabel(const char* reason, VkDevice device = VK_NULL_HANDLE);
     // Unless APS5_NO_LABEL_READBACK_PREWAIT is set (and only with the unlocked site sync): before a hold records its queued
     // labels, finishes the address-based batches whose leases StoreReadbackBeforeLabel would wait for

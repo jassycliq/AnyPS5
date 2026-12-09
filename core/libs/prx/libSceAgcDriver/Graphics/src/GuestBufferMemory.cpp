@@ -2076,6 +2076,21 @@ std::string largeImportExitOver(std::uint64_t begin, std::uint64_t end) {
     std::snprintf(text, sizeof(text), "%s (0x%llx+0x%llx, %s, by %s, %.0f ms before)", newest->reason, static_cast<unsigned long long>(newest->base), static_cast<unsigned long long>(newest->bytes), newest->joined ? "join" : "run", ImportRequesterName(newest->requester), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - newest->at).count());
     return text;
 }
+
+void noteJoinOverReadTraps(std::uint64_t base, std::uint64_t bytes, std::uint64_t region, const StorageTexture::TrappedStores& stores, const char* outcome) {
+    static std::atomic<std::uint64_t> joins{0};
+    const auto count = joins.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count > 32 && (count & (count - 1)) != 0) return;
+    std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB, for a %llu MiB region) had read traps over it: %zu trapped images, %zu stored and released, %zu held by queued draw reads; then %s (#%llu)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(region >> 20u), stores.trapped, stores.released, stores.held, outcome, static_cast<unsigned long long>(count));
+}
+
+void noteSamePagesJoin(std::uint64_t base, std::uint64_t bytes, std::uint64_t replaced, std::uint64_t pinned, std::uint64_t budget) {
+    static std::atomic<std::uint64_t> joins{0};
+    const auto count = joins.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count > 8 && (count & (count - 1)) != 0) return;
+    std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) pins only pages the %llu MiB of imports it replaces already pin: counted those as gone, so it was made at %llu MiB pinned against a %llu MiB budget; they stay pinned beside it until the work holding them completes (#%llu)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(replaced >> 20u), static_cast<unsigned long long>(pinned >> 20u), static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(count));
+}
+
 constexpr std::uint64_t HotTierBytes = 2 * HotRunMaxBytes;
 constexpr std::uint64_t HotImportNeeds = 2;
 std::atomic<std::uint64_t> hotTierOverride{0};
@@ -3041,6 +3056,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     auto first = state.imports.lower_bound(base);
     if (first != state.imports.begin() && std::prev(first)->second.base + std::prev(first)->second.bytes > base) --first;
     std::uint64_t replaced = 0;
+    auto covered = base;
     // A join may replace imports this build already looked up: it runs before any region confirms an import
     // (UploadFinish's pre-pass re-resolves every pointer after it), and a retired import stays alive through the
     // hold (KeepThroughHold). Refusing it there would keep the run copied for good.
@@ -3056,7 +3072,9 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             return stepDown ? importAllocation(context, state, address, lease, requester, end, evict, bytes / 2) : nullptr;
         }
         if (!it->second.label) replaced += it->second.pinnedBytes;
+        if (it->second.base <= covered) covered = std::max(covered, it->second.base + it->second.bytes);
     }
+    const bool samePages = joined && covered >= base + bytes;
     const bool freed = retireFreesAtOnce(true);
     const auto pinned = pinnedTotal(state);
     const auto retired = pinned - budgetedLive(state);
@@ -3067,7 +3085,8 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const bool largeEvicts = !freed && evict && requester != ImportRequester::Label && largeImportBytes != 0 && bytes >= largeImportBytes && retired <= budget / 4;
     const auto creditAllowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
     const auto allowance = largeEvicts ? std::max<std::uint64_t>(creditAllowance, retired + replaced + bytes) : creditAllowance;
-    const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
+    const bool credited = allowance != 0 && retired + replaced <= allowance;
+    const bool immediate = freed || credited || samePages;
     const auto reserved = state.heapOwedBytes != 0 && requester != ImportRequester::Build && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
     const auto live = pinned - (immediate ? replaced : 0) + reserved;
     auto ready = std::numeric_limits<std::uint64_t>::max();
@@ -3078,7 +3097,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         counts.refusedBytes += bytes;
         return nullptr;
     }
-    const auto evictable = !label && evict && live + bytes > budget ? std::min(evictableBytes(state, base, base + bytes, ready, readyHeld), freed ? std::numeric_limits<std::uint64_t>::max() : immediate ? allowance - retired - replaced : 0) : 0;
+    const auto evictable = !label && evict && live + bytes > budget ? std::min(evictableBytes(state, base, base + bytes, ready, readyHeld), freed ? std::numeric_limits<std::uint64_t>::max() : credited ? allowance - retired - replaced : 0) : 0;
     if (!label && live + bytes > budget + evictable) {
         if (state.heapRetrying && !immediate && !joined && state.heapOwedBytes == 0) {
             auto idleReady = std::numeric_limits<std::uint64_t>::max();
@@ -3094,7 +3113,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         noteHeadroom(state, budget, bytes, false);
         if (bytes > HotRunMaxBytes) {
             char detail[256];
-            std::snprintf(detail, sizeof(detail), "; %llu MiB pinned (%llu retired, %llu in the imports it replaces, %s), budget %llu MiB, %llu MiB evictable, retire credit %s", static_cast<unsigned long long>(pinned >> 20u), static_cast<unsigned long long>(retired >> 20u), static_cast<unsigned long long>(replaced >> 20u), immediate ? "those counted as gone" : "those still counted", static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(evictable >> 20u), importRetireCredit.load(std::memory_order_relaxed) ? "on" : "off");
+            std::snprintf(detail, sizeof(detail), "; %llu MiB pinned (%llu retired, %llu in the imports it replaces, %s), budget %llu MiB, %llu MiB evictable, retire credit %s", static_cast<unsigned long long>(pinned >> 20u), static_cast<unsigned long long>(retired >> 20u), static_cast<unsigned long long>(replaced >> 20u), !immediate ? "those still counted" : freed || credited ? "those counted as gone" : "those counted as gone, the join pins no other page", static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(evictable >> 20u), importRetireCredit.load(std::memory_order_relaxed) ? "on" : "off");
             noteLargeImportExit(base, bytes, joined, requester, "over budget", detail);
         }
         // A refused import turns every later use of the range into CPU copies, so say so.
@@ -3332,10 +3351,11 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     state.allocationFailures = 0;
     ++counts.made;
     counts.madeBytes += bytes;
-    if (!freed && immediate && pinned + reserved + bytes > budget) {
+    if (!freed && credited && pinned + reserved + bytes > budget) {
         ++state.credited;
         state.creditedBytes += bytes;
     }
+    if (!freed && !credited && samePages && pinned + reserved + bytes > budget) noteSamePagesJoin(base, bytes, replaced, pinned, budget);
     for (auto it = state.refusals.lower_bound({base, 0}); it != state.refusals.end() && it->first.first < base + bytes;) {
         if (it->first.first + it->first.second > base + bytes) {
             ++it;
@@ -10608,6 +10628,50 @@ void GuestBufferMemory::completeSpaceWrites() const {
     }
 }
 
+template <typename Ranges>
+void GuestBufferMemory::joinOverReadTraps(const Ranges& importRanges) {
+    const auto large = [](const Region& region) { return region.pending && region.mirror == nullptr && region.direct == nullptr && region.end - region.begin > HotRunMaxBytes; };
+    if (std::none_of(regions.begin(), regions.end(), large)) return;
+    struct Trapped {
+        const Region* region;
+        std::uint64_t base;
+        std::uint64_t bytes;
+        bool straddling;
+    };
+    std::vector<Trapped> trapped;
+    {
+        auto& state = Imports();
+        std::lock_guard lock(state.mutex);
+        if (importsStale(context, state)) refreshImports(context, state, importRanges());
+        const bool straddleJoins = joinStraddleEnabled();
+        for (const auto& region : regions) {
+            if (!large(region) || findImport(state, region.begin, region.end) != nullptr || runCovers(importRanges(), region.begin, region.end)) continue;
+            const bool straddling = straddleJoins && !region.sparse && (region.hostBacked || region.writable);
+            const auto run = joinedRun(importRanges(), region.begin, region.end, straddling);
+            if (run.ranges.empty()) continue;
+            if (const auto failed = state.failedJoins.find(run.base); failed != state.failedJoins.end() && sameRun(failed->second, run)) continue;
+            if (UntrappedImport(run.base, run.bytes).Held()) continue;
+            trapped.push_back(Trapped{&region, run.base, run.bytes, straddling});
+        }
+    }
+    for (const auto& join : trapped) {
+        const auto stores = StorageTexture::StoreReadTrapped(join.base, static_cast<std::size_t>(join.bytes), "host import join");
+        const bool untrapped = UntrappedImport(join.base, join.bytes).Held();
+        const auto& region = *join.region;
+        const bool sparse = sparseHeapCandidate(region);
+        const bool whole = !sparse || GuestMemory::DescribeCommitted(region.begin, static_cast<std::size_t>(region.end - region.begin)).whole;
+        const char* outcome = "still trapped, so it is copied";
+        if (untrapped && whole) {
+            auto& state = Imports();
+            std::lock_guard lock(state.mutex);
+            outcome = importJoined(context, state, region.begin, region.end, importRanges(), join.straddling) != nullptr ? "joined" : "not joined (see its not made: line)";
+        } else if (untrapped) {
+            outcome = "left to the sparse heap join (not every page is committed)";
+        }
+        noteJoinOverReadTraps(join.base, join.bytes, region.end - region.begin, stores, outcome);
+    }
+}
+
 void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear) {
     Require(prepared && !uploaded, "guest memory upload was not prepared");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -10678,6 +10742,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         ++Mirrors().subranges;
     }
     bool importsRefreshed = false;
+    if (context.hostImportAlignment != 0) joinOverReadTraps(importRanges);
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
         std::lock_guard lock(state.mutex);

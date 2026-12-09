@@ -6811,6 +6811,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         return found != imported.end() && found->get() == texture;
     };
     const auto blocksImport = [&](const StorageTexture* texture) { return std::any_of(refusedImports.begin(), refusedImports.end(), [&](const auto& run) { return texture->overlaps(run.first, static_cast<std::size_t>(run.second)); }); };
+    std::size_t storedForImports = 0;
 #elif defined(__APPLE__)
     const auto storesOverImport = [](const StorageTexture*) { return true; };
     const auto blocksImport = [](const StorageTexture*) { return false; };
@@ -6867,6 +6868,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                     continue;
                 }
                 if (trapped) settled = false;
+                if (blocks) ++storedForImports;
             }
 #endif
             ranges.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
@@ -6888,6 +6890,13 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         }
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
+#if defined(__linux__) || defined(_WIN32)
+    if (storedForImports != 0) {
+        static std::atomic<std::uint64_t> labels{0};
+        const auto count = labels.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 8 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s stored %zu pending images inside host import runs refused over their read traps (%zu runs remembered) instead of trapping them (#%llu)\n", reason, storedForImports, refusedImports.size(), static_cast<unsigned long long>(count));
+    }
+#endif
     for (const auto& [address, bytes] : occasional) static_cast<void>(FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device));
 }
 

@@ -884,6 +884,9 @@ void rememberTrapRefusal(HostImports& state, std::uint64_t base, std::uint64_t b
     state.trapRefusals.insert_or_assign(std::pair{base, bytes}, TrapRefusal{state.framesEnded, ++state.trapRefusalOrder});
     if (state.trapRefusals.size() > TrapRefusalLimit) state.trapRefusals.erase(std::min_element(state.trapRefusals.begin(), state.trapRefusals.end(), [](const auto& left, const auto& right) { return left.second.order < right.second.order; }));
     state.trapRefusalCount.store(state.trapRefusals.size(), std::memory_order_release);
+    static std::atomic<std::uint64_t> refusals{0};
+    const auto count = refusals.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 8 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx refused over read traps on its pages; remembered, so the next label stores the images there instead of trapping them (%zu runs remembered, #%llu)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), state.trapRefusals.size(), static_cast<unsigned long long>(count));
 }
 
 class UntrappedImport {

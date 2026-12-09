@@ -172,6 +172,120 @@ int JoinStoresReadTrappedImages() {
     std::cout << "a join refused over a label read trap stored the trapped image and was made\n";
     return 0;
 }
+
+int SmallJoinAfterLabelStore() {
+    if (std::getenv("APS5_NO_LABEL_READ_TRAP") != nullptr) return VulkanTestSkipped;
+    constexpr std::size_t SmallLow = std::size_t{128} << 10u;
+    constexpr std::size_t SmallBytes = std::size_t{640} << 10u;
+    constexpr std::size_t SmallImageOffset = std::size_t{512} << 10u;
+    constexpr std::size_t RegionOffset = SmallLow - Piece;
+    constexpr std::size_t RegionBytes = std::size_t{128} << 10u;
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    auto context = device->graphicsContext();
+    if (context.hostImportAlignment == 0) {
+        std::cout << "skipped, the device has no host imports\n";
+        return VulkanTestSkipped;
+    }
+    context.hostImportAlignment = Piece;
+    context.readTrapsOverHostPointerImports = true;
+    const auto decided = PrepareImportWatch(context);
+    SetImportWatch(context, ImportWatch::Watch);
+    struct Restore {
+        const Context& context;
+        ImportWatch decided;
+        ~Restore() { SetImportWatch(context, decided); }
+    } restore{context, decided};
+    void* block = AllocateWatched(SmallBytes, Piece);
+    if (block == nullptr) {
+        std::cout << "skipped, no write watching\n";
+        return VulkanTestSkipped;
+    }
+    std::memset(block, 0x5a, SmallBytes);
+    const auto first = reinterpret_cast<std::uint64_t>(block);
+    auto* high = static_cast<std::byte*>(block) + SmallLow;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, SmallLow, true, true, true);
+        mutation.Add(high, SmallBytes - SmallLow, true, true, true);
+    }
+    SetHostImportWindow(std::uint64_t{8} << 20u);
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestTextureResource resource{};
+    resource.baseAddress = first + SmallImageOffset;
+    resource.width = 32;
+    resource.height = 32;
+    resource.mipCount = 1;
+    resource.tileMode = TextureTileMode::kLinear;
+    resource.dimension = TextureDimension::k2D;
+    resource.format = 56;
+    resource.dstSelX = 4;
+    resource.dstSelY = 5;
+    resource.dstSelZ = 6;
+    resource.dstSelW = 7;
+    const auto imageBytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
+    bool separate = false;
+    bool trappedImage = false;
+    bool joinedAtFirst = false;
+    bool storedAtLabel = false;
+    bool joined = false;
+    std::string text;
+    {
+        const std::lock_guard gpu(Memory::GpuMutex());
+        const auto* low = HostImportFor(context, first, SmallLow);
+        const auto* upper = HostImportFor(context, first + SmallLow, SmallBytes - SmallLow);
+        separate = low != nullptr && upper != nullptr && low != upper && ExistingHostImportFor(context, first, SmallBytes) == nullptr;
+        if (separate) {
+            auto image = StorageTexture::Create(context, detiler, resource, 0);
+            image->MarkDirty();
+            StorageTexture::StoreReadbackBeforeLabel("label");
+            trappedImage = Trapped(resource.baseAddress, imageBytes);
+            if (trappedImage) {
+                StderrCapture capture;
+                const auto upload = [&] {
+                    GuestBufferMemory memory(context);
+                    memory.AddWritable(first + RegionOffset, RegionBytes);
+                    memory.Upload(false);
+                };
+                upload();
+                joinedAtFirst = ExistingHostImportFor(context, first, SmallBytes) != nullptr;
+                StorageTexture::StoreReadbackBeforeLabel("label");
+                storedAtLabel = !Trapped(resource.baseAddress, imageBytes) && !image->Dirty();
+                upload();
+                text = capture.Finish();
+                joined = ExistingHostImportFor(context, first, SmallBytes) != nullptr;
+            }
+            StorageTexture::FlushPending(resource.baseAddress, imageBytes, nullptr, "test");
+            device->WaitIdle();
+        }
+        ClearHostImports(context.device);
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block);
+        mutation.Remove(high);
+    }
+    SetHostImportWindow(0);
+    ReleaseWatched(block, SmallBytes);
+    if (!separate) {
+        std::cout << "skipped, the two small allocations were not imported apart\n";
+        return VulkanTestSkipped;
+    }
+    if (!trappedImage) {
+        std::cout << "skipped, the label did not trap the image's reads (no userfaultfd read traps)\n";
+        return VulkanTestSkipped;
+    }
+    if (joinedAtFirst) throw std::runtime_error("a small join across two imports was made over a label read trap at the first upload");
+    if (!storedAtLabel) throw std::runtime_error("the label after a small join refused over a read trap trapped the image again instead of storing it");
+    if (!joined) throw std::runtime_error("the upload after the label that stored the image still did not join the two imports");
+    char refused[200];
+    std::snprintf(refused, sizeof(refused), "host import of 0x%llx+0x%llx refused over read traps on its pages; remembered", static_cast<unsigned long long>(first), static_cast<unsigned long long>(SmallBytes));
+    if (text.find(refused) == std::string::npos) throw std::runtime_error("the refused small join printed no line saying it was remembered");
+    if (text.find("label stored 1 pending images inside host import runs refused over their read traps") == std::string::npos) throw std::runtime_error("the label that stored the image printed no line saying so");
+    std::cout << "a small join across two imports refused over a label read trap was made after the next label stored the image\n";
+    return 0;
+}
 #endif
 
 }
@@ -179,7 +293,11 @@ int JoinStoresReadTrappedImages() {
 int main() {
     try {
 #if defined(__linux__)
-        return JoinStoresReadTrappedImages();
+        const auto large = JoinStoresReadTrappedImages();
+        const auto small = SmallJoinAfterLabelStore();
+        if (large != 0 && large != VulkanTestSkipped) return large;
+        if (small != 0 && small != VulkanTestSkipped) return small;
+        return large == VulkanTestSkipped && small == VulkanTestSkipped ? VulkanTestSkipped : 0;
 #else
         std::cout << "skipped, the read traps this test sets are the Linux ones\n";
         return 77;

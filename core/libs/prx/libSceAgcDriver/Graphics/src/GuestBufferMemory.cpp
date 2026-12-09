@@ -7566,6 +7566,7 @@ void SetHostImportBudget(std::uint64_t bytes) {
     state.allocationFailed = false;
     state.reportNoted = 0;
     state.growthDue = state.growthFloor != std::numeric_limits<std::uint64_t>::max();
+    if (bytes != 0) state.fullBudget = bytes;
 }
 
 std::uint64_t HostImportBudgetFor(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t configured, std::uint64_t liveBytes) {

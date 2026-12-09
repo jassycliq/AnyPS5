@@ -1617,7 +1617,7 @@ void testMapperWindowRange(const std::filesystem::path& tool) {
 alignas(256) constexpr std::array<std::uint32_t, 5> GlobalStoreCode{0x34020082u, 0x4a100081u, 0xdc708000u, 0x00000801u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 8> LoadedAddressStoreCode{0x34020083u, 0xdc348000u, 0x02000001u, 0xbf8c3f70u, 0x4a100081u, 0xdc700000u, 0x007d0802u, 0xbf810000u};
 
-std::vector<std::byte> storeLanes(const Layout& layout, std::byte* target, std::span<const std::uint32_t> code = GlobalStoreCode, std::byte* addresses = nullptr) {
+std::vector<std::byte> storeLanes(const Layout& layout, std::byte* target, std::span<const std::uint32_t> code = GlobalStoreCode, std::byte* addresses = nullptr, bool frames = true) {
     constexpr std::uint32_t Lanes = 32;
     std::vector<std::byte> expected(Lanes * 4u);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
@@ -1640,12 +1640,12 @@ std::vector<std::byte> storeLanes(const Layout& layout, std::byte* target, std::
     std::copy(dispatch.begin(), dispatch.end(), layout.firstCommands);
     auto buffer = commands(layout.firstCommands + dispatch.size());
     sceAgcDcbWriteData(&buffer, GraphicsMemory, 0, at(layout.label), &Done, 1, 0, 1);
-    flip();
+    if (frames) flip();
     Packet packet{layout.firstCommands, static_cast<std::uint32_t>(buffer.cursor_up - layout.firstCommands), 0, {}};
     check(sceAgcDriverSubmitDcb(&packet) == 0, "submission failed");
-    flip();
+    if (frames) flip();
     AgcDriverWaitIdle_nid_postfix();
-    flip();
+    if (frames) flip();
     AgcDriverWaitIdle_nid_postfix();
     AgcDriver::GuestMemory::FlushGpuWrites(stored, expected.size());
     return expected;
@@ -1670,15 +1670,22 @@ void testGpuWritableRange(const std::filesystem::path& tool) {
 }
 
 void testImportBudgetHeld(const std::filesystem::path& tool) {
+    constexpr std::uint64_t Earlier = std::uint64_t{2} << 30u;
     constexpr std::uint64_t Budget = std::uint64_t{3} << 30u;
-    AgcDriverSetHostImportBudget_nid_postfix(Budget);
-    const auto layout = allocate();
-    const auto target = allocate();
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    AgcDriverSetHostImportBudget_nid_postfix(Earlier);
+    const auto before = allocate();
+    const auto beforeTarget = allocate();
+    const auto stored = storeLanes(before, beforeTarget.firstTarget, GlobalStoreCode, nullptr, false);
+    check(equal(beforeTarget.firstTarget, stored), "the compute shader did not store its lanes before the frames");
+    check(AgcDriverHostImportBudget_nid_postfix() == Earlier, "the driver does not report the import budget its imports were checked against");
+    AgcDriverSetHostImportBudget_nid_postfix(Budget);
+    check(AgcDriverHostImportBudget_nid_postfix() == Budget, "the driver reports the import budget from before the last one set, until an import is checked again");
+    const auto layout = allocate();
+    const auto target = allocate();
     const auto expected = storeLanes(layout, target.firstTarget);
     check(equal(target.firstTarget, expected), "the compute shader did not store its lanes");
-    check(AgcDriverHostImportBudget_nid_postfix() == Budget, "the driver does not report the import budget the test set");
 
     const auto capture = checkCapture(0);
     const FrameCaptureReader reader(capture);

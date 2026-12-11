@@ -4,6 +4,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <string>
@@ -84,6 +86,22 @@ struct HostMemorySplit {
 
 HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRanges, std::uintptr_t guestModule, std::vector<HostHeapAllocation>* heapAllocations = nullptr);
 std::string FormatHostMemorySplit(const HostMemorySplit& split);
+
+// Experiment, off unless APS5_EXPERIMENT_TRIM_WORKING_SET_AT_S is set: once the process has run that many seconds,
+// the next present trims the process working set once (Windows), so a run can show whether pages Windows never
+// trimmed hold free memory, and the host import budget that follows it, down. It measures; it fixes nothing.
+// Locked pages (host imports) stay resident; trimmed pages come back on use. Windows only; elsewhere it says so once.
+#ifdef _WIN32
+void TrimWorkingSetExperimentAtPresent();
+#else
+inline void TrimWorkingSetExperimentAtPresent() {
+    static const bool said = [] {
+        if (std::getenv("APS5_EXPERIMENT_TRIM_WORKING_SET_AT_S") != nullptr) std::fputs("[experiment] APS5_EXPERIMENT_TRIM_WORKING_SET_AT_S is Windows only, so no working-set trim\n", stderr);
+        return true;
+    }();
+    static_cast<void>(said);
+}
+#endif
 
 }
 

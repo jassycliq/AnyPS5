@@ -2,8 +2,11 @@
 
 #include "prx/libSceAgcDriver/Execution/include/HostMemorySplit.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <malloc.h>
 #include <map>
 #include <unordered_map>
@@ -497,6 +500,92 @@ std::string FormatHostMemorySplit(const HostMemorySplit& split) {
     std::snprintf(buffer, sizeof(buffer), "; residency walk %.1f ms", split.residencyMs);
     text += buffer;
     return text;
+}
+
+
+namespace {
+
+double TrimExperimentSeconds() {
+    static const double at = [] {
+        const char* text = std::getenv("APS5_EXPERIMENT_TRIM_WORKING_SET_AT_S");
+        if (text == nullptr || *text == '\0') return -1.0;
+        char* end = nullptr;
+        const double value = std::strtod(text, &end);
+        if (end == text || *end != '\0' || !std::isfinite(value) || value < 0) {
+            std::fprintf(stderr, "[experiment] APS5_EXPERIMENT_TRIM_WORKING_SET_AT_S=%s refused: not a number of seconds, so no working-set trim\n", text);
+            return -1.0;
+        }
+        return value;
+    }();
+    return at;
+}
+
+double ProcessSeconds() {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return -1.0;
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const auto ticks = [](const FILETIME& time) { return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32u) | time.dwLowDateTime; };
+    const auto start = ticks(created), current = ticks(now);
+    return current > start ? static_cast<double>(current - start) / 1e7 : 0.0;
+}
+
+struct TrimSample {
+    double workingSetGb = 0;
+    double privateGb = 0;
+    double availableGb = 0;
+};
+
+TrimSample SampleTrimMemory() {
+    TrimSample sample;
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) {
+        sample.workingSetGb = static_cast<double>(counters.WorkingSetSize) / 1e9;
+        sample.privateGb = static_cast<double>(counters.PrivateUsage) / 1e9;
+    }
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) sample.availableGb = static_cast<double>(status.ullAvailPhys) / 1e9;
+    return sample;
+}
+
+}
+
+void TrimWorkingSetExperimentAtPresent() {
+    const double at = TrimExperimentSeconds();
+    if (at < 0) return;
+    // 0: waiting for the time, 1: trimmed, waiting to report 10 s later, 2: done.
+    static std::atomic<int> stage{0};
+    static double trimmedAt = 0;
+    const int seen = stage.load(std::memory_order_acquire);
+    if (seen == 2) return;
+    const double now = ProcessSeconds();
+    if (now < 0) return;
+    if (seen == 0) {
+        if (now < at) return;
+        int expected = 0;
+        if (!stage.compare_exchange_strong(expected, 3, std::memory_order_acq_rel)) return;
+        const auto before = SampleTrimMemory();
+        const auto start = std::chrono::steady_clock::now();
+        const bool trimmed = SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1)) != 0;
+        const DWORD error = trimmed ? 0 : GetLastError();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const auto after = SampleTrimMemory();
+        trimmedAt = now;
+        if (trimmed) {
+            std::fprintf(stderr, "[experiment] working-set trim (APS5_EXPERIMENT_TRIM_WORKING_SET_AT_S=%.0f) at %.1f s process time took %.0f ms: working set %.2f -> %.2f GB, private %.2f GB, available memory %.2f -> %.2f GB; locked pages (host imports) stay, trimmed pages come back on use\n", at, now, ms, before.workingSetGb, after.workingSetGb, after.privateGb, before.availableGb, after.availableGb);
+        } else {
+            std::fprintf(stderr, "[experiment] working-set trim (APS5_EXPERIMENT_TRIM_WORKING_SET_AT_S=%.0f) at %.1f s process time failed: SetProcessWorkingSetSize error %lu; working set %.2f GB, available memory %.2f GB\n", at, now, static_cast<unsigned long>(error), before.workingSetGb, before.availableGb);
+        }
+        stage.store(trimmed ? 1 : 2, std::memory_order_release);
+        return;
+    }
+    if (seen != 1 || now < trimmedAt + 10.0) return;
+    int expected = 1;
+    if (!stage.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) return;
+    const auto later = SampleTrimMemory();
+    std::fprintf(stderr, "[experiment] 10 s after the working-set trim (%.1f s process time): working set %.2f GB, private %.2f GB, available memory %.2f GB\n", now, later.workingSetGb, later.privateGb, later.availableGb);
 }
 
 }

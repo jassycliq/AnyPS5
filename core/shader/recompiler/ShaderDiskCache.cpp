@@ -1582,6 +1582,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
 
 constexpr std::string_view NeutralSwitches[] = {
     "APS5_PROFILE_DRAW",
+    "APS5_SHADER_CACHE_NO_PRUNE",
     "APS5_DUMP_IR",
     "APS5_DUMP_SPIRV",
     "APS5_KEEP_SPECIALIZED_MIB",
@@ -2126,35 +2127,37 @@ private:
         std::ofstream(stamp, std::ios::binary | std::ios::trunc).close();
         refreshWriteTime(stamp);
         const auto now = std::chrono::system_clock::now();
-        const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
-        struct Folder {
-            std::filesystem::path path;
-            std::chrono::system_clock::time_point used;
-        };
-        std::vector<Folder> kept;
-        File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
-            const auto name = entry.filename().native();
-            std::error_code entryError;
-            if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
-                !std::filesystem::is_directory(entry, entryError)) return;
-            auto used = lastWriteTime(entry / "last-used");
-            if (!used) used = lastWriteTime(entry);
-            if (used && now - *used > std::chrono::hours(24 * 14)) {
-                RemoveTree(entry, entryError);
-                return;
-            }
-            kept.push_back({entry, used.value_or(now)});
-        });
-        // Beyond the newest APS5_SHADER_CACHE_KEEP_VERSIONS folders (the active one counted), a
-        // folder goes once its translation requests are in the store and no import is reading it.
-        const auto keep = keepVersions();
-        if (keep != 0u && kept.size() + 1u > keep) {
-            std::ranges::sort(kept, std::ranges::greater{}, &Folder::used);
-            for (std::size_t index = keep - 1u; index < kept.size(); ++index) {
-                const auto& folder = kept[index].path;
+        if (const char* noPrune = std::getenv("APS5_SHADER_CACHE_NO_PRUNE"); noPrune == nullptr || *noPrune == '\0' || std::strcmp(noPrune, "0") == 0) {
+            const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+            struct Folder {
+                std::filesystem::path path;
+                std::chrono::system_clock::time_point used;
+            };
+            std::vector<Folder> kept;
+            File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
+                const auto name = entry.filename().native();
                 std::error_code entryError;
-                if (!std::filesystem::exists(folder / std::string(CapturedMarker), entryError) || importLockHeld(folder / std::string(ImportLock))) continue;
-                RemoveTree(folder, entryError);
+                if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
+                    !std::filesystem::is_directory(entry, entryError)) return;
+                auto used = lastWriteTime(entry / "last-used");
+                if (!used) used = lastWriteTime(entry);
+                if (used && now - *used > std::chrono::hours(24 * 14)) {
+                    RemoveTree(entry, entryError);
+                    return;
+                }
+                kept.push_back({entry, used.value_or(now)});
+            });
+            // Beyond the newest APS5_SHADER_CACHE_KEEP_VERSIONS folders (the active one counted), a
+            // folder goes once its translation requests are in the store and no import is reading it.
+            const auto keep = keepVersions();
+            if (keep != 0u && kept.size() + 1u > keep) {
+                std::ranges::sort(kept, std::ranges::greater{}, &Folder::used);
+                for (std::size_t index = keep - 1u; index < kept.size(); ++index) {
+                    const auto& folder = kept[index].path;
+                    std::error_code entryError;
+                    if (!std::filesystem::exists(folder / std::string(CapturedMarker), entryError) || importLockHeld(folder / std::string(ImportLock))) continue;
+                    RemoveTree(folder, entryError);
+                }
             }
         }
         const auto temporaryMarker = std::filesystem::path(".tmp.").native();

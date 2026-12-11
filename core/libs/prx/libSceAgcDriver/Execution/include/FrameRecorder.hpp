@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -30,6 +31,8 @@ class Driver;
 class FrameRecorder {
 public:
     static constexpr std::uint64_t DefaultFrames = 10;
+    static constexpr std::uint64_t DefaultStallMilliseconds = 60000;
+    static constexpr std::uint64_t MaximumStallMilliseconds = 86400000;
     static constexpr std::size_t ReservationHistory = 256;
     static constexpr std::size_t SnapshotPieceBytes = 64u * 1024u * 1024u;
     static constexpr std::uint64_t MinimumFreeBytes = std::uint64_t{4} << 30;
@@ -52,6 +55,8 @@ public:
     void FrameBoundary();
     void RewindTailFlips(std::uint64_t flips);
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
+    static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
+    std::chrono::milliseconds Stall() const { return stall; }
 
 private:
     enum class State { Waiting, Recording, Done };
@@ -63,6 +68,7 @@ private:
         std::uint32_t protection = 0;
         std::uint32_t access = 0;
         bool readable = false;
+        bool trapped = false;
         std::uint64_t since = 0;
     };
 
@@ -86,6 +92,7 @@ private:
     void start();
     void finish();
     void snapshot(const Range& range);
+    static void settleTrapped(Range& range);
     void readGuest(std::uint64_t address, std::span<std::byte> bytes);
     void writeReferenceFrames();
     bool abandonIfDiskLow();
@@ -124,6 +131,7 @@ private:
     std::uint64_t snapshotBytes = 0;
     std::uint64_t recordedCalls = 0;
     std::uint64_t startAttempts = 0;
+    std::chrono::milliseconds stall{DefaultStallMilliseconds};
     std::atomic<std::uint64_t> unrecordedAccepts{0};
     inline static std::function<bool()> startIdleWaitForTest;
     std::uint64_t unreadableBytes = 0;

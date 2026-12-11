@@ -66,6 +66,7 @@ private:
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines, bool periodic = false);
+    static std::chrono::seconds SaveInterval();
     void run();
 
     Context context;
@@ -88,6 +89,9 @@ private:
 };
 
 struct PipelineCacheTestAccess {
+    static std::chrono::seconds SaveInterval() {
+        return PipelineCache::SaveInterval();
+    }
     static bool HasHeader(const PipelineCache& cache) {
         return cache.readHeader().has_value();
     }

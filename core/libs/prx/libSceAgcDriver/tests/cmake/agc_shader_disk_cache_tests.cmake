@@ -66,7 +66,7 @@ if(BUILD_TESTING)
     endif()
 
     if(Python3_Interpreter_FOUND)
-        set(housekeepingModes plain plain-long)
+        set(housekeepingModes plain plain-long plain-no-prune)
         if(WIN32)
             list(APPEND housekeepingModes extended extended-long device device-long)
         endif()

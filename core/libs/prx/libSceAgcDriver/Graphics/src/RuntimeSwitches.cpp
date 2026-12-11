@@ -63,6 +63,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_HTILE_HIZ_AFTER_STATE",
     "APS5_BINDLESS_KEEP_RECENT",
     "APS5_SPLIT_WAVE_GROUPS",
+    "APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS",
 };
 
 struct SwitchValues {
@@ -114,6 +115,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_HTILE_HIZ_AFTER_STATE") != nullptr,
             std::getenv("APS5_BINDLESS_KEEP_RECENT") != nullptr,
             std::getenv("APS5_SPLIT_WAVE_GROUPS") != nullptr,
+            std::getenv("APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

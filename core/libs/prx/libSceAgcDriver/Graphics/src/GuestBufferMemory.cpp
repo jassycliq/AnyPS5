@@ -585,6 +585,17 @@ struct HostImports {
     std::map<VkDevice, std::vector<std::shared_ptr<RetiredImport>>> parked;
 #ifdef _WIN32
     std::vector<RetiredDirectImport> retiredDirect;
+    // Joins refused because their alias would demote resident pages a direct import pins: the direct
+    // imports there were retired for the join, which waits for their memory to be released.
+    struct WaitingJoin {
+        std::uint64_t bytes = 0;
+        std::uint64_t frame = 0;
+        std::uint64_t attempts = 0;
+        std::uint64_t retired = 0;
+        std::uint64_t retiredBytes = 0;
+        bool waitingNow = false;
+    };
+    std::map<std::uint64_t, WaitingJoin> waitingJoins;
 #endif
     std::uint64_t liveBytes = 0;
     std::uint64_t labelBytes = 0;
@@ -953,6 +964,18 @@ void forgetTrapRefusals(HostImports& state, Forgotten forgotten) {
 
 void forgetTrapRefusals(HostImports& state) {
     forgetTrapRefusals(state, [](const auto&) { return true; });
+}
+
+#ifdef _WIN32
+constexpr std::uint64_t WaitingJoinFrames = 8;
+#endif
+
+void forgetWaitingJoins(HostImports& state) {
+#ifdef _WIN32
+    state.waitingJoins.clear();
+#else
+    static_cast<void>(state);
+#endif
 }
 
 void rememberTrapRefusal(HostImports& state, std::uint64_t base, std::uint64_t bytes) {
@@ -2043,6 +2066,7 @@ struct ImportPages {
     bool readOnly = true;
     bool shared = true;
     MEMORY_BASIC_INFORMATION refused{};
+    MEMORY_BASIC_INFORMATION notWritable{};
 };
 
 bool writableProtection(std::uint32_t protection) {
@@ -2064,6 +2088,7 @@ ImportPages importPages(std::uint64_t base, std::uint64_t bytes, bool opening = 
         if (!pageReadOnly) pages.readOnly = false;
         if (info.Type != MEM_MAPPED) pages.shared = false;
         if (info.Type != MEM_MAPPED && !pageWritable && !pageReadOnly && pages.refused.BaseAddress == nullptr) pages.refused = info;
+        if (!pageWritable && pages.writable) pages.notWritable = info;
         if (!pageWritable) pages.writable = false;
         if (opening && !pages.writable && !pages.shared) return pages;
         cursor = reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize;
@@ -3065,6 +3090,59 @@ std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImport
     return pieces;
 }
 
+#ifdef _WIN32
+// A join over a span that mixes shared views with resident pages is made through an alias, which
+// demotes the resident runs into their section; #28982 refuses that while a direct import pins one.
+// Those direct imports are the ones the join would replace, and a range in use every frame never
+// retires by itself, so the join was refused (and its range copied) on every use. The join now
+// retires them as it would when made, then waits until their memory is released before it aliases.
+// APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS refuses the join as before.
+bool joinRetiresDirectImports() {
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoJoinRetiresDirectImports);
+}
+
+bool residentInside(std::uint64_t base, std::uint64_t end, std::uint64_t otherBase, std::uint64_t otherBytes) {
+    const auto first = std::max(base, otherBase);
+    const auto last = std::min(end, otherBase + otherBytes);
+    std::uintptr_t residentBase = 0;
+    std::uintptr_t residentEnd = 0;
+    return first < last && GuestArena::GuestArenaResidentSpan_nid_postfix(first, last - first, &residentBase, &residentEnd);
+}
+
+std::pair<std::uint64_t, std::uint64_t> retireDirectImportsUnderJoin(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t base, std::uint64_t bytes) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    std::pair<std::uint64_t, std::uint64_t> retired{0, 0};
+    const auto end = base + bytes;
+    auto it = state.imports.lower_bound(base);
+    if (it != state.imports.begin()) --it;
+    while (it != state.imports.end() && it->first < end) {
+        const auto next = std::next(it);
+        if (it->second.alias == nullptr && residentInside(base, end, it->second.memoryBase, it->second.pinnedBytes)) {
+            ++retired.first;
+            retired.second += it->second.pinnedBytes;
+            noteRetiredUnwatched(unwatched, it->second, lease);
+            retireImport(context.device, state, it, lease);
+        }
+        it = next;
+    }
+    rewatchRetired(state, std::move(unwatched));
+    return retired;
+}
+
+// A direct import over resident pages inside a waiting join would pin them again.
+bool waitingJoinCovers(const HostImports& state, std::uint64_t base, std::uint64_t bytes) {
+    if (state.waitingJoins.empty() || !joinRetiresDirectImports()) return false;
+    return std::any_of(state.waitingJoins.begin(), state.waitingJoins.end(), [&](const auto& waiting) { return residentInside(base, base + bytes, waiting.first, waiting.second.bytes); });
+}
+
+std::string importPagesDetail(const ImportPages& pages) {
+    char text[224];
+    const auto& page = pages.notWritable;
+    std::snprintf(text, sizeof(text), "; pages: shared %d, first not writable at 0x%llx type 0x%lx protect 0x%lx allocation protect 0x%lx%s", pages.shared ? 1 : 0, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(page.BaseAddress)), static_cast<unsigned long>(page.Type), static_cast<unsigned long>(page.Protect), static_cast<unsigned long>(page.AllocationProtect), pages.refused.BaseAddress != nullptr ? ", one neither writable, read-only nor shared" : "");
+    return text;
+}
+#endif
+
 const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false) {
     if (const auto* low = peekImport(state, begin, begin + 1); low != nullptr && low->joined) begin = low->base;
     if (const auto* high = peekImport(state, end - 1, end); high != nullptr && high->joined) end = high->base + high->bytes;
@@ -3079,8 +3157,24 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
     }
     const auto existing = state.imports.find(run.base);
     const bool existed = existing != state.imports.end() && sameRun(existing->second, run);
+#ifdef _WIN32
+    const auto runBase = run.base;
+    const auto runBytes = run.bytes;
+    if (const auto waiting = state.waitingJoins.find(runBase); waiting != state.waitingJoins.end()) waiting->second.waitingNow = false;
+#endif
     const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, true, ImportRequester::Join);
     if (entry != nullptr && !existed) ++state.epoch;
+#ifdef _WIN32
+    // Made after the wait, or refused for another reason: either way the direct imports there may come back.
+    if (const auto waiting = state.waitingJoins.find(runBase); waiting != state.waitingJoins.end() && !waiting->second.waitingNow) {
+        if (entry != nullptr) {
+            static std::atomic<std::uint64_t> made{0};
+            const auto count = made.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) made after the %llu direct imports (%llu MiB) retired for it were released: attempt %llu, %llu flips after the first (#%llu)\n", static_cast<unsigned long long>(runBase), static_cast<unsigned long long>(runBytes), static_cast<unsigned long long>(runBytes >> 20u), static_cast<unsigned long long>(waiting->second.retired), static_cast<unsigned long long>(waiting->second.retiredBytes >> 20u), static_cast<unsigned long long>(waiting->second.attempts), static_cast<unsigned long long>(state.framesEnded - waiting->second.frame), static_cast<unsigned long long>(count));
+        }
+        state.waitingJoins.erase(waiting);
+    }
+#endif
     return entry;
 }
 
@@ -3131,8 +3225,24 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #ifdef _WIN32
     if (aliasOverlapsDirectImport(state, base, bytes)) {
         const auto pages = importPages(base, bytes);
-        if (pages.committed && !pages.writable && !pages.readOnly) return stepDown ? importAllocation(context, state, address, lease, requester, end, evict, bytes / 2) : gaveUp("it aliases a direct import whose pages are not writable");
+        if (pages.committed && !pages.writable && !pages.readOnly) {
+            if (stepDown) return importAllocation(context, state, address, lease, requester, end, evict, bytes / 2);
+            if (!joined || !joinRetiresDirectImports()) return gaveUp("it aliases a direct import whose pages are not writable", importPagesDetail(pages).c_str());
+            const auto [retired, retiredBytes] = retireDirectImportsUnderJoin(context, state, lease, base, bytes);
+            auto& waiting = state.waitingJoins[base];
+            if (waiting.bytes != bytes) waiting = HostImports::WaitingJoin{bytes, state.framesEnded};
+            ++waiting.attempts;
+            waiting.retired += retired;
+            waiting.retiredBytes += retiredBytes;
+            waiting.waitingNow = aliasOverlapsDirectImport(state, base, bytes);
+            if (waiting.waitingNow) {
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), "; retired %llu direct imports there (%llu MiB) now, %llu so far, attempt %llu", static_cast<unsigned long long>(retired), static_cast<unsigned long long>(retiredBytes >> 20u), static_cast<unsigned long long>(waiting.retired), static_cast<unsigned long long>(waiting.attempts));
+                return gaveUp("it waits for the direct imports over its resident pages to be released", (detail + importPagesDetail(pages)).c_str());
+            }
+        }
     }
+    if (!joined && waitingJoinCovers(state, base, bytes)) return gaveUp("a join over its resident pages waits for the direct imports there to be released");
 #endif
     if (const auto failed = failures.find(base); !stepDown && failed != failures.end()) {
         if (sameRun(failed->second, run)) return gaveUp("it failed before and is not retried until the registry changes there");
@@ -3596,6 +3706,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.evictingRefusals.clear();
         state.gateRefusals.clear();
         forgetTrapRefusals(state);
+        forgetWaitingJoins(state);
         state.ceiling = 0;
         state.allocationFailures = 0;
         state.allocationFailed = false;
@@ -7466,6 +7577,7 @@ void ClearHostImports(VkDevice device) {
     state.evictingRefusals.clear();
     state.gateRefusals.clear();
     forgetTrapRefusals(state);
+    forgetWaitingJoins(state);
     state.ceiling = 0;
     state.allocationFailures = 0;
     state.allocationFailed = false;
@@ -7726,6 +7838,9 @@ void NoteHostImportFrame() {
     state.frameFloor = state.useCounter + 1;
     ++state.framesEnded;
     forgetTrapRefusals(state, [&](const auto& refusal) { return state.framesEnded - refusal.second.frame >= TrapRefusalFrames; });
+#ifdef _WIN32
+    std::erase_if(state.waitingJoins, [&](const auto& waiting) { return state.framesEnded - waiting.second.frame >= WaitingJoinFrames; });
+#endif
 }
 
 std::uint64_t HostImportEpoch() {

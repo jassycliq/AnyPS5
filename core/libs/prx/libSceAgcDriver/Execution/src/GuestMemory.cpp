@@ -4451,23 +4451,6 @@ void SubmitQueuedWrites() {
     if (const auto submitter = queuedWriteSubmitter.load(std::memory_order_acquire)) submitter();
 }
 
-void SetQueuedWriteRecorder(bool (*recorder)(std::uint64_t, std::size_t)) {
-    queuedWriteRecorder.store(recorder, std::memory_order_release);
-}
-
-bool RecordQueuedWrites(std::uint64_t address, std::size_t bytes) {
-    const auto recorder = queuedWriteRecorder.load(std::memory_order_acquire);
-    return recorder != nullptr && recorder(address, bytes);
-}
-
-void SetQueuedWriteSubmitter(void (*submitter)()) {
-    queuedWriteSubmitter.store(submitter, std::memory_order_release);
-}
-
-void SubmitQueuedWrites() {
-    if (const auto submitter = queuedWriteSubmitter.load(std::memory_order_acquire)) submitter();
-}
-
 void SetFlushHook(void (*hook)(std::uint64_t, std::size_t)) {
     flushHook.store(hook, std::memory_order_release);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&PrepareHostRead);

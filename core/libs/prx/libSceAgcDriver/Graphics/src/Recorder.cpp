@@ -2042,53 +2042,6 @@ bool Recorder::LookupStoredBytes(std::uint64_t address, std::span<std::byte> byt
     return labelTableOwner != nullptr && labelTableOwner->storedBytesLocked(address, bytes);
 }
 
-void Recorder::SubmitActiveBatch() {
-    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
-    std::lock_guard gpu(GuestMemory::GpuMutex());
-    if (auto* recorder = Active(); recorder != nullptr) recorder->Submit();
-}
-
-Recorder::OwnLabelLookup Recorder::LookupOwnLabelBytes(std::uint64_t address, std::span<std::byte> bytes, std::uint32_t queue) {
-    if (bytes.empty() || bytes.size() % 4 != 0 || address % 4 != 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes.size()) return OwnLabelLookup::NotLabels;
-    const auto end = address + bytes.size();
-    std::vector<std::byte> composed(bytes.size());
-    std::uint64_t generation = std::numeric_limits<std::uint64_t>::max();
-    {
-        std::lock_guard tableLock(labelTableMutex);
-        if (labelTableOwner == nullptr) return OwnLabelLookup::NotLabels;
-        const auto& owner = *labelTableOwner;
-        if (const auto queued = owner.queuedLabels.lower_bound(address); queued != owner.queuedLabels.end() && queued->first < end) return OwnLabelLookup::Refused;
-        for (auto it = owner.wideLabels.lower_bound(address >= owner.wideLabelBytes ? address - owner.wideLabelBytes + 1 : 0); it != owner.wideLabels.end() && it->first < end; ++it) {
-            if (it->second.end > address) return OwnLabelLookup::NotLabels;
-        }
-        bool refused = false;
-        for (std::uint64_t at = address; at < end; at += 4) {
-            const auto found = owner.labels.find(at);
-            if (found == owner.labels.end()) return OwnLabelLookup::NotLabels;
-            const auto& entry = found->second;
-            if (entry.batch == nullptr || entry.queue != queue) return OwnLabelLookup::NotLabels;
-            if (entry.batch->submitStarted.load(std::memory_order_acquire) || entry.overwritten || entry.behindCompletion || entry.overPending || entry.generation == 0) refused = true;
-            std::memcpy(composed.data() + (at - address), &entry.value, 4);
-            generation = std::min(generation, entry.generation);
-        }
-        if (refused) return OwnLabelLookup::Refused;
-    }
-    GuestMemory::CollectWrites(address, bytes.size());
-    if (!GuestMemory::UnchangedSince(address, bytes.size(), generation)) return OwnLabelLookup::Refused;
-    std::copy(composed.begin(), composed.end(), bytes.begin());
-    return OwnLabelLookup::Served;
-}
-
-std::uint64_t Recorder::HookSyncCount() {
-    std::lock_guard gpuLock(GuestMemory::GpuMutex());
-    return syncCounts[1] + syncCounts[2];
-}
-
-bool Recorder::LookupStoredBytes(std::uint64_t address, std::span<std::byte> bytes) {
-    std::lock_guard tableLock(labelTableMutex);
-    return labelTableOwner != nullptr && labelTableOwner->storedBytesLocked(address, bytes);
-}
-
 bool Recorder::storedBytesLocked(std::uint64_t address, std::span<std::byte> bytes) const {
     if (bytes.empty() || bytes.size() % 4 != 0 || address % 4 != 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes.size()) return false;
     const auto end = address + bytes.size();

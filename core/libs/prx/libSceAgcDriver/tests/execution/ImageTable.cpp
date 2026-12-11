@@ -782,7 +782,6 @@ struct Outcome {
     bool fullSubgroups = false;
     bool bindlessHeap = false;
     std::vector<ShaderRecompiler::BindlessImageAbi::TableRegistration> bindlessTables;
-    bool fullSubgroups = false;
     std::vector<std::array<std::uint32_t, 4>> samplers;
     std::vector<std::array<std::uint32_t, 4>> samplerTable;
     std::vector<std::uint32_t> tableMap;

@@ -238,7 +238,6 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
             Sampler::Validate(context, descriptor);
             Require(!Sampler::ShaderAppliesLodBias(descriptor), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
             Require(!state->opaqueWhite || FourComponentFormat(texture->ViewFormat()), OpaqueWhiteRefusal);
-            Require(!descriptor.nonSeamlessCube || context.nonSeamlessCubeMap, "a sampler table entry that disables seamless cube filtering needs VK_EXT_non_seamless_cube_map because dynamic texture/sampler pairing is not implemented");
         }
         Require(!border || integerBorder == state->integerImage, "a bindless entry's host view and its runtime mode disagree on whether its texels are integers, so the numeric class of its sampler's border color is unknown, which is not implemented");
         Require(!SingleLevelSamplerWords(state->sampler, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
@@ -246,7 +245,6 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         const std::array<std::shared_ptr<Sampler>, 1> paired{sampler};
         RequireFilterMinmax(context, texture->ViewFormat(), 1u, paired);
         RequireBorderSwizzle(state->resource.bcSwizzle, 1u, paired);
-        RequireNonSeamlessCube(state->resource.dimension == TextureDimension::kCube, 1u, paired);
         resolution.sampler = sampler->Handle();
         resolution.samplerOwner = std::move(sampler);
     }

@@ -91,7 +91,9 @@ public:
     // is neither loaded nor saved, since the pass builds no pipeline.
     struct Retranslate {};
     explicit VulkanDevice(Retranslate);
-    ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {});
+    ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
+    ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+    std::uint64_t JournalDeviceFingerprint() const;
     // Builds the pipeline of a journaled compute result ahead of its first dispatch (the journal
     // replay's hook, on its threads): false when the device already holds a pipeline for the module.
     bool ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
@@ -162,6 +164,7 @@ public:
     // three-step form below so the GPU wait happens without the mutex.
     void WaitIdle();
     void PrepareForReplacement();
+    void DropGraphicsPipelines();
     void startJournalReplay();
     bool ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice);
     // Sends recorded work to the GPU without waiting for it. With `reapFirst` it first retires batches
@@ -284,7 +287,7 @@ public:
     };
     static CopyAliasing CopyAliasCounts();
     struct ComputePipelineCreation {
-        std::uint64_t created, underGpuMutex, ahead;
+        std::uint64_t created, underGpuMutex, ahead, backgroundFallbacks, joined;
     };
     static ComputePipelineCreation ComputePipelineCounts();
     struct ColdIndirectCheck {
@@ -299,6 +302,7 @@ public:
     static ColdIndirectCheck ColdIndirectCounts();
     static void NoteColdIndirectAhead(AheadState why);
     static void NoteColdIndirectBuild(double queueMs, double budgetMs, double buildMs, bool built);
+    static void SetComputeCreateHookForTest(void (*hook)(bool background));
     struct DispatchMoveCount {
         std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
     };
@@ -472,6 +476,7 @@ public:
     VkPipelineCreateFlags computePipelineFlags() const;
     std::uint32_t computeSubgroupSize(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipelineShaderStageCreateFlags computeStageFlags(const ShaderRecompiler::RecompileResult& shader) const;
+    ComputePipelineCapture computePipelineCapture(const ShaderRecompiler::RecompileResult& shader, std::span<const std::uint32_t> layoutKey, std::span<const VkDescriptorBindingFlags> bindingFlags, VkShaderStageFlags pushStages) const;
     std::shared_ptr<ComputePipelineObjects> createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin);
     bool completionStoresOver(std::uint64_t address, std::size_t bytes) const;
     bool copyWaitsOnCompletions(std::uint64_t address, std::size_t bytes) const;

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -395,6 +396,7 @@ void Driver::execute(Submission& submission) {
         if (submission.queue != 0 && Graphics::Recorder::DispatchOverlapEnabled()) noteRingPacket(submission.queue, submission.serial, opcode, header);
         PerformanceTimer timing("Driver.Packet");
         if (!predicated) noteLabelIssue(packet, submission.queue);
+        if (!predicated && LabelLedgerEnabled()) LedgerReached(submission.queue, submission.serial, cursor, packet);
         if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false)) || enqueueDmaPacket(packet, opcode, submission.queue, queue) || enqueueConstantRamDump(packet, opcode, submission.queue, queue) || enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks))) {
             traceLabel(packet, submission.queue);
             recent.Record(cursor);
@@ -414,7 +416,9 @@ void Driver::execute(Submission& submission) {
                 cursor = nextCursor;
                 continue;
             }
-            if (!DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes) && Pm4::WaitSatisfiedUnchecked(packet) && !OwnStoreRejects(packet, awaited, awaitedBytes, submission.queue)) {
+            const bool queuedWrite = DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes);
+            if (!queuedWrite) GuestMemory::CheckRange(reinterpret_cast<const void*>(awaited), awaitedBytes, awaitedBytes);
+            if (!queuedWrite && Pm4::WaitSatisfiedUnchecked(packet) && !OwnStoreRejects(packet, awaited, awaitedBytes, submission.queue)) {
                 bumpWaitEpoch(awaited, awaitedBytes, storeOrderingSince(packet, awaited, awaitedBytes, submission.received, submission.queue));
                 ++waitOutcomes().atEntry;
                 if (Graphics::StoreHistory::Enabled()) Graphics::StoreHistory::NoteWait(Graphics::StoreHistory::WaitKind::Satisfied, submission.queue, 0xffffu, awaited, awaitedBytes, opcode == 0x93 && packet.size() > 5 ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4], Pm4::LoadLabel(awaited, awaitedBytes), 0, opcode == 0x93 ? Graphics::StoreHistory::Wide : 0);
@@ -446,6 +450,7 @@ void Driver::execute(Submission& submission) {
                 continue;
             }
             noteLabelIssue(packet, submission.queue);
+            if (LabelLedgerEnabled()) LedgerReached(submission.queue, submission.serial, cursor, packet);
         }
         if (opcode == 0x3f) {
             cursor = nextCursor;
@@ -515,8 +520,7 @@ void Driver::execute(Submission& submission) {
             gateOpened() = true;
             if (opcode == 0x49) {
                 if (!wroteOnGpu) {
-                    Pm4::Execute(packet, queue);
-                    if (const auto label = Pm4::DecodeLabelWrite(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
+                    if (const auto label = Pm4::ExecuteReleaseMem(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
                 }
             }
             if (deviceUse.owns_lock()) deviceUse.unlock();
@@ -568,6 +572,7 @@ void Driver::execute(Submission& submission) {
                 ~FlipReadying() { driver.endFlipReady(handle); }
             } readying(*this, submission.flipHandles.at(cursor));
             flipHold.Release();
+            if (LabelLedgerEnabled()) LedgerFlip("flip reached queue 0x%x serial %llu +0x%zx", submission.queue, static_cast<unsigned long long>(submission.serial), cursor);
             submission.flips.at(cursor)->GpuReady(frame);
         } else if (opcode == 0x15 || opcode == 0x16) {
             packetCounters.CountDispatch();
@@ -709,11 +714,13 @@ void Driver::execute(Submission& submission) {
                         }
                         Pm4::ExecuteIndirectRegisters(packet, current, queue, skipInvalid);
                     }
+                } else if (opcode == 0x49) {
+                    if (const auto label = Pm4::ExecuteReleaseMem(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
                 } else {
                     Pm4::Execute(packet, queue);
-                }
-                if (opcode == 0x49 || opcode == 0x37) {
-                    if (const auto label = Pm4::DecodeLabelWrite(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
+                    if (opcode == 0x37) {
+                        if (const auto label = Pm4::DecodeLabelWrite(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
+                    }
                 }
             }
             if (endOfPipeInterrupt && !interruptDeferred) deliverGuestEopInterrupt(submission.queue, packet[7] & 0x0fffffffu);

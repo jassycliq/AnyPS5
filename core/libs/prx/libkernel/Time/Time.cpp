@@ -144,6 +144,13 @@ struct HostStall {
     std::uint64_t next = 1;
     std::map<std::uint64_t, std::uint64_t> open;
     std::uint64_t held = 0;
+    std::uint64_t holding = 0;
+};
+
+struct HoldingSleep {
+    std::uint64_t& count;
+    explicit HoldingSleep(std::uint64_t& value) : count(value) { ++count; }
+    ~HoldingSleep() { --count; }
 };
 
 HostStall& Stall() {
@@ -188,6 +195,7 @@ extern "C" void KernelPauseGuestClock_nid_no_patch() {
 }
 
 extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
+    if (!HoldSleepsForHostStalls()) return 0;
     try {
         auto& stall = Stall();
         std::lock_guard lock(stall.mutex);
@@ -460,6 +468,7 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
     bool waited = false;
     while (!stall.open.empty() && stall.open.begin()->second <= deadline) {
         waited = true;
+        const HoldingSleep holding(stall.holding);
         if (!cancellable) {
             stall.ended.Wait(lock);
             continue;
@@ -708,6 +717,12 @@ std::uint64_t HeldGuestSleepsForTesting() {
     std::lock_guard lock(stall.mutex);
     return stall.held;
 }
+
+std::uint64_t HoldingGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.holding;
+}
 #endif
 
 #ifdef APS5_MQUEUE_TESTING
@@ -879,11 +894,10 @@ int APS5_VABI clock_gettime_nid_postfix(int clockId, KernelTimespec* tp) {
     } else if (ReadClock(clockId, &value) != 0) {
         return -1;
     }
-    if (tp == nullptr) {
+    if (tp == nullptr || !GuestCopyOut_nid_no_patch(tp, &value, sizeof(value))) {
         *__error_nid_postfix() = GUEST_EFAULT;
         return -1;
     }
-    *tp = value;
     return 0;
 }
 
@@ -920,6 +934,7 @@ int APS5_VABI gettimeofday_nid_postfix(KernelTimeval* output, KernelTimezone* zo
 int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
     if (res == nullptr) return 0;
     if (IsCpuClock(clockId)) clockId = GUEST_CLOCK_THREAD_CPUTIME_ID;
+    KernelTimespec value{};
     switch (clockId) {
         case 0:
         case 4:
@@ -930,23 +945,28 @@ int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
         case 10:
         case 11:
         case 12:
-            *res = {0, 81};
-            return 0;
+            value = {0, 81};
+            break;
         case 1:
         case 2:
-            *res = {0, 1000000};
-            return 0;
+            value = {0, 1000000};
+            break;
         case 13:
-            *res = {1, 0};
-            return 0;
+            value = {1, 0};
+            break;
         case GUEST_CLOCK_THREAD_CPUTIME_ID:
         case 21:
-            *res = {0, 1000};
-            return 0;
+            value = {0, 1000};
+            break;
         default:
             *__error_nid_postfix() = GUEST_EINVAL;
             return -1;
     }
+    if (!GuestCopyOut_nid_no_patch(res, &value, sizeof(value))) {
+        *__error_nid_postfix() = GUEST_EFAULT;
+        return -1;
+    }
+    return 0;
 }
 
 int APS5_VABI clock_settime_nid_postfix(int clockId, const KernelTimespec* tp) {

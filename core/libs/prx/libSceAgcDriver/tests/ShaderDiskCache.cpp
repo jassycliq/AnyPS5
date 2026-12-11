@@ -1514,6 +1514,18 @@ void verifyReleaseMapped() {
     requireSameArtifact(variant.artifact, persisted->artifact, "a mapped entry whose pages were released");
 }
 
+void verifyMappedBytes() {
+    SampleRequest sample;
+    const auto key = sample.Key();
+    const auto before = ShaderDiskCache::MappedBytes();
+    auto persisted = ShaderDiskCache::Persist(key, sampleVariant());
+    require(persisted != nullptr && persisted->artifact.spirv.Mapped(), "a persisted entry is not mapped from its cache file");
+    const auto size = std::filesystem::file_size(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key));
+    require(ShaderDiskCache::MappedBytes() == before + size, "the mapped bytes do not count the persisted entry's file");
+    persisted.reset();
+    require(ShaderDiskCache::MappedBytes() == before, "the mapped bytes still count a released entry");
+}
+
 #ifdef _WIN32
 void verifyLongHostPaths() {
     using namespace ShaderRecompiler::ShaderDiskCache;
@@ -2541,15 +2553,15 @@ void verifyBufferAlignmentSpecialization() {
         }
         return atomics;
     };
-    const bool runtimeAlignment = PipelineSpecialization::RuntimeBufferAlignment(true, false);
-    if (runtimeAlignment) require(countAtomics(aligned) == 2u, "a DWORD store whose base misalignment is read at run time does not hold the two updates of the partial words");
-    else require(countAtomics(aligned) == 0u, "aligned DWORD store retained unaligned atomic updates");
+    // A raw DWORD store addresses its dword aligned down (upstream #16415), so neither a static
+    // nor a run-time base misalignment splits it into partial-word updates.
+    require(countAtomics(aligned) == 0u, "aligned DWORD store retained unaligned atomic updates");
     for (std::uint32_t offset = 1; offset < 4u; ++offset) {
         request.userData[0] = 0x10000000u + offset;
         const auto unaligned = Recompile(request.request);
         require(unaligned.variantId == aligned.variantId && diskMisses() == misses, "base alignment repeated static shader preparation");
-        require(countAtomics(unaligned) == 2u, "unaligned DWORD store did not split into two atomic updates");
-        if (runtimeAlignment) require(unaligned.spirv.data() == aligned.spirv.data(), "another base misalignment gave another module although it is read at run time");
+        require(countAtomics(unaligned) == 0u, "unaligned DWORD store kept unaligned atomic updates");
+        require(unaligned.spirv.data() == aligned.spirv.data(), "unaligned raw DWORD store specialized the module");
         request.userData[0] += 0x10000u;
         const auto relocated = Recompile(request.request);
         require(unaligned.spirv.data() == relocated.spirv.data(), "relocation with unchanged alignment rebuilt the buffer specialization");
@@ -3571,6 +3583,13 @@ void verifyMalformedPlans() {
     rejects("an image table parent that is not a buffer", [](IrResourcePlan& plan) { plan.descriptorSources[2].tableColumn = *plan.descriptorSources[1].tableColumn; });
     rejects("an image table selection past the sources", [](IrResourcePlan& plan) { plan.descriptorSources[1].tableColumn->selection = 4u; });
     rejects("a pointer-keyed table that is not indirect", [](IrResourcePlan& plan) { plan.descriptorSources[1].tableColumn->pointerKeyed = true; });
+    rejects("a direct pointer chase with a buffer read", [](IrResourcePlan& plan) {
+        auto& column = *plan.descriptorSources[1].tableColumn;
+        column.indirect = true;
+        column.pointerKeyed = true;
+        column.pointerChaseDepth = 1u;
+        column.pointerChases = {PointerChase{8u, 0x60u, 4u, 0u, 0x64u, {}, true}};
+    });
     auto foreign = handBuiltPlan();
     IrValue stray(IrOpcode::Void, IrType::U32, 99u);
     foreign.srtReads[0].value = &stray;
@@ -3637,6 +3656,24 @@ void verifyPlanRoundTrip() {
     const auto pointerBytes = encodedPlan(pointerTable);
     IrResourcePlan pointerDecoded;
     require(pointerBytes != handBytes && ShaderDiskCache::DecodePlan(pointerBytes, pointerDecoded) && samePlan(pointerTable, pointerDecoded) && pointerDecoded.descriptorSources[1].tableColumn->pointerKeyed, "the pointer-keyed column changed in a disk-cache round trip");
+    auto chaseTable = handBuiltPlan();
+    auto& chaseColumn = *chaseTable.descriptorSources[1].tableColumn;
+    chaseColumn.indirect = true;
+    chaseColumn.pointerKeyed = true;
+    chaseColumn.pointerChaseDepth = 1u;
+    chaseColumn.pointerChases = {PointerChase{8u, 16u, 4u, 24u, 40u, {}}};
+    const auto chaseBytes = encodedPlan(chaseTable);
+    IrResourcePlan chaseDecoded;
+    require(chaseBytes != pointerBytes && ShaderDiskCache::DecodePlan(chaseBytes, chaseDecoded) && samePlan(chaseTable, chaseDecoded) && chaseDecoded.descriptorSources[1].tableColumn->pointerChases == chaseColumn.pointerChases, "a pointer chase whose high word has its own immediate changed in a disk-cache round trip");
+    auto directTable = handBuiltPlan();
+    auto& directColumn = *directTable.descriptorSources[1].tableColumn;
+    directColumn.indirect = true;
+    directColumn.pointerKeyed = true;
+    directColumn.pointerChaseDepth = 1u;
+    directColumn.pointerChases = {PointerChase{8u, 0x60u, 0u, 0u, 0x64u, {}, true}};
+    const auto directBytes = encodedPlan(directTable);
+    IrResourcePlan directDecoded;
+    require(directBytes != chaseBytes && ShaderDiskCache::DecodePlan(directBytes, directDecoded) && samePlan(directTable, directDecoded) && directDecoded.descriptorSources[1].tableColumn->pointerChases == directColumn.pointerChases, "a direct pointer chase changed in a disk-cache round trip");
     PlanFixture handFixture;
     handFixture.userData = {static_cast<std::uint32_t>(PlanSrtAddress), static_cast<std::uint32_t>(PlanSrtAddress >> 32u), 0u, 0u};
     std::vector<std::uint32_t> handSrt(16, 0u);
@@ -4742,6 +4779,7 @@ int main(int argc, char** argv) {
         verifyReleaseMapped();
         require(RunSelf(ArgumentPath(argv, 0), "--seed-image-components") == 0, "could not seed the image component cache");
         require(RunSelf(ArgumentPath(argv, 0), "--load-image-components") == 0, "could not reuse the image component cache");
+        verifyMappedBytes();
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);

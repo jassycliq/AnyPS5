@@ -58,6 +58,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_VERIFY_DRAW_RECORDS",
     "APS5_NO_CHANGED_HEAP_RUNS",
     "APS5_VERIFY_CHANGED_HEAP_RUNS",
+    "APS5_NO_HASHED_RECORD_INDICES",
     "APS5_WINDOW_SELECTS",
     "APS5_NO_HTILE_HIZ_AFTER_STATE",
 };
@@ -106,6 +107,7 @@ struct SwitchValues {
             std::getenv("APS5_VERIFY_DRAW_RECORDS") != nullptr,
             std::getenv("APS5_NO_CHANGED_HEAP_RUNS") != nullptr,
             std::getenv("APS5_VERIFY_CHANGED_HEAP_RUNS") != nullptr,
+            std::getenv("APS5_NO_HASHED_RECORD_INDICES") != nullptr,
             std::getenv("APS5_WINDOW_SELECTS") != nullptr,
             std::getenv("APS5_NO_HTILE_HIZ_AFTER_STATE") != nullptr,
         };

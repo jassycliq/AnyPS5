@@ -170,20 +170,17 @@ int main(int argc, char** argv) {
         const auto branches = NanRepairBranches(module);
         const auto selects = PropagatingNanSelects(module);
         bool passed = true;
-        if (branchless) {
-            if (branches != 0u) {
-                std::printf("FAIL: %u NaN repairs of v_mul_f32 and v_fma_f32 still branch with the select form switched on\n", branches);
-                passed = false;
-            }
-            if (selects < 2u) {
-                std::printf("FAIL: %u NaN repairs select a propagated source NaN, expected one for v_mul_f32 and one for v_fma_f32\n", selects);
-                passed = false;
-            }
-        } else if (branches < 2u) {
-            std::printf("FAIL: %u NaN repairs of v_mul_f32 and v_fma_f32 branch, expected one each\n", branches);
+        // The repair of a single f32 operation is always the select form (upstream #28820);
+        // APS5_BRANCHLESS_NAN_REPAIR only changes NaN-guarded regions.
+        if (branches != 0u) {
+            std::printf("FAIL: %u NaN repairs of v_mul_f32 and v_fma_f32 still branch\n", branches);
             passed = false;
         }
-        if (passed) std::printf("PASS: %s NaN repair (%u branches, %u propagating selects)\n", branchless ? "select-form" : "branching", branches, selects);
+        if (selects < 2u) {
+            std::printf("FAIL: %u NaN repairs select a propagated source NaN, expected one for v_mul_f32 and one for v_fma_f32\n", selects);
+            passed = false;
+        }
+        if (passed) std::printf("PASS: select-form NaN repair%s (%u branches, %u propagating selects)\n", branchless ? " with the region switch on" : "", branches, selects);
         return passed ? 0 : 1;
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());

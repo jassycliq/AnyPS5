@@ -100,6 +100,7 @@ void Flush();
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();
 [[nodiscard]] unsigned Writers();
+[[nodiscard]] std::uint64_t MappedBytes();
 [[nodiscard]] Counters Totals();
 void NoteCompileTime(ShaderStage stage, std::uint64_t nanoseconds);
 

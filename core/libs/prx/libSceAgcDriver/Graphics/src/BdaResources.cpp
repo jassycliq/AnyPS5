@@ -145,13 +145,14 @@ bool tableStepsProfiled() {
 
 class TableStepTimer {
 public:
-    TableStepTimer() : on(tableStepsProfiled()), last(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    // A table step timer counts one table unless it times only the setup ahead of takeTable.
+    explicit TableStepTimer(bool table = true) : on(tableStepsProfiled()), counted(table), last(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
     TableStepTimer(const TableStepTimer&) = delete;
     TableStepTimer& operator=(const TableStepTimer&) = delete;
     ~TableStepTimer() {
         if (!on) return;
         auto& totals = TableSteps();
-        totals.tables.fetch_add(1, std::memory_order_relaxed);
+        if (counted) totals.tables.fetch_add(1, std::memory_order_relaxed);
         for (std::size_t step = 0; step < ns.size(); ++step) totals.ns[step].fetch_add(ns[step], std::memory_order_relaxed);
     }
     void Mark(TableStep step) {
@@ -163,6 +164,7 @@ public:
 
 private:
     bool on;
+    bool counted;
     std::chrono::steady_clock::time_point last;
     std::array<std::uint64_t, static_cast<std::size_t>(TableStep::Count)> ns{};
 };
@@ -417,7 +419,7 @@ std::uint32_t BdaResources::StorePageSlots() {
 
 BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memory, bool reportOnly) : reportOnly(reportOnly), textureService(context.textureService) {
     namespace Abi = ShaderRecompiler::BdaAbi;
-    TableStepTimer timer;
+    TableStepTimer timer(false);
     static_assert(std::endian::native == std::endian::little);
     Require(Abi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA fault buffer exceeds storage buffer range limit");
     const auto spans = memory.AddressStoreSpans();
@@ -446,6 +448,28 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         attachStorePages();
     }
     timer.Mark(TableStep::Setup);
+    takeTable(context, memory);
+}
+
+void BdaResources::Retable(const Context& context, const GuestBufferMemory& memory, Recorder& recorder) {
+    Require(table != nullptr, "BDA page table was not requested");
+    recorder.Keep(table);
+    auto previous = std::move(table);
+    const auto previousBytes = std::exchange(tableBytes, 0);
+    const auto previousGuard = tableGuardSerial;
+    table.reset();
+    try {
+        takeTable(context, memory);
+    } catch (...) {
+        table = std::move(previous);
+        tableBytes = previousBytes;
+        tableGuardSerial = previousGuard;
+        throw;
+    }
+}
+
+void BdaResources::takeTable(const Context& context, const GuestBufferMemory& memory) {
+    TableStepTimer timer;
     const auto cached = memory.CachedAddressTable();
     std::vector<ShaderRecompiler::BdaAbi::Range> built;
     if (!cached.has_value()) built = memory.AddressRanges();

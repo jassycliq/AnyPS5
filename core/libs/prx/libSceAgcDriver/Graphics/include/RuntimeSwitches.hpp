@@ -51,6 +51,7 @@ enum class RuntimeSwitch : std::size_t {
     VerifyDrawRecords,
     NoChangedHeapRuns,
     VerifyChangedHeapRuns,
+    NoHashedRecordIndices,
     WindowSelects,
     NoHtileHiZAfterState,
     Count,

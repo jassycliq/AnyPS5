@@ -20,6 +20,8 @@
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
+#include "HostMemory.hpp"
+#include <deque>
 #include <list>
 #include <functional>
 #include <map>
@@ -2775,7 +2777,7 @@ ResultMemoEntry* memoSet(const std::unique_ptr<ResultMemoTable>& table, std::uin
 }
 
 struct ResultMemoCounters {
-    std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0};
+    std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0}, ghostHits{0}, growths{0};
     std::atomic<std::uint64_t> planNanoseconds{0}, tableNanoseconds{0}, builderNanoseconds{0}, bindlessNanoseconds{0}, fullResolutions{0}, sharedResolutions{0};
     std::atomic<std::int64_t> lastReport{0};
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
@@ -2929,6 +2931,117 @@ std::uint64_t resultMemoBudget() {
     return resultMemoBudgetBytes().load(std::memory_order_relaxed);
 }
 
+std::atomic<std::uint64_t>& resultMemoConfiguredBytes() {
+    static std::atomic<std::uint64_t> configured{resultMemoBudgetBytes().load(std::memory_order_relaxed)};
+    return configured;
+}
+
+std::atomic<bool>& resultMemoGrowthEnabled() {
+    static std::atomic<bool> enabled{std::getenv("APS5_NO_RESULT_MEMO_GROWTH") == nullptr};
+    return enabled;
+}
+
+std::atomic<std::uint64_t>& resultMemoGrowthCapBytes() {
+    static std::atomic<std::uint64_t> cap{0};
+    return cap;
+}
+
+std::uint64_t resultMemoGrowthCap() {
+    const auto configured = resultMemoConfiguredBytes().load(std::memory_order_relaxed);
+    auto cap = resultMemoGrowthCapBytes().load(std::memory_order_relaxed);
+    if (cap == 0) {
+        static const std::uint64_t physical = HostPhysicalMemoryBytes();
+        cap = physical != 0 ? physical / 16u : configured * 8u;
+    }
+    return std::max(cap, configured);
+}
+
+constexpr std::uint64_t ResultMemoGrowthWindow = 32;
+constexpr std::size_t ResultMemoGhostKeys = 16384;
+
+struct ResultMemoGhostKey {
+    std::uint64_t variantId = 0;
+    std::uint64_t hash = 0;
+    bool masked = false;
+    bool operator==(const ResultMemoGhostKey&) const = default;
+};
+
+struct ResultMemoGhostKeyHash {
+    std::size_t operator()(const ResultMemoGhostKey& key) const {
+        return static_cast<std::size_t>((key.variantId * 0x9e3779b97f4a7c15ull) ^ key.hash ^ (key.masked ? 0xd6e8feb86659fd93ull : 0u));
+    }
+};
+
+struct ResultMemoGhosts {
+    std::mutex mutex;
+    std::unordered_map<ResultMemoGhostKey, std::uint64_t, ResultMemoGhostKeyHash> keys;
+    std::deque<std::pair<ResultMemoGhostKey, std::uint64_t>> order;
+    std::uint64_t sequence = 0;
+    std::uint64_t windowMisses = 0;
+    std::uint64_t windowGhosts = 0;
+};
+
+ResultMemoGhosts& resultMemoGhosts() {
+    static ResultMemoGhosts ghosts;
+    return ghosts;
+}
+
+void rememberTrimmedResult(const ResultMemoGhostKey& key) {
+    auto& ghosts = resultMemoGhosts();
+    std::lock_guard lock(ghosts.mutex);
+    const auto sequence = ++ghosts.sequence;
+    ghosts.keys[key] = sequence;
+    ghosts.order.emplace_back(key, sequence);
+    while (ghosts.order.size() > ResultMemoGhostKeys) {
+        const auto [oldest, stamp] = ghosts.order.front();
+        ghosts.order.pop_front();
+        if (const auto found = ghosts.keys.find(oldest); found != ghosts.keys.end() && found->second == stamp) ghosts.keys.erase(found);
+    }
+}
+
+void growResultMemoBudget() {
+    auto& budget = resultMemoBudgetBytes();
+    const auto cap = resultMemoGrowthCap();
+    auto current = budget.load(std::memory_order_relaxed);
+    while (current != 0 && current < cap) {
+        const auto next = current > cap / 2u ? cap : current * 2u;
+        if (budget.compare_exchange_weak(current, next, std::memory_order_relaxed)) {
+            resultMemoCounters().growths.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+void forgetTrimmedResult(const ResultMemoGhostKey& key) {
+    auto& ghosts = resultMemoGhosts();
+    std::lock_guard lock(ghosts.mutex);
+    ghosts.keys.erase(key);
+}
+
+void noteResultMemoMiss(std::span<const ResultMemoGhostKey> keys) {
+    auto& ghosts = resultMemoGhosts();
+    bool ghost = false;
+    bool grow = false;
+    {
+        std::lock_guard lock(ghosts.mutex);
+        for (const auto key : keys) {
+            if (const auto found = ghosts.keys.find(key); found != ghosts.keys.end()) {
+                ghosts.keys.erase(found);
+                ghost = true;
+            }
+        }
+        ++ghosts.windowMisses;
+        if (ghost) ++ghosts.windowGhosts;
+        if (ghosts.windowMisses >= ResultMemoGrowthWindow) {
+            grow = ghosts.windowGhosts * 2u >= ghosts.windowMisses;
+            ghosts.windowMisses = 0;
+            ghosts.windowGhosts = 0;
+        }
+    }
+    if (ghost) resultMemoCounters().ghostHits.fetch_add(1, std::memory_order_relaxed);
+    if (grow && resultMemoGrowthEnabled().load(std::memory_order_relaxed)) growResultMemoBudget();
+}
+
 struct ResultMemoRegistry {
     std::mutex mutex;
     std::vector<std::weak_ptr<SourceEntry>> sources;
@@ -2976,10 +3089,13 @@ bool admitResult(std::uint64_t variantId, std::uint64_t key, std::uint64_t bytes
     return false;
 }
 
-void trimResultMemo(std::uint64_t budget) {
+void trimResultMemo() {
     std::lock_guard trim(resultMemoTrimMutex());
     auto& counters = resultMemoCounters();
-    for (auto held = counters.heldBytes.load(std::memory_order_relaxed); held > budget; held = counters.heldBytes.load(std::memory_order_relaxed)) {
+    for (;;) {
+        const auto budget = resultMemoBudget();
+        const auto held = counters.heldBytes.load(std::memory_order_relaxed);
+        if (budget == 0 || held <= budget) return;
         if (auto hook = std::exchange(resultMemoTrimHook(), nullptr)) hook();
         std::vector<std::shared_ptr<SourceEntry>> sources;
         {
@@ -3031,10 +3147,12 @@ void trimResultMemo(std::uint64_t budget) {
             std::lock_guard lock(source->mutex);
             for (auto* table : {source->memo.get(), source->maskedMemo.get()}) {
                 if (table == nullptr) continue;
+                const bool masked = table == source->maskedMemo.get();
                 for (auto& entry : *table) {
                     if (entry.result == nullptr) continue;
                     const auto found = selected.find(entry.charge.get());
                     if (found == selected.end() || entry.used > found->second) continue;
+                    rememberTrimmedResult({entry.variantId, entry.hash, masked});
                     counters.heldBytes.fetch_sub(entry.bytes, std::memory_order_relaxed);
                     released.insert(entry.charge.get());
                     entry = {};
@@ -3185,10 +3303,11 @@ void reportResultMemo() {
         perMissOf(unboundTableNanoseconds, unboundTableMisses, 1000.0), perMissOf(unboundTableResultBytes, unboundTableMisses, 1024.0), static_cast<unsigned long long>(structuralTableMisses), perMissOf(boundTableNanoseconds, boundTableMisses, 1000.0), perMissOf(boundTableResultBytes, boundTableMisses, 1024.0), static_cast<unsigned long long>(boundTableRoles[0]), static_cast<unsigned long long>(boundTableRoles[1]), static_cast<unsigned long long>(boundTableRoles[2]), static_cast<unsigned long long>(boundTableRoles[3]), static_cast<unsigned long long>(tableGroups), static_cast<unsigned long long>(groupedResolutions), static_cast<unsigned long long>(structural), static_cast<unsigned long long>(walked), static_cast<unsigned long long>(fallbacks[0]), static_cast<unsigned long long>(fallbacks[1]), static_cast<unsigned long long>(fallbacks[2]), static_cast<unsigned long long>(fallbacks[3]), static_cast<unsigned long long>(fallbacks[4]), static_cast<unsigned long long>(trimPasses), static_cast<double>(trimNanoseconds) / 1e6);
     const auto split = plan + tables + builder + bindless;
     const auto other = populate > split ? populate - split : 0u;
+    const auto ghostHits = counters.ghostHits.exchange(0, std::memory_order_relaxed);
     const auto total = static_cast<double>(hits + patched + misses);
     const auto perMiss = [&](std::uint64_t nanoseconds) { return misses != 0 ? static_cast<double>(nanoseconds) / 1000.0 / static_cast<double>(misses) : 0.0; };
     const auto milliseconds = [](std::uint64_t nanoseconds) { return static_cast<double>(nanoseconds) / 1e6; };
-    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB; split per miss / in total: plan %.1f us / %.1f ms, tables %.1f us / %.1f ms, builder %.1f us / %.1f ms, bindless %.1f us / %.1f ms, other %.1f us / %.1f ms; table resolutions %llu in full, %llu shared; %llu results of %.0f KiB or more deferred to a second sighting, %llu admitted at it%s\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, perMiss(populate), milliseconds(populate), patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, milliseconds(patching), static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, perMiss(plan), milliseconds(plan), perMiss(tables), milliseconds(tables), perMiss(builder), milliseconds(builder), perMiss(bindless), milliseconds(bindless), perMiss(other), milliseconds(other), static_cast<unsigned long long>(fullResolutions), static_cast<unsigned long long>(sharedResolutions), static_cast<unsigned long long>(deferred), static_cast<double>(resultMemoAdmissionBytes().load(std::memory_order_relaxed)) / 1024.0, static_cast<unsigned long long>(secondSightings), tableText);
+    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed, %llu misses of trimmed results; %llu results held, %.1f MiB of a %.1f MiB budget (%llu growths); split per miss / in total: plan %.1f us / %.1f ms, tables %.1f us / %.1f ms, builder %.1f us / %.1f ms, bindless %.1f us / %.1f ms, other %.1f us / %.1f ms; table resolutions %llu in full, %llu shared; %llu results of %.0f KiB or more deferred to a second sighting, %llu admitted at it%s\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, perMiss(populate), milliseconds(populate), patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, milliseconds(patching), static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(ghostHits), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resultMemoBudget()) / 1048576.0, static_cast<unsigned long long>(counters.growths.load(std::memory_order_relaxed)), perMiss(plan), milliseconds(plan), perMiss(tables), milliseconds(tables), perMiss(builder), milliseconds(builder), perMiss(bindless), milliseconds(bindless), perMiss(other), milliseconds(other), static_cast<unsigned long long>(fullResolutions), static_cast<unsigned long long>(sharedResolutions), static_cast<unsigned long long>(deferred), static_cast<double>(resultMemoAdmissionBytes().load(std::memory_order_relaxed)) / 1024.0, static_cast<unsigned long long>(secondSightings), tableText);
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
@@ -3436,6 +3555,8 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
             if (times.resolved) (times.shared ? counters.sharedResolutions : counters.fullResolutions).fetch_add(1, std::memory_order_relaxed);
         }
         counters.misses.fetch_add(1, std::memory_order_relaxed);
+        const std::array<ResultMemoGhostKey, 2> trimmedKeys{{{variantId, hash, false}, {variantId, maskedHash, true}}};
+        noteResultMemoMiss(std::span<const ResultMemoGhostKey>(trimmedKeys.data(), masking ? 2u : 1u));
     }
     result->cacheHit = cacheHit;
     std::shared_ptr<const RecompileResult> shared = std::move(result);
@@ -3500,9 +3621,11 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         shared = insert(source.memo, index, hash, nullptr, true, charge);
         if (validPatch) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false, charge));
     }
+    forgetTrimmedResult({variantId, hash, false});
+    if (validPatch) forgetTrimmedResult({variantId, maskedHash, true});
     if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) {
         const auto trimStarted = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        trimResultMemo(budget);
+        trimResultMemo();
         if (profile) {
             counters.trimPasses.fetch_add(1, std::memory_order_relaxed);
             counters.trimNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - trimStarted).count()), std::memory_order_relaxed);
@@ -4045,8 +4168,15 @@ void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact) {
 }
 
 void SetResultMemoBudget(std::uint64_t bytes) {
+    resultMemoConfiguredBytes().store(bytes, std::memory_order_relaxed);
     resultMemoBudgetBytes().store(bytes, std::memory_order_relaxed);
-    if (bytes != 0 && resultMemoCounters().heldBytes.load(std::memory_order_relaxed) > bytes) trimResultMemo(bytes);
+    {
+        auto& ghosts = resultMemoGhosts();
+        std::lock_guard lock(ghosts.mutex);
+        ghosts.windowMisses = 0;
+        ghosts.windowGhosts = 0;
+    }
+    if (bytes != 0 && resultMemoCounters().heldBytes.load(std::memory_order_relaxed) > bytes) trimResultMemo();
 }
 
 void SetResultMemoTrimHook(std::function<void()> hook) {
@@ -4102,6 +4232,18 @@ void SetSpecializedKeepBudget(std::uint64_t bytes) {
     std::lock_guard lock(keep.mutex);
     keep.budget.store(bytes, std::memory_order_relaxed);
     released = trimSpecializedKeep(keep, bytes);
+}
+
+std::uint64_t ResultMemoBudget() {
+    return resultMemoBudget();
+}
+
+void SetResultMemoGrowth(bool enabled) {
+    resultMemoGrowthEnabled().store(enabled, std::memory_order_relaxed);
+}
+
+void SetResultMemoGrowthCap(std::uint64_t bytes) {
+    resultMemoGrowthCapBytes().store(bytes, std::memory_order_relaxed);
 }
 
 void SetResourcePlanBudget(std::uint64_t bytes) {

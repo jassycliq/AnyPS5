@@ -888,12 +888,11 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
 int main(int argc, char** argv) {
     try {
         const std::string selected = argc > 1 ? argv[1] : "";
-        if (selected == "--untracked-mutation") {
-            GuestBlock block;
+        if (selected == "--shared-table") {
+            GuestBlock block(UnimportableBytes);
             const auto device = OpenVulkanTestDevice();
-            if (!device) return VulkanTestSkipped;
-            RunUntrackedImageTableMutation(*device, block);
-            std::puts("untracked image table mutation test passed");
+            if (!device || !RunSharedTable(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the shared table test passed");
             return 0;
         }
         if (selected == "--shared-table") {
@@ -912,6 +911,14 @@ int main(int argc, char** argv) {
             auto name = selected.substr(2);
             std::replace(name.begin(), name.end(), '-', ' ');
             std::puts(("image table reuse: the " + name + " test passed").c_str());
+            return 0;
+        }
+        if (selected == "--untracked-mutation") {
+            GuestBlock block;
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            RunUntrackedImageTableMutation(*device, block);
+            std::puts("untracked image table mutation test passed");
             return 0;
         }
         if (selected == "--entry-limit") {

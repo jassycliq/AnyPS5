@@ -1363,8 +1363,10 @@ private:
                 }
             }
             const bool nanTest = (op == spv::OpIsNan && instruction.size() == 4u) || (op == spv::OpFUnordNotEqual && instruction.size() == 5u && instruction[3] == instruction[4]);
-            if (nanTest && !decoratedResults.contains(instruction[2])) {
-                const auto [found, inserted] = blockNanTests.tryEmplace({static_cast<std::uint32_t>(op), instruction[1], instruction[3]}, instruction[2]);
+            const bool nanBits = instruction.size() == 5u && ((op == spv::OpBitwiseAnd && value(instruction[4]) == 0x7fffffffu) || (op == spv::OpUGreaterThan && value(instruction[4]) == 0x7f800000u));
+            const bool nanSelect = op == spv::OpSelect && instruction.size() == 6u && value(instruction[5]) == 0xffc00000u;
+            if ((nanTest || nanBits || nanSelect) && !decoratedResults.contains(instruction[2])) {
+                const auto [found, inserted] = blockNanTests.tryEmplace({static_cast<std::uint32_t>(op), instruction[1], instruction[3], nanSelect ? instruction[4] : 0u}, instruction[2]);
                 if (!inserted) {
                     instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], found});
                     changed = true;
@@ -3177,7 +3179,7 @@ private:
     IdTable<std::uint32_t> copiesScratch;
     std::vector<std::uint32_t> copiesKept;
     BlockMap<2> foldBlockBitcasts;
-    BlockMap<3> foldBlockNanTests;
+    BlockMap<4> foldBlockNanTests;
     std::vector<std::uint32_t> pruneSlotOf;
     struct PruneBlock {
         std::uint32_t label;

@@ -376,7 +376,7 @@ public:
     // storeFacts: the direct dispatch this use records, when its grid and user data are known; the
     // pending-write notes of written elements with proved store bounds then cover only the bytes
     // the dispatch can store (see storeBounds).
-    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0, std::uint64_t storeKey = 0, const DrawBindings* bindings = nullptr, const ShaderRecompiler::ImageOverwriteDispatch* storeFacts = nullptr);
+    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0, std::uint64_t storeKey = 0, const DrawBindings* bindings = nullptr, const ShaderRecompiler::ImageOverwriteDispatch* storeFacts = nullptr, const CompiledShader* compute = nullptr);
     void WatchSynchronousUse();
     void WriteBackBuffers();
     // After CheckFaults or WriteBackBuffers of a dispatch of program: teaches the store-reach

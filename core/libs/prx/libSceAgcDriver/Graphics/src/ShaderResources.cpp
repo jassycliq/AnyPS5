@@ -603,6 +603,7 @@ bool TextureCountersReported() {
 }
 
 void reportTextureCounters() {
+    ReportHostImportUse();
     if (!TextureCountersReported()) return;
     auto& counters = TextureCounts();
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2113,6 +2114,7 @@ std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<
 }
 
 std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
+    Require(context.imageViewMinLod || EffectiveMinLod(resource) == 0.0f, "a sampled image table entry has a minimum LOD clamp, which needs VK_EXT_image_view_min_lod");
     CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
     if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
     return cachedTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare);
@@ -9268,7 +9270,7 @@ bool ShaderResources::narrowProvenWrites(std::span<const std::pair<std::uint64_t
     return changed;
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token, std::uint64_t storeKey, const DrawBindings* bindings, const ShaderRecompiler::ImageOverwriteDispatch* storeFacts) {
+void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token, std::uint64_t storeKey, const DrawBindings* drawBindings, const ShaderRecompiler::ImageOverwriteDispatch* storeFacts, const CompiledShader* compute) {
     std::optional<WriteWatch::OriginScope> watchScope;
     if (WriteWatch::Tracking()) watchScope.emplace(watchUse(recorder.OpenSerial(), program, token, nullptr));
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
@@ -9280,17 +9282,30 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
     if (auto split = guestMemory.SplitInPlaceReads()) {
         recorder.NotePendingReadList(std::move(split->space), kind);
         recorder.NotePendingReads(split->own, kind);
-    } else if (bindings != nullptr && !bindings->snapshots.empty() && !guestMemory.HoldsLease()) {
-        recorder.NotePendingReads(readsLeftInPlace(*bindings), kind);
+    } else if (drawBindings != nullptr && !drawBindings->snapshots.empty() && !guestMemory.HoldsLease()) {
+        recorder.NotePendingReads(readsLeftInPlace(*drawBindings), kind);
     } else {
         recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
     }
     const auto inRun = std::exchange(afterRunSelf, nullptr);
     if (SkipWriteBack()) return;
+    std::vector<std::size_t> wholePlanes;
+    if (compute != nullptr && compute->program != nullptr && OverwriteDispatch() != nullptr && RuntimeSwitches::Set(RuntimeSwitch::ProvenOverwrite)) {
+        forEachImageElement(*compute->program, [&](const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, std::span<const std::uint32_t> words) {
+            if (binding.kind != ShaderRecompiler::DescriptorKind::StorageImage || element >= binding.imageOverwrites.size() || !binding.imageOverwrites[element].proved) return;
+            const auto mapped = std::ranges::find_if(bindings, [&](const Binding& item) { return item.layout.binding == binding.binding && item.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; });
+            if (mapped == bindings.end() || element >= mapped->imageAllocations.size()) return;
+            const auto index = mapped->imageAllocations[element];
+            if (index >= storageTextures.size() || storageTextures[index] == nullptr || !storageWritten[index] || storageTextures[index]->Descriptor().mipCount != 1) return;
+            const auto resource = DecodeTextureResource(words);
+            if (resource.mipCount != 1 || resource.baseAddress != storageTextures[index]->Descriptor().baseAddress) return;
+            if (OverwriteClaimFor(std::span(compute, 1), binding, element, resource, storageMips[index], storageFirstLayer[index])) wholePlanes.push_back(index);
+        });
+    }
     for (std::size_t index = 0; index < storageTextures.size(); ++index) {
         if (!storageWritten[index] || storageTextures[index] == nullptr) continue;
         storageTextures[index]->MarkDirty();
-        static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index]));
+        static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index], std::ranges::find(wholePlanes, index) != wholePlanes.end()));
     }
     if (watchScope) reportWatchedWrites(WriteWatch::CurrentOrigin());
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,

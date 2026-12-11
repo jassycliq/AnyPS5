@@ -1363,6 +1363,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         }
         state.laneHalf = 0;
         state.laneValueShared = false;
+        if (WritesGuestState(inst->Opcode()) || inst->Opcode() == IrOpcode::Barrier) state.bindlessBlockProbes.clear();
     }
     EmitBindlessEntryProbes(ctx);
 }

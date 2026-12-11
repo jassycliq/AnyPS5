@@ -5589,6 +5589,7 @@ void Recorder::Submit() {
     batch->submitted = true;
     batch->serial = ++submissions;
     submittedSerial.store(submissions, std::memory_order_relaxed);
+    AgcDriver::PerformanceTrace::Submitted();
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
     batch->submittedAt = std::chrono::steady_clock::now();
     CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(batch->serial), tokensStr.c_str());
@@ -6131,7 +6132,8 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
             }
         }
     }
-    const bool timed = profile || trace || PerformanceTrace::Recording();
+    const bool counted = AgcDriver::PerformanceTrace::CountsSubmitWaits();
+    const bool timed = profile || trace || counted || PerformanceTrace::Recording();
     const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto waited = start;
     auto& mutex = GuestMemory::GpuMutex();
@@ -6144,6 +6146,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         // Read before the relock: the GPU wait, not the wait for the mutex behind it.
         if (timed) waited = std::chrono::steady_clock::now();
     }
+    if (counted) AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited - start);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
     mutex.lock();
     const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();

@@ -509,18 +509,31 @@ void RunD16RoundTrip(Context context, std::uint8_t* block, VkFormat expectedHost
     const std::uint32_t mask = hostFormat == VK_FORMAT_D24_UNORM_S8_UINT ? 0x00ffffffu : 0xffffffffu;
     const auto storedWords = DepthPlaneWordsForTest(context, target);
     Require(storedWords.size() == texels, "the D16 round trip read back the wrong number of depth words");
+    // D16S8 stored back into a D24 host image takes the device's raster rounding (the lookup
+    // PrepareD16S8D24Lookup builds), so an EQUAL draw at the same depth passes. A clear may round
+    // a code one D24 step the other way, so on D24 a word may sit one step from the cleared word;
+    // on D32 the store matches the clear exactly.
+    const bool rasterRounded = hostFormat == VK_FORMAT_D24_UNORM_S8_UINT;
     std::size_t differing = 0;
+    std::size_t oneStep = 0;
     std::size_t firstDiffering = texels;
     for (std::size_t texel = 0; texel < texels; ++texel) {
-        if ((storedWords[texel] & mask) == (cleared[D16Pattern(texel)] & mask)) continue;
+        const auto stored = storedWords[texel] & mask;
+        const auto clearedWord = cleared[D16Pattern(texel)] & mask;
+        if (stored == clearedWord) continue;
+        if (rasterRounded && (stored + 1u == clearedWord || clearedWord + 1u == stored)) {
+            ++oneStep;
+            continue;
+        }
         if (differing++ == 0) firstDiffering = texel;
     }
     if (differing != 0) {
         const auto value = D16Pattern(firstDiffering);
-        char text[288];
-        std::snprintf(text, sizeof(text), "%s: %zu of 65536 D16 values were stored as a depth word a clear to them does not store; D16 value %u was stored as 0x%08x, but a clear to that value stores 0x%08x", mode, differing, static_cast<unsigned>(value), static_cast<unsigned>(storedWords[firstDiffering] & mask), static_cast<unsigned>(cleared[value] & mask));
+        char text[320];
+        std::snprintf(text, sizeof(text), "%s: %zu of 65536 D16 values were stored as a depth word %s a clear to them stores; D16 value %u was stored as 0x%08x, but a clear to that value stores 0x%08x", mode, differing, rasterRounded ? "more than one D24 step from what" : "other than what", static_cast<unsigned>(value), static_cast<unsigned>(storedWords[firstDiffering] & mask), static_cast<unsigned>(cleared[value] & mask));
         throw std::runtime_error(text);
     }
+    if (rasterRounded) std::printf("%s: %zu of 65536 D16 values stored one D24 step from the cleared word (raster rounding)\n", mode, oneStep);
     constexpr std::uint16_t sentinel = 0xa5a5u;
     for (std::size_t offset = 0; offset + 2 <= geometry.guestBytes; offset += 2) std::memcpy(block + offset, &sentinel, 2);
     auto layered = plane;

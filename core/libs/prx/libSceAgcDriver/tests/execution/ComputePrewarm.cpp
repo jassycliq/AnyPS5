@@ -252,7 +252,7 @@ void RefusedAtUseTest() {
     std::puts("compute prewarm refused at use: a pipeline whose creation inputs differ from the dispatch's is built again");
 }
 
-void AwaitPrewarmingTest() {
+bool AwaitPrewarmingTest() {
     using Ahead = AgcDriver::VulkanDevice::PipelineAhead;
     Block compute(BlockBytes);
     const auto device = OpenVulkanTestDevice();
@@ -263,7 +263,12 @@ void AwaitPrewarmingTest() {
     const auto atUse = ShaderRecompiler::Recompile(program.request);
     const auto prewarmed = Materialize(program, *handle, atUse);
     auto* synchronization = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).pipelineCacheSynchronization;
-    Require(synchronization != nullptr, "the device has no pipeline cache whose creations the test can hold");
+    if (synchronization == nullptr) {
+        // Pipeline creations take the pipeline cache lock only on drivers whose cache snapshots exclude
+        // creation (PipelineCacheSnapshotsExcludeCreation), so elsewhere the test cannot hold a build in flight.
+        std::puts("compute prewarm await: skipped, the device does not take the pipeline cache lock around pipeline creations, so a prewarm cannot be held in flight");
+        return false;
+    }
     auto held = synchronization->LockForSnapshot();
     auto prewarm = std::async(std::launch::async, [&] { return device->PrewarmComputePipeline(*prewarmed, program.Address()); });
     const auto started = std::chrono::steady_clock::now();
@@ -283,6 +288,7 @@ void AwaitPrewarmingTest() {
     Dispatch(*device, program, atUse, compute, "the dispatch after waiting ahead for the prewarm");
     Require(device->ComputePipelinesCreated() == 1u && AgcDriver::ComputePrewarm::Totals().used == usedBefore + 1u, "the dispatch built the pipeline again after waiting ahead for its prewarm: " + std::to_string(device->ComputePipelinesCreated()) + " pipelines created");
     std::puts("compute prewarm await: the ahead wait waits for a prewarm in flight within its deadline, and the dispatch then takes the prewarmed pipeline");
+    return true;
 }
 
 void PrewarmFailureTest() {
@@ -944,7 +950,9 @@ int main(int argc, char** argv) {
         }
         const std::string mode = argc >= 2 ? argv[1] : "";
         if (mode == "--refused-at-use") RefusedAtUseTest();
-        else if (mode == "--await-prewarming") AwaitPrewarmingTest();
+        else if (mode == "--await-prewarming") {
+            if (!AwaitPrewarmingTest()) return VulkanTestSkipped;
+        }
         else if (mode == "--prewarm-failure") PrewarmFailureTest();
         else if (mode == "--predict") PredictTest(false);
         else if (mode == "--predict-current") PredictTest(true);

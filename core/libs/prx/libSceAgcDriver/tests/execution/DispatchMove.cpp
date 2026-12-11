@@ -341,9 +341,12 @@ std::uint32_t LoadDword(const std::uint8_t* where) {
     return value;
 }
 
+// The programs read with a raw buffer_load_dword, which drops the two low bits of a base off a
+// DWORD boundary (the console's DWORD-mode convention), so each lane reads the containing dword.
 void ExpectFrom(const std::uint8_t* input, const std::uint32_t* output, std::uint32_t added, const std::string& what) {
+    const auto* aligned = input - (reinterpret_cast<std::uintptr_t>(input) & 3u);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const auto expected = LoadDword(input + static_cast<std::size_t>(tid) * 4u) + added;
+        const auto expected = LoadDword(aligned + static_cast<std::size_t>(tid) * 4u) + added;
         Require(output[tid] == expected, "dispatch move: " + what + ": lane " + std::to_string(tid) + " is " + Hex(output[tid]) + ", expected " + Hex(expected));
     }
 }

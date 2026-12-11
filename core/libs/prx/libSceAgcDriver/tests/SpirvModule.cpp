@@ -726,8 +726,11 @@ void testFoldedBitNanTests() {
     check(tests(foldedBitNanTests(false, false)) == Counts{1u, 1u, 1u}, "folding left a repeated NaN bit test or NaN source select of one value in a block");
     check(tests(foldedBitNanTests(false, true)) == Counts{2u, 2u, 2u}, "folding merged NaN bit tests of different input values");
     check(tests(foldedBitNanTests(true, false)) == Counts{2u, 2u, 2u}, "folding reused a NaN bit test from a sibling branch");
-    check(tests(foldedBitNanTests(false, false, 0x7ffffffeu, 0x7f800001u)) == Counts{2u, 2u, 2u}, "folding merged a mask and compare that are not the NaN bit test");
-    check(tests(foldedBitNanTests(false, false, 0x7fffffffu, 0x7f800000u, 0u)) == Counts{1u, 1u, 2u}, "folding merged selects whose other value is not the default NaN");
+    // Value numbering merges any repeat of one pure instruction in a block, so with it on these
+    // repeats merge as well; the NaN bit test fold alone must leave them apart.
+    const bool numbering = SpirvValueNumbering();
+    check(tests(foldedBitNanTests(false, false, 0x7ffffffeu, 0x7f800001u)) == (numbering ? Counts{1u, 1u, 1u} : Counts{2u, 2u, 2u}), "folding merged a mask and compare that are not the NaN bit test");
+    check(tests(foldedBitNanTests(false, false, 0x7fffffffu, 0x7f800000u, 0u)) == (numbering ? Counts{1u, 1u, 1u} : Counts{1u, 1u, 2u}), "folding merged selects whose other value is not the default NaN");
 }
 
 void testInstructionLengthBounds() {

@@ -1241,6 +1241,9 @@ void keepRecentTests(const Device& device) {
         options.worker = false;
         options.budgetBytes = 8u * TextureService::PageBytes;
         options.idleSubmits = 1u;
+        // An entry is idle once neither its last submits nor its last presents drew it; one present
+        // here, so an entry not drawn since the previous present can go.
+        options.idlePresents = 1u;
         options.keepPresents = 2u;
         TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());

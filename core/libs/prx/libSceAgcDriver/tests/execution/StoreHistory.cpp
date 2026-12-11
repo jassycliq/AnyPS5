@@ -120,6 +120,19 @@ constexpr std::uint32_t GlobalStored = 0x22222222u;
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreGlobalCode{0x7e000208u, 0x7e020209u, 0x7e0402ffu, GlobalStored, 0xdc708100u, 0x007d0200u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 11> StoreImageCode{0x7e000280u, 0x7e020280u, 0x7e0402ffu, ImageStored, 0xf0200108u, 0x00010200u, 0x7e0202ffu, 0x00000064u, 0xf0200108u, 0x00010200u, 0xbf810000u};
 
+// Carried shadows are kept only over a region whose guest views the write watch (Linux) or the
+// guest arena (Windows) can list; elsewhere the region is copied back each time instead.
+bool GuestViewsListed(std::uint64_t address, std::size_t bytes) {
+    std::array<std::uintptr_t, 64> ranges{};
+    std::size_t count = 0;
+    std::uint64_t stamp = 0;
+#ifdef _WIN32
+    return GuestArena::GuestArenaAliasRanges_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, ranges.data(), ranges.size() / 2, &count, &stamp) && count != 0;
+#else
+    return GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(static_cast<std::uintptr_t>(address), bytes, ranges.data(), ranges.size() / 2, &count, &stamp) && count != 0;
+#endif
+}
+
 class Block {
 public:
     explicit Block(std::size_t bytes = Unit) : size((bytes + Unit - 1) / Unit * Unit) {
@@ -587,7 +600,8 @@ int Paths(AgcDriver::VulkanDevice& device) {
     const auto* stagedBack = Find(entries.stores, [&](const History::Store& store) { return (store.path == Path::StagedCopyBackChanged || store.path == Path::StagedCopyBackWhole) && store.program == WriterAddress; });
     failures.Check(stagedBack != nullptr && stagedBack->begin == staged && stagedBack->end == staged + StagedBytes && stagedBack->batch == writerStaged, "store history paths: no staged copy-back of the writer over its element");
     failures.Check(stagedBack != nullptr && stagedBack->flags == (stagedBack->path == Path::StagedCopyBackWhole ? History::Whole : History::Changed), "store history paths: the staged copy-back's flags do not say whether it stored the whole range or the changed bytes");
-    failures.Check(Find(entries.stores, [&](const History::Store& store) { return store.path == Path::CarriedShadowPublish && store.begin == staged; }) != nullptr, "store history paths: no carried-shadow publish of the staged region");
+    if (GuestViewsListed(staged, StagedBytes)) failures.Check(Find(entries.stores, [&](const History::Store& store) { return store.path == Path::CarriedShadowPublish && store.begin == staged; }) != nullptr, "store history paths: no carried-shadow publish of the staged region");
+    else std::puts("store history paths: the staged region's guest views cannot be listed here, so no carried-shadow publish is expected");
     const auto* writtenBack = Find(copied.stores, [&](const History::Store& store) { return store.path == Path::CpuWriteBackCopy; });
     failures.Add(Mismatch(writtenBack, Path::CpuWriteBackCopy, History::Cpu | History::Changed | History::Completion, words, words + sizeof(Words), WriterAddress, writerCopy, 0, "the CPU write-back of a copied element, landed in its batch's completion"));
     failures.Check(writtenBack != nullptr && writtenBack->completed != History::UnknownSerial && writtenBack->completed >= writerCopy && writtenBack->submitted >= writtenBack->completed && writtenBack->queue == 0xffffu && writtenBack->submission == 0, "store history paths: the CPU write-back does not name the batches submitted and completed when it landed, or names the reaping thread's packet");

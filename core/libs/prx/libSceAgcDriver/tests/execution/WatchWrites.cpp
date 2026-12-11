@@ -108,6 +108,19 @@ const ColorTargetLayout TargetLayout(TargetWidth, TargetHeight, ColorTileMode::R
 
 alignas(256) std::array<std::uint32_t, 4> Words{};
 
+// Carried shadows are kept only over a region whose guest views the write watch (Linux) or the
+// guest arena (Windows) can list; elsewhere the region is copied back each time instead.
+bool GuestViewsListed(std::uint64_t address, std::size_t bytes) {
+    std::array<std::uintptr_t, 64> ranges{};
+    std::size_t count = 0;
+    std::uint64_t stamp = 0;
+#ifdef _WIN32
+    return GuestArena::GuestArenaAliasRanges_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, ranges.data(), ranges.size() / 2, &count, &stamp) && count != 0;
+#else
+    return GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(static_cast<std::uintptr_t>(address), bytes, ranges.data(), ranges.size() / 2, &count, &stamp) && count != 0;
+#endif
+}
+
 class Block {
 public:
     explicit Block(std::size_t bytes = Unit) : size((bytes + Unit - 1) / Unit * Unit) {
@@ -251,8 +264,12 @@ int Paths(AgcDriver::VulkanDevice& device) {
     expected.Add(stagedHead + "staged copy-back, changed bytes of dispatch program 0x7a0000 (self)" + Range(staged, StagedBytes, watchedStaged));
     expected.Add(stagedHead + "GPU write note of dispatch program 0x7b0000 element 0" + Range(staged, StagedBytes, writerStaged));
     expected.Add(stagedHead + "staged copy-back, changed bytes of dispatch program 0x7b0000" + Range(staged, StagedBytes, writerStaged));
-    expected.Add(stagedHead + "carried-shadow publish (the device shadow of the region is kept for the next copy-in) of dispatch program 0x7a0000 (self)" + Range(staged, StagedBytes, watchedStaged));
-    expected.Add(stagedHead + "carried-shadow publish (the device shadow of the region is kept for the next copy-in) of dispatch program 0x7b0000" + Range(staged, StagedBytes, writerStaged));
+    if (GuestViewsListed(staged, StagedBytes)) {
+        expected.Add(stagedHead + "carried-shadow publish (the device shadow of the region is kept for the next copy-in) of dispatch program 0x7a0000 (self)" + Range(staged, StagedBytes, watchedStaged));
+        expected.Add(stagedHead + "carried-shadow publish (the device shadow of the region is kept for the next copy-in) of dispatch program 0x7b0000" + Range(staged, StagedBytes, writerStaged));
+    } else {
+        std::puts("watch writes: the staged region's guest views cannot be listed here, so no carried-shadow publish is expected");
+    }
 
     Words = {0u, 0u, 0u, 0u};
     const auto words = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Words.data()));

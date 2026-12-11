@@ -2112,6 +2112,40 @@ int materializeNullSlotUses(const std::filesystem::path& path) {
     return 0;
 }
 
+int runRecordedHalfBorder() {
+    using namespace PipelineSpecialization;
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
+    const NullSlotDispatch dispatch(NullSlotUse::Present);
+    const auto atUse = Recompile(dispatch.request);
+    require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+    const auto halfBorder = [](const PipelineSpecializationConstant& constant) { return constant.id - HalfBorderUnnormalizedBase < ShaderInfo::MaxSamplers; };
+    const auto mirror = [](const PipelineSpecializationConstant& constant) { return constant.id - MirrorUnnormalizedBase < ShaderInfo::MaxSamplers; };
+    const auto& constants = atUse.moduleSpecialization->constants;
+    const auto halfBorderIds = static_cast<std::uint32_t>(std::ranges::count_if(constants, halfBorder));
+    require(halfBorderIds != 0u && halfBorderIds == static_cast<std::uint32_t>(std::ranges::count_if(constants, mirror)), "the dispatch's module was not specialized with one mirror and one half-border id per mirroring sampler");
+    require(std::ranges::all_of(constants, [&](const PipelineSpecializationConstant& constant) { return !halfBorder(constant) || constant.value == 0u; }), "the normalized sampler's half-border axes are not 0");
+    const auto handle = PrepareShader(dispatch.request);
+    require(handle != nullptr && handle->artifact != nullptr, "the program was not prepared");
+    const auto bindings = RecordedBindingsOf(atUse);
+    const auto pushBytes = static_cast<std::uint32_t>(atUse.pushConstants.size());
+    const auto current = MaterializeRecordedSpecialization(dispatch.request, *handle, {atUse.moduleSpecialization, bindings, pushBytes});
+    require(current.refusal == RecordedRefusal::None && current.result != nullptr && current.filledHalfBorderIds == 0u, "a record of this build was refused or had half-border ids filled in");
+    auto earlier = *atUse.moduleSpecialization;
+    std::erase_if(earlier.constants, halfBorder);
+    const auto specializedBefore = SpecializedWordsTotals().specializations;
+    const auto filled = MaterializeRecordedSpecialization(dispatch.request, *handle, {std::make_shared<const ModuleSpecialization>(earlier), bindings, pushBytes});
+    require(filled.refusal == RecordedRefusal::None && filled.result != nullptr, "a record made before the half-border sampler ids was refused");
+    require(filled.filledHalfBorderIds == halfBorderIds, "a record made before the half-border sampler ids had " + std::to_string(filled.filledHalfBorderIds) + " ids filled in, not " + std::to_string(halfBorderIds));
+    require(SpecializedWordsTotals().specializations == specializedBefore, "a record made before the half-border sampler ids specialized another module than the dispatch's");
+    requireRecordedMatches(atUse, *filled.result, "a record made before the half-border sampler ids");
+    auto bare = earlier;
+    std::erase_if(bare.constants, mirror);
+    const auto missing = MaterializeRecordedSpecialization(dispatch.request, *handle, {std::make_shared<const ModuleSpecialization>(bare), bindings, pushBytes});
+    require(missing.refusal == RecordedRefusal::SpecializationIds && missing.filledHalfBorderIds == 0u, "a record without the mirror ids was not refused by its ids, or had half-border ids filled in");
+    std::cout << "a record made before the half-border sampler ids materializes the dispatch's module with " << halfBorderIds << " ids given 0; one also missing the mirror ids is still refused\n";
+    return 0;
+}
+
 int runSelfWithFile(const std::filesystem::path& self, const char* mode, const std::filesystem::path& file) {
 #ifdef _WIN32
     return _wsystem((L"\"\"" + self.native() + L"\" " + std::filesystem::path(mode).native() + L" \"" + file.native() + L"\"\"").c_str());
@@ -4754,6 +4788,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-specialization") return runRecordedSpecialization();
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-normalized-image") return runRecordedNormalizedImage();
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-null-slots") return runRecordedNullSlots(ArgumentPath(argv, 0));
+        if (argc == 2 && std::string_view(argv[1]) == "--recorded-half-border") return runRecordedHalfBorder();
         if (argc == 3 && std::string_view(argv[1]) == "--record-null-slot-uses") return recordNullSlotUses(ArgumentPath(argv, 2));
         if (argc == 3 && std::string_view(argv[1]) == "--materialize-null-slot-uses") return materializeNullSlotUses(ArgumentPath(argv, 2));
         if (argc == 2 && std::string_view(argv[1]) == "--key-parsers") return runKeyParsers();

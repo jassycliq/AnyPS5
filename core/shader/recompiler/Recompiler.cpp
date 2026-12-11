@@ -2171,7 +2171,7 @@ bool declaresRecordedIds(std::span<const std::uint32_t> words, std::span<const P
     return true;
 }
 
-std::vector<PipelineSpecializationConstant> currentRecordedConstants(const CompiledVariant& variant, std::span<const PipelineSpecializationConstant> constants) {
+std::vector<PipelineSpecializationConstant> currentRecordedConstants(const CompiledVariant& variant, std::span<const PipelineSpecializationConstant> constants, std::uint32_t& filledHalfBorder) {
     using namespace PipelineSpecialization;
     const bool sampledImageState = variant.bindings.layout.sampledImageStateCount != 0u;
     const bool nullBuffers = SharedNullSlots(true) && !GcnGuestShaders();
@@ -2187,7 +2187,29 @@ std::vector<PipelineSpecializationConstant> currentRecordedConstants(const Compi
         if (const auto image = imageModeOf(constant.id); nullImages && !guarded && image.has_value()) current.push_back({NullImageGuardBase + *image, 0u});
     }
     if (declaredSpecializations(variant.artifact.spirv.Words()).srtGuardsLive && std::ranges::none_of(current, [](const PipelineSpecializationConstant& constant) { return constant.id == SrtGuardsLive; })) current.push_back({SrtGuardsLive, 0u});
-    return current;
+    // A record made before the half-border clamp modes (4 and 5 on unnormalized samplers) carries
+    // a sampler's mirror axes without its half-border axes. That build refused those modes on an
+    // unnormalized sampler and a normalized one has none, so its samplers' half-border axes are 0.
+    // Each goes right after its mirror id, where this build's plan puts it.
+    std::set<std::uint32_t> halfBorder;
+    for (const auto& constant : current) {
+        if (constant.id - HalfBorderUnnormalizedBase < ShaderInfo::MaxSamplers) halfBorder.insert(constant.id - HalfBorderUnnormalizedBase);
+    }
+    const auto unfilled = [&](const PipelineSpecializationConstant& constant) {
+        const auto sampler = constant.id - MirrorUnnormalizedBase;
+        return sampler < ShaderInfo::MaxSamplers && !halfBorder.contains(sampler);
+    };
+    if (std::ranges::none_of(current, unfilled)) return current;
+    std::vector<PipelineSpecializationConstant> filled;
+    filled.reserve(current.size() + ShaderInfo::MaxSamplers);
+    for (const auto& constant : current) {
+        filled.push_back(constant);
+        if (!unfilled(constant)) continue;
+        filled.push_back({HalfBorderUnnormalizedBase + (constant.id - MirrorUnnormalizedBase), 0u});
+        halfBorder.insert(constant.id - MirrorUnnormalizedBase);
+        ++filledHalfBorder;
+    }
+    return filled;
 }
 
 std::uint64_t lapNanoseconds(std::chrono::steady_clock::time_point& mark) {
@@ -4101,7 +4123,7 @@ RecordedMaterialization MaterializeRecordedSpecialization(const RecompileRequest
     } else {
         const auto& classes = recorded.module->classes;
         if (classes.size() != ShaderVertexStageInfo::MaxResources || std::ranges::any_of(classes, [](std::uint32_t value) { return value != 0u; })) return refuse(RecordedRefusal::Classes);
-        const auto constants = currentRecordedConstants(variant, recorded.module->constants);
+        const auto constants = currentRecordedConstants(variant, recorded.module->constants, materialized.filledHalfBorderIds);
         if (!declaresRecordedIds(artifact.spirv.Words(), constants)) return refuse(RecordedRefusal::SpecializationIds);
         auto specialized = specializeModule(artifact, recorded.module->classes, constants, request.target, &planCountersFor(ShaderStage::Compute, artifact.spirv.size()));
         const auto& module = specialized.module;

@@ -147,6 +147,8 @@ struct Atomics {
     std::atomic<std::uint64_t> present{0};
     std::atomic<std::uint64_t> used{0};
     std::atomic<std::uint64_t> refusedIds{0};
+    std::atomic<std::uint64_t> halfBorderFilledPipelines{0};
+    std::atomic<std::uint64_t> halfBorderFilledIds{0};
     std::atomic<std::uint64_t> refusedShape{0};
     std::atomic<std::uint64_t> refusedPush{0};
     std::atomic<std::uint64_t> refusedClasses{0};
@@ -346,6 +348,8 @@ public:
         totals.present = counters.present.load(std::memory_order_relaxed);
         totals.used = counters.used.load(std::memory_order_relaxed);
         totals.refusedIds = counters.refusedIds.load(std::memory_order_relaxed);
+        totals.halfBorderFilledPipelines = counters.halfBorderFilledPipelines.load(std::memory_order_relaxed);
+        totals.halfBorderFilledIds = counters.halfBorderFilledIds.load(std::memory_order_relaxed);
         totals.refusedShape = counters.refusedShape.load(std::memory_order_relaxed);
         totals.refusedPush = counters.refusedPush.load(std::memory_order_relaxed);
         totals.refusedClasses = counters.refusedClasses.load(std::memory_order_relaxed);
@@ -399,7 +403,7 @@ public:
         }
         summary.programsKeyedElsewhere = otherKey;
         summary.programsKeyedElsewhereSameCode = keys.size();
-        std::fprintf(stderr, "[prewarm] manifest keys: %llu of %llu program records key differently under this build's compute target, %llu of them with the same code (hash, words, stage)\n",
+        std::fprintf(stderr, "[prewarm] manifest keys: %llu of %llu program records key differently under this build's compute target; %llu distinct keys of them name the same code (hash, words, stage)\n",
                      static_cast<unsigned long long>(otherKey), static_cast<unsigned long long>(contents.programs.size()), static_cast<unsigned long long>(keys.size()));
         if (keys.empty()) return;
         const auto counts = Manifest::Rekey(path, keys);
@@ -717,6 +721,10 @@ private:
             recorded.bindings = record.bindings;
             recorded.pushConstantBytes = record.pushBytes;
             const auto materialized = ShaderRecompiler::MaterializeRecordedSpecialization(request, *job.program->handle, recorded);
+            if (materialized.filledHalfBorderIds != 0u) {
+                counters.halfBorderFilledPipelines.fetch_add(1, std::memory_order_relaxed);
+                counters.halfBorderFilledIds.fetch_add(materialized.filledHalfBorderIds, std::memory_order_relaxed);
+            }
             switch (materialized.refusal) {
                 case ShaderRecompiler::RecordedRefusal::None: break;
                 case ShaderRecompiler::RecordedRefusal::SpecializationIds: counters.refusedIds.fetch_add(1, std::memory_order_relaxed); return false;
@@ -1034,6 +1042,8 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
     summary.programsFailed = failed.load(std::memory_order_relaxed);
     summary.programsOtherTarget = otherTarget.load(std::memory_order_relaxed);
     summary.counters = Totals();
+    std::fprintf(stderr, "[prewarm] half-border sampler ids: %llu predicted pipelines were recorded before them; %llu ids given 0\n",
+                 static_cast<unsigned long long>(summary.counters.halfBorderFilledPipelines), static_cast<unsigned long long>(summary.counters.halfBorderFilledIds));
     return summary;
 }
 

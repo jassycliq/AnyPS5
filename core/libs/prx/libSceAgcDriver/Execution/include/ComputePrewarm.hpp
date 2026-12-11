@@ -72,6 +72,10 @@ struct Counters {
     std::uint64_t reservedBytes = 0;
     std::uint64_t lowestCommitBytes = 0;
     std::uint64_t peakRunning = 0;
+    // Predicted pipelines whose record was made before the half-border sampler id, and the ids
+    // given 0 for them.
+    std::uint64_t halfBorderFilledPipelines = 0;
+    std::uint64_t halfBorderFilledIds = 0;
 };
 
 [[nodiscard]] Counters Totals();

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Graphics/include/BusyCheckCounts.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -626,7 +627,16 @@ void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
     }
     const auto pending = Graphics::Recorder::PendingLabelSince();
     const auto age = pending.has_value() ? std::chrono::steady_clock::now() - *pending : std::chrono::steady_clock::duration::zero();
-    const bool due = pending.has_value() && age >= labelIdleDeadline() && (age >= labelFlushBusyDeadline() || !localDevice->SubmittedWorkRunning());
+    bool due = false;
+    if (pending.has_value() && age >= labelIdleDeadline()) {
+        if (age >= labelFlushBusyDeadline()) {
+            due = true;
+            Graphics::NoteLabelFlushCheck(Graphics::LabelFlushCheck::SubmittedAtBusyDeadline);
+        } else {
+            due = !localDevice->SubmittedWorkRunning();
+            Graphics::NoteLabelFlushCheck(due ? Graphics::LabelFlushCheck::SubmittedIdle : Graphics::LabelFlushCheck::HeldBusy);
+        }
+    }
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
     if (!due && !capped) return;
     const PerformanceTrace::SubmitCauseScope cause(due ? SubmitCause::LabelDeadline : SubmitCause::BatchCap);

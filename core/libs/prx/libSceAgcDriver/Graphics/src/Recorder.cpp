@@ -10,6 +10,7 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BusyCheckCounts.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/CommandCheckpoints.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DrawStageTimingKeys.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
@@ -5068,14 +5069,57 @@ std::uint64_t Recorder::readTimeline() const {
     return reachedSerial;
 }
 
+namespace {
+
+struct BusyCheckCounters {
+    std::atomic<std::uint64_t> watcherChecks{0}, watcherRunning{0}, timelineChecks{0}, timelineRunning{0};
+    std::atomic<std::uint64_t> flushIdle{0}, flushHeld{0}, flushBusyDeadline{0};
+};
+
+BusyCheckCounters& BusyChecks() {
+    static BusyCheckCounters counters;
+    return counters;
+}
+
+}
+
+BusyCheckCounts ReadBusyCheckCounts() {
+    auto& counters = BusyChecks();
+    BusyCheckCounts counts;
+    counts.watcherChecks = counters.watcherChecks.load(std::memory_order_relaxed);
+    counts.watcherRunning = counters.watcherRunning.load(std::memory_order_relaxed);
+    counts.timelineChecks = counters.timelineChecks.load(std::memory_order_relaxed);
+    counts.timelineRunning = counters.timelineRunning.load(std::memory_order_relaxed);
+    counts.flushIdle = counters.flushIdle.load(std::memory_order_relaxed);
+    counts.flushHeld = counters.flushHeld.load(std::memory_order_relaxed);
+    counts.flushBusyDeadline = counters.flushBusyDeadline.load(std::memory_order_relaxed);
+    return counts;
+}
+
+void NoteLabelFlushCheck(LabelFlushCheck outcome) {
+    auto& counters = BusyChecks();
+    auto& counter = outcome == LabelFlushCheck::SubmittedIdle ? counters.flushIdle : outcome == LabelFlushCheck::HeldBusy ? counters.flushHeld : counters.flushBusyDeadline;
+    counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The progress watcher publishes the newest serial it has seen after each batch completes; answering from
+// it avoids a timeline read per check but lags the GPU by the watcher's wake-up. APS5_NO_WATCHER_BUSY_CHECK
+// (runtime switch) answers from a timeline read as before, so APS5_AB can compare the two inside one run.
 bool Recorder::SubmittedWorkRunning() const {
     if (inFlight.empty()) return false;
     const auto newest = inFlight.back()->serial;
-    if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial) {
+    auto& counters = BusyChecks();
+    if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial && !RuntimeSwitches::Set(RuntimeSwitch::NoWatcherBusyCheck)) {
         reachedSerial = std::max(reachedSerial, progressWatcher->reached.load(std::memory_order_acquire));
-        return newest > reachedSerial;
+        const bool running = newest > reachedSerial;
+        counters.watcherChecks.fetch_add(1, std::memory_order_relaxed);
+        if (running) counters.watcherRunning.fetch_add(1, std::memory_order_relaxed);
+        return running;
     }
-    return !gpuDone(*inFlight.back());
+    const bool running = !gpuDone(*inFlight.back());
+    counters.timelineChecks.fetch_add(1, std::memory_order_relaxed);
+    if (running) counters.timelineRunning.fetch_add(1, std::memory_order_relaxed);
+    return running;
 }
 
 bool Recorder::gpuDone(const Batch& batch) const {

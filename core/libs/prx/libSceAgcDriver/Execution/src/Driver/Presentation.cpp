@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BusyCheckCounts.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -238,6 +239,16 @@ void reportSleepHolds() {
     seen = now;
 }
 
+// One line per [present] window: how the GPU-busy check after a commit with a pending label was answered
+// (progress watcher or timeline read) and what the label flush did with it. A flush held as busy waits for
+// the busy deadline (APS5_LABEL_FLUSH_BUSY_US, 1 ms by default) unless a later check finds the GPU idle.
+void reportBusyChecks() {
+    static Graphics::BusyCheckCounts seen{};
+    const auto now = Graphics::ReadBusyCheckCounts();
+    AgcDriver::ProfilePrint_nid_no_patch("[busy-check] (10 s) label flush checks past the idle deadline: %llu submitted as the GPU looked idle, %llu held as it looked busy, %llu submitted at the busy deadline; busy answers: watcher %llu running of %llu, timeline read %llu running of %llu; watcher busy check %s\n", static_cast<unsigned long long>(now.flushIdle - seen.flushIdle), static_cast<unsigned long long>(now.flushHeld - seen.flushHeld), static_cast<unsigned long long>(now.flushBusyDeadline - seen.flushBusyDeadline), static_cast<unsigned long long>(now.watcherRunning - seen.watcherRunning), static_cast<unsigned long long>(now.watcherChecks - seen.watcherChecks), static_cast<unsigned long long>(now.timelineRunning - seen.timelineRunning), static_cast<unsigned long long>(now.timelineChecks - seen.timelineChecks), Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoWatcherBusyCheck) ? "off (runtime switch APS5_NO_WATCHER_BUSY_CHECK)" : "on");
+    seen = now;
+}
+
 }
 
 void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
@@ -267,6 +278,7 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
     previousUnsignaled = flipBatchesUnsignaled.load();
     waits.clear();
     reportSleepHolds();
+    reportBusyChecks();
 }
 
 

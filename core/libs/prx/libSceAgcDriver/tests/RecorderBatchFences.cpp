@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BusyCheckCounts.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -679,6 +681,16 @@ void BusyCheckFollowsTheWatcher() {
         Batch(*recorder, 1);
         mock.counterReads = 0;
         Expect(mode, recorder->SubmittedWorkRunning() && mock.counterReads == 0, "two unfinished batches did not count as running without a timeline read");
+        {
+            namespace Switches = AgcDriver::Graphics::RuntimeSwitches;
+            const auto before = AgcDriver::Graphics::ReadBusyCheckCounts();
+            Switches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoWatcherBusyCheck, true);
+            const bool running = recorder->SubmittedWorkRunning();
+            Switches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoWatcherBusyCheck, false);
+            const auto after = AgcDriver::Graphics::ReadBusyCheckCounts();
+            Expect(mode, running && mock.counterReads >= 1 && after.timelineChecks == before.timelineChecks + 1 && after.timelineRunning == before.timelineRunning + 1 && after.watcherChecks == before.watcherChecks, "with APS5_NO_WATCHER_BUSY_CHECK set the busy check did not read the timeline");
+            mock.counterReads = 0;
+        }
         Complete(1);
         Expect(mode, recorder->SubmittedWorkRunning() && mock.counterReads == 0, "a finished first batch hid the unfinished last one");
         Complete(1);

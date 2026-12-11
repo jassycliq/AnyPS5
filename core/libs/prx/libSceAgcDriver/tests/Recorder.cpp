@@ -19917,7 +19917,10 @@ std::filesystem::path pipelineCacheFileIn(const std::filesystem::path& directory
     Require(cache != files.end(), "the shader cache directory is missing the pipeline cache file");
     auto lock = *cache;
     lock += ".lock";
-    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock; }),
+    // The sibling seed leaves a marker beside the cache file once it has run.
+    auto seeded = *cache;
+    seeded += ".seeded";
+    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock || file == seeded; }),
         "the shader cache directory contains unexpected files alongside the pipeline cache");
     return *cache;
 }

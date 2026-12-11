@@ -280,6 +280,13 @@ void OverBudgetReclaimScopeTests() {
     reclaimReturns = 0;
     reclaimMarkSkipped = false;
 
+    // Each call starts with the fruitless-reclaim backoff cleared, so these cases see only the
+    // scope's own latch; FruitlessReclaimPauseTests covers the backoff.
+    const auto place = [&](std::uint32_t mask, VkDeviceSize bytes, const char* what) {
+        context.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count());
+        return context.DeviceMemoryType(mask, bytes, what);
+    };
+
     const auto resetCounters = [&] {
         memoryProperties2Calls = 0;
         reclaimCalls = 0;
@@ -291,23 +298,23 @@ void OverBudgetReclaimScopeTests() {
         reportedUsage = 3100 * MiB;
         reclaimUsageAfter = 3100 * MiB;
         resetCounters();
-        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "over-budget allocation inside scope should fall back to host");
+        Expect(place(both, 64 * MiB, "test") == HostType, "over-budget allocation inside scope should fall back to host");
         Expect(memoryProperties2Calls == 1 && reclaimCalls == 1, "first over-budget allocation inside scope should query and reclaim once");
-        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "subsequent over-budget allocation inside scope should fall back to host");
+        Expect(place(both, 64 * MiB, "test") == HostType, "subsequent over-budget allocation inside scope should fall back to host");
         Expect(memoryProperties2Calls == 1 && reclaimCalls == 1, "exhausted scope should skip repeated heap queries and cache reclaims");
 
         const std::uint32_t secondOnly = (1u << HostType) | (1u << SecondDeviceType);
         reportedSecondBudget = 4096 * MiB;
         reportedSecondUsage = 1000 * MiB;
-        Expect(context.DeviceMemoryType(secondOnly, 64 * MiB, "test") == SecondDeviceType, "heap 0 exhaustion must not affect heap 2");
+        Expect(place(secondOnly, 64 * MiB, "test") == SecondDeviceType, "heap 0 exhaustion must not affect heap 2");
         Expect(memoryProperties2Calls == 2 && reclaimCalls == 1, "distinct heap should still query its own budget");
 
         OverBudgetReclaimScope::Invalidate();
-        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "invalidated scope should still fall back when still over budget");
+        Expect(place(both, 64 * MiB, "test") == HostType, "invalidated scope should still fall back when still over budget");
         Expect(memoryProperties2Calls == 3 && reclaimCalls == 2, "same-thread Invalidate must re-query and retry reclaim");
 
         std::thread([] { OverBudgetReclaimScope::Invalidate(); }).join();
-        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "cross-thread invalidated scope should still fall back when still over budget");
+        Expect(place(both, 64 * MiB, "test") == HostType, "cross-thread invalidated scope should still fall back when still over budget");
         Expect(memoryProperties2Calls == 4 && reclaimCalls == 3, "cross-thread Invalidate must re-query and retry reclaim");
     }
 
@@ -317,11 +324,11 @@ void OverBudgetReclaimScopeTests() {
         reportedUsage = 2990 * MiB;
         reclaimUsageAfter = 2990 * MiB;
         resetCounters();
-        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "64 MiB exceeding 10 MiB headroom should fall back");
+        Expect(place(both, 64 * MiB, "test") == HostType, "64 MiB exceeding 10 MiB headroom should fall back");
         Expect(memoryProperties2Calls == 1 && reclaimCalls == 1, "first shortfall inside scope should query and reclaim once");
-        Expect(context.DeviceMemoryType(both, 32 * MiB, "test") == HostType, "32 MiB exceeding recorded 10 MiB headroom should fast-path to host");
+        Expect(place(both, 32 * MiB, "test") == HostType, "32 MiB exceeding recorded 10 MiB headroom should fast-path to host");
         Expect(memoryProperties2Calls == 1 && reclaimCalls == 1, "32 MiB shortfall should skip repeated queries and reclaims");
-        Expect(context.DeviceMemoryType(both, 4 * MiB, "test") == DeviceType, "4 MiB fitting in remaining 10 MiB headroom must not be spilled by exhausted latch");
+        Expect(place(both, 4 * MiB, "test") == DeviceType, "4 MiB fitting in remaining 10 MiB headroom must not be spilled by exhausted latch");
         Expect(memoryProperties2Calls == 2 && reclaimCalls == 1, "4 MiB within headroom should query the heap without reclaiming");
     }
 
@@ -332,8 +339,8 @@ void OverBudgetReclaimScopeTests() {
         reclaimUsageAfter = 3100 * MiB;
         reclaimMarkSkipped = true;
         resetCounters();
-        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "skipped reclaim should still fall back");
-        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "skipped reclaim must not latch exhausted");
+        Expect(place(both, 64 * MiB, "test") == HostType, "skipped reclaim should still fall back");
+        Expect(place(both, 64 * MiB, "test") == HostType, "skipped reclaim must not latch exhausted");
         Expect(memoryProperties2Calls == 2 && reclaimCalls == 2, "skipped reclaim should allow subsequent queries and reclaims");
         reclaimMarkSkipped = false;
     }
@@ -344,13 +351,13 @@ void OverBudgetReclaimScopeTests() {
         reportedUsage = 3100 * MiB;
         reclaimUsageAfter = 3100 * MiB;
         resetCounters();
-        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "outer scope first allocation");
+        Expect(place(both, 64 * MiB, "test") == HostType, "outer scope first allocation");
         {
             const OverBudgetReclaimScope inner;
-            Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "inner scope should start fresh");
+            Expect(place(both, 64 * MiB, "test") == HostType, "inner scope should start fresh");
             Expect(memoryProperties2Calls == 2 && reclaimCalls == 2, "inner scope should query and reclaim independently");
         }
-        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "outer scope should restore its exhausted state on inner exit");
+        Expect(place(both, 64 * MiB, "test") == HostType, "outer scope should restore its exhausted state on inner exit");
         Expect(memoryProperties2Calls == 2 && reclaimCalls == 2, "restored outer scope should keep exhausted latch");
     }
 
@@ -358,8 +365,8 @@ void OverBudgetReclaimScopeTests() {
     reportedBudget = 3000 * MiB;
     reportedUsage = 3100 * MiB;
     reclaimUsageAfter = 3100 * MiB;
-    Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "unscoped first over-budget call");
-    Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "unscoped second over-budget call");
+    Expect(place(both, 64 * MiB, "test") == HostType, "unscoped first over-budget call");
+    Expect(place(both, 64 * MiB, "test") == HostType, "unscoped second over-budget call");
     Expect(memoryProperties2Calls == 2 && reclaimCalls == 2, "calls outside OverBudgetReclaimScope must always query and reclaim");
     reportedSecondBudget = 0;
     reportedSecondUsage = 0;

@@ -40,24 +40,20 @@ extern char** environ;
 namespace AgcDriver {
 namespace {
 
+// The guest arena; AMM mapper window allocations are host ranges whose pages each delta compares,
+// and the replay commits them inside its own mapper window reservation.
 struct GuestWindows {
     std::uintptr_t arenaBase = 0;
     std::size_t arenaBytes = 0;
-    std::uintptr_t mapperBase = 0;
-    std::size_t mapperBytes = 0;
 
     static GuestWindows Get() {
         GuestWindows windows;
         GuestArena::GuestArenaRange_nid_postfix(&windows.arenaBase, &windows.arenaBytes);
-        int error = 0;
-        GuestArena::GuestArenaMapperWindow_nid_no_patch(&windows.mapperBase, &windows.mapperBytes, &error);
-        if (windows.mapperBase == 0) windows.mapperBytes = 0;
         return windows;
     }
 
     bool Contains(std::uint64_t address, std::uint64_t bytes) const {
-        const auto within = [&](std::uint64_t base, std::uint64_t size) { return address >= base && bytes <= size && address - base <= size - bytes; };
-        return within(arenaBase, arenaBytes) || within(mapperBase, mapperBytes);
+        return address >= arenaBase && bytes <= arenaBytes && address - arenaBase <= arenaBytes - bytes;
     }
 };
 

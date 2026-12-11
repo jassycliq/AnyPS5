@@ -69,6 +69,7 @@ struct OverBudgetReclaimScope {
         VkDeviceSize budget = 0;
         VkDeviceSize usage = 0;
         std::uint64_t generation = 0;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{};
     };
 
     static std::atomic<std::uint64_t>& Generation() noexcept {
@@ -505,9 +506,10 @@ struct Context {
         return CappedDeviceLocalHeaps(memory);
     }
 
-    HeapReport ReportedHeap(std::uint32_t heap) const {
+    HeapReport ReportedHeap(std::uint32_t heap, VkPhysicalDeviceMemoryBudgetPropertiesEXT* budgets = nullptr) const {
         if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return {};
         const auto reported = ReportedBudget();
+        if (budgets != nullptr) *budgets = reported;
         return {reported.heapBudget[heap], reported.heapUsage[heap]};
     }
 
@@ -525,12 +527,22 @@ struct Context {
             if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget, %llu bytes placed in host memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(heapUsage >> 20u), static_cast<unsigned long long>(heapBudget >> 20u), static_cast<unsigned long long>(bytes), hostType, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
             return hostType;
         };
+        const auto keepDeviceLocal = [&](VkDeviceSize heapUsage, VkDeviceSize heapBudget) {
+            static std::atomic<std::uint64_t> kept{0}, keptBytes{0};
+            const auto count = kept.fetch_add(1) + 1;
+            const auto total = keptBytes.fetch_add(bytes) + bytes;
+            if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget and no allowed host heap has room, %llu bytes kept in device-local memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(heapUsage >> 20u), static_cast<unsigned long long>(heapBudget >> 20u), static_cast<unsigned long long>(bytes), type, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+            return type;
+        };
         auto& scope = OverBudgetReclaimScope::Current();
         const auto generation = OverBudgetReclaimScope::Generation().load(std::memory_order_acquire);
-        if (scope.active && scope.exhausted && scope.physical == physical && scope.heap == heap && scope.generation == generation && !HeapReport{scope.budget, scope.usage}.Fits(bytes)) {
-            if (const auto host = HostMemoryType(mask)) return recordHostPlacement(*host, scope.usage, scope.budget);
+        if (scope.active && scope.exhausted && scope.physical == physical && scope.heap == heap && scope.generation == generation && !HeapReport{scope.budget, scope.usage}.Fits(bytes) && HostMemoryType(mask)) {
+            // The scope keeps the budgets read when it ran out, so host room is judged from that same read.
+            const auto roomy = HostMemoryTypeWithRoom(mask, bytes, scope.reported);
+            return roomy ? recordHostPlacement(*roomy, scope.usage, scope.budget) : keepDeviceLocal(scope.usage, scope.budget);
         }
-        const auto report = ReportedHeap(heap);
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{};
+        const auto report = ReportedHeap(heap, &reported);
         if (report.Fits(bytes)) return type;
         const auto host = HostMemoryType(mask);
         if (!host) return type;
@@ -543,7 +555,7 @@ struct Context {
             if (released >= wanted) return type;
             if (released == 0) reclaimPausedUntil->store((std::chrono::steady_clock::now() + FruitlessReclaimPause).time_since_epoch().count(), std::memory_order_relaxed);
             if (released != 0) {
-                const auto after = ReportedHeap(heap);
+                const auto after = ReportedHeap(heap, &reported);
                 if (after.Fits(bytes)) return type;
             } else if (scope.active && !scope.skipped && OverBudgetReclaimScope::Generation().load(std::memory_order_acquire) == generationBefore) {
                 scope.physical = physical;
@@ -551,18 +563,12 @@ struct Context {
                 scope.budget = report.budget;
                 scope.usage = report.usage;
                 scope.generation = generationBefore;
+                scope.reported = reported;
                 scope.exhausted = true;
             }
         }
-        const auto roomy = HostMemoryTypeWithRoom(mask, bytes);
-        if (!roomy) {
-            static std::atomic<std::uint64_t> kept{0}, keptBytes{0};
-            const auto count = kept.fetch_add(1) + 1;
-            const auto total = keptBytes.fetch_add(bytes) + bytes;
-            if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget and no allowed host heap has room, %llu bytes kept in device-local memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(report.usage >> 20u), static_cast<unsigned long long>(report.budget >> 20u), static_cast<unsigned long long>(bytes), type, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
-            return type;
-        }
-        return recordHostPlacement(*roomy, report.usage, report.budget);
+        const auto roomy = HostMemoryTypeWithRoom(mask, bytes, reported);
+        return roomy ? recordHostPlacement(*roomy, report.usage, report.budget) : keepDeviceLocal(report.usage, report.budget);
     }
 
     bool DeviceLocalHeadroom(std::uint32_t type, VkDeviceSize bytes) const {
@@ -585,7 +591,10 @@ struct Context {
     }
 
     std::optional<std::uint32_t> HostMemoryTypeWithRoom(std::uint32_t mask, VkDeviceSize bytes) const {
-        const auto reported = ReportedBudget();
+        return HostMemoryTypeWithRoom(mask, bytes, ReportedBudget());
+    }
+
+    std::optional<std::uint32_t> HostMemoryTypeWithRoom(std::uint32_t mask, VkDeviceSize bytes, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported) const {
         for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
             const auto heap = memory.memoryTypes[i].heapIndex;
             const HeapReport report{reported.heapBudget[heap], reported.heapUsage[heap]};

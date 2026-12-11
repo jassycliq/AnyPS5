@@ -1641,11 +1641,13 @@ void testMapperWindowRange(const std::filesystem::path& tool) {
 
     const auto capture = checkCapture(0);
     const FrameCaptureReader reader(capture);
-    const bool guest = std::any_of(reader.Chunks().begin(), reader.Chunks().end(), [&](const auto& chunk) {
+    // The recorder may list the block as a host range (its pages are compared each delta); the replay
+    // commits mapper window ranges inside its own window reservation either way.
+    const bool captured = std::any_of(reader.Chunks().begin(), reader.Chunks().end(), [&](const auto& chunk) {
         return chunk.kind == FrameMemoryKind::Range && chunk.address <= at(mapped.base) && at(mapped.base) + BlockBytes <= chunk.address + chunk.bytes &&
-               chunk.rangeKind != AgcDriver::FrameRangeKind::Host && (chunk.access & AgcDriver::FrameRangeAccess::Gpu) != 0;
+               (chunk.access & AgcDriver::FrameRangeAccess::Gpu) != 0;
     });
-    check(guest, "the capture left out the mapper window block or recorded it as a host range");
+    check(captured, "the capture left out the mapper window block or its GPU access");
     std::memset(layout.firstTarget, 0, DataBytes);
     check(replayed(tool, capture, mapped.firstTarget, DataBytes) == first, "the replay did not copy the mapper window block's captured bytes");
     check(replayed(tool, capture, layout.firstTarget, DataBytes) == second, "the replay did not apply the CPU store into the mapper window made during the capture");

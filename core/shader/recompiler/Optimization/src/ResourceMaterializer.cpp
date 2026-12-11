@@ -3485,7 +3485,12 @@ BindlessColumnFacts bindlessRunFacts(const ImageTableColumnSnapshot& column) {
             return found.has_value() && (*found & 3u) == 0u ? found : std::nullopt;
         }
         const auto dword = ImageTableAbi::ScalarBufferDword(offset, column.offset, column.size);
-        return dword.has_value() ? std::optional<std::uint64_t>(column.base + *dword) : std::nullopt;
+        if (!dword.has_value()) return std::nullopt;
+        for (std::uint32_t next = 1u; next < dwords; ++next) {
+            const auto following = ImageTableAbi::ScalarBufferDword(offset, column.offset + next * 4u, column.size);
+            if (!following.has_value() || *following != *dword + next * 4u) return std::nullopt;
+        }
+        return column.base + *dword;
     };
     BindlessColumnFacts facts;
     const bool linear = !column.indirect && column.stride >= dwords * 4u && column.stride % 4u == 0u;
@@ -3764,6 +3769,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
             if (sampler.table >= columns.size() || columns[sampler.table].fault != 0u) continue;
             const auto samplerFacts = bindlessColumnFacts(BindlessFactsKind::Samplers, columns[sampler.table]);
             for (const auto& words : samplerFacts->samplers) tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, words});
+            if (!columns[sampler.table].pointerKeyed) tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, {}});
         }
         if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }

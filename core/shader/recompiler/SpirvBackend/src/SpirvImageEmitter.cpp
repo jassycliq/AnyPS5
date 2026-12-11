@@ -119,14 +119,6 @@ std::uint32_t RuntimeSwizzledTexel(SpirvEmitterState& state, std::uint32_t resou
     return result;
 }
 
-std::uint32_t RuntimeImageSwizzleMode(SpirvEmitterState& state, std::uint32_t resource) {
-    const bool table = state.program.Info().images.at(resource).table != NoTable;
-    if (!table && !state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::PackedStoreSwizzleModeBase + resource, 0u);
-    if (table && !state.tableAccess.active) FailEmit("image table swizzle mode requested outside a table access");
-    const auto descriptor = table ? state.tableAccess.dword3 : RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 3u);
-    return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), descriptor, ConstantU32(state, 20u)), 0x1fu);
-}
-
 bool RuntimeSwizzleMode(const ImageResource& mode) {
     return mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || mode.constantSwizzle || (mode.emulatedCompare & EmulatedCompare::Enabled) != 0u;
 }

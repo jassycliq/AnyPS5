@@ -770,7 +770,7 @@ bool VisitIdOperands(const TInstruction& instruction, std::uint32_t switchLitera
 // an id): extended instructions are read without an import table, as before the table existed.
 template<typename TInstruction, typename TVisitor>
 bool VisitIdOperands(const TInstruction& instruction, std::uint32_t switchLiteralWords, const TVisitor& visit) {
-    if (instruction.size() >= 5u && IsExtInst(Opcode(instruction))) {
+    if (instruction.size() >= 5u && (Opcode(instruction) == spv::OpExtInst || Opcode(instruction) == spv::OpExtInstWithForwardRefsKHR)) {
         visit(1u);
         visit(3u);
         for (std::size_t index = 5u; index < instruction.size(); ++index) visit(index);

@@ -66,6 +66,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS",
     "APS5_NO_HEAP_MIRROR_RETRY",
     "APS5_NO_IMPORT_RETIRE_CREDIT",
+    "APS5_NO_SLEEP_HOLD",
 };
 
 struct SwitchValues {
@@ -120,6 +121,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS") != nullptr,
             std::getenv("APS5_NO_HEAP_MIRROR_RETRY") != nullptr,
             std::getenv("APS5_NO_IMPORT_RETIRE_CREDIT") != nullptr,
+            std::getenv("APS5_NO_SLEEP_HOLD") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

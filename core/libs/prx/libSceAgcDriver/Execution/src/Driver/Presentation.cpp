@@ -10,6 +10,8 @@
 #include "prx/libSceAgcDriver/Execution/include/TracyZone.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -220,6 +222,22 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     }
 }
 
+namespace {
+
+// One line per [present] window: guest sleeps of 500 ms or more that the host-stall hold kept past their deadline.
+// "longest" is the longest single hold since the start of the run.
+void reportSleepHolds() {
+    static KernelSleepHoldCounts seen{};
+    KernelSleepHoldCounts now{};
+    KernelSleepHoldCounts_nid_no_patch(&now);
+    const auto held = now.held - seen.held;
+    const char* state = now.enabled == 0 ? "off for the run (APS5_NO_SLEEP_HOLD at startup)" : Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoSleepHold) ? "off (runtime switch APS5_NO_SLEEP_HOLD)" : "on";
+    AgcDriver::ProfilePrint_nid_no_patch("[sleep-hold] (10 s) %llu guest sleeps held past their deadline for %.1f ms in total (%.1f ms each on average; %llu held only by the stall chain); %llu host stalls reported; longest hold so far %.1f ms; hold %s\n", static_cast<unsigned long long>(held), static_cast<double>(now.heldNanos - seen.heldNanos) / 1e6, held != 0 ? static_cast<double>(now.heldNanos - seen.heldNanos) / 1e6 / static_cast<double>(held) : 0.0, static_cast<unsigned long long>(now.chainOnly - seen.chainOnly), static_cast<unsigned long long>(now.stalls - seen.stalls), static_cast<double>(now.longestNanos) / 1e6, state);
+    seen = now;
+}
+
+}
+
 void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
     static auto& waits = *new std::vector<double>;
     static VulkanDevice::PresentStatistics previous{};
@@ -246,7 +264,9 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
     previousFlips = flipsCounted.load();
     previousUnsignaled = flipBatchesUnsignaled.load();
     waits.clear();
+    reportSleepHolds();
 }
+
 
 void Driver::ReleaseWindow(void* window) {
     std::lock_guard lock(GuestMemory::GpuMutex());

@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(agc_sleep_hold_switch_tests tests/SleepHoldSwitch.cpp Graphics/src/RuntimeSwitches.cpp)
+    target_include_directories(agc_sleep_hold_switch_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_sleep_hold_switch_tests PRIVATE libkernel libc)
+    configure_windows_unwind(agc_sleep_hold_switch_tests)
+    add_test(NAME agc_sleep_hold_switch COMMAND agc_sleep_hold_switch_tests)
+    set_tests_properties(agc_sleep_hold_switch PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_sleep_hold_switch PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

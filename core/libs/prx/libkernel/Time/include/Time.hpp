@@ -10,6 +10,17 @@
 using RealtimeClockHookForTesting = int (*)(KernelTimespec*);
 #endif
 
+// Guest sleeps the host-stall hold kept past their deadline, since the process started (see
+// KernelBeginHostStall_nid_no_patch and APS5_NO_SLEEP_HOLD).
+struct KernelSleepHoldCounts {
+    std::uint64_t held = 0;
+    std::uint64_t heldNanos = 0;
+    std::uint64_t chainOnly = 0;
+    std::uint64_t longestNanos = 0;
+    std::uint64_t stalls = 0;
+    std::uint64_t enabled = 0;
+};
+
 extern "C" {
 
     std::uint64_t APS5_VABI sceKernelGetProcessTime();
@@ -44,6 +55,7 @@ extern "C" {
     void KernelResumeGuestClock_nid_no_patch();
     std::uint64_t KernelBeginHostStall_nid_no_patch();
     void KernelEndHostStall_nid_no_patch(std::uint64_t stall);
+    void KernelSleepHoldCounts_nid_no_patch(KernelSleepHoldCounts* counts);
 
     // Debug aid: APS5_TRACE_WAITS=1 aggregates blocking waits (event flags, semaphores, condition
     // variables, event queues) per guest call site and prints the sites that wait longest every 3 s,

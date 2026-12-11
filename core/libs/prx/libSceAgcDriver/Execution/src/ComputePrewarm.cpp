@@ -8,7 +8,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "CacheKey.hpp"
+#include "CompiledVariant.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
+#include "PipelineSpecialization.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
 #include <atomic>
@@ -134,6 +136,38 @@ struct Job {
     std::shared_ptr<ProgramState> program;
     std::shared_ptr<const Manifest::PipelineRecord> record;
 };
+
+// APS5_TRACE_PREWARM_REFUSALS: names what a record the precompile refused lacks, for the first 64:
+// the SpecId decorations (raw ids) its module declares that the record holds no value for (read before the
+// build adapts the record to this build's conventions, so ids that adaptation supplies may be named
+// too), or its push bytes against the module's push data use.
+void traceRefusal(ShaderRecompiler::RecordedRefusal refusal, const ProgramState& program, const Manifest::PipelineRecord& record) {
+    static const bool trace = std::getenv("APS5_TRACE_PREWARM_REFUSALS") != nullptr;
+    if (!trace || program.handle == nullptr || program.handle->artifact == nullptr) return;
+    if (refusal != ShaderRecompiler::RecordedRefusal::SpecializationIds && refusal != ShaderRecompiler::RecordedRefusal::PushConstants) return;
+    static std::atomic<std::uint32_t> printed{0};
+    if (printed.fetch_add(1, std::memory_order_relaxed) >= 64u) return;
+    const auto& variant = *program.handle->artifact;
+    if (refusal == ShaderRecompiler::RecordedRefusal::PushConstants) {
+        std::fprintf(stderr, "[prewarm] refused by push constants: program 0x%llx, sequence %llu: the record has %llu push bytes, the module %s push data\n", static_cast<unsigned long long>(program.codeAddress), static_cast<unsigned long long>(record.sequence), static_cast<unsigned long long>(record.pushBytes), variant.bindings.layout.UsesPushData() ? "uses" : "does not use");
+        return;
+    }
+    std::set<std::uint32_t> recorded;
+    for (const auto& constant : record.constants) recorded.insert(constant.id);
+    const auto words = variant.artifact.spirv.Words();
+    std::string missing;
+    std::size_t count = 0;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto wordCount = words[cursor] >> 16u;
+        if (wordCount == 0u || wordCount > words.size() - cursor) break;
+        if ((words[cursor] & 0xffffu) == 71u && wordCount == 4u && words[cursor + 2u] == 1u) {
+            const auto id = words[cursor + 3u];
+            if (!ShaderRecompiler::PipelineSpecialization::IsWorkgroupOffset(id) && !ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(id) && !recorded.contains(id) && ++count <= 8u) missing += " " + std::to_string(id);
+        }
+        cursor += wordCount;
+    }
+    std::fprintf(stderr, "[prewarm] refused by specialization ids: program 0x%llx, sequence %llu: %llu declared ids without a recorded value:%s%s (%llu recorded)\n", static_cast<unsigned long long>(program.codeAddress), static_cast<unsigned long long>(record.sequence), static_cast<unsigned long long>(count), missing.c_str(), count > 8u ? " ..." : "", static_cast<unsigned long long>(record.constants.size()));
+}
 
 struct PredictedProgram {
     Manifest::ProgramRecord record;
@@ -727,9 +761,15 @@ private:
             }
             switch (materialized.refusal) {
                 case ShaderRecompiler::RecordedRefusal::None: break;
-                case ShaderRecompiler::RecordedRefusal::SpecializationIds: counters.refusedIds.fetch_add(1, std::memory_order_relaxed); return false;
+                case ShaderRecompiler::RecordedRefusal::SpecializationIds:
+                    counters.refusedIds.fetch_add(1, std::memory_order_relaxed);
+                    traceRefusal(materialized.refusal, *job.program, record);
+                    return false;
                 case ShaderRecompiler::RecordedRefusal::BindingShape: counters.refusedShape.fetch_add(1, std::memory_order_relaxed); return false;
-                case ShaderRecompiler::RecordedRefusal::PushConstants: counters.refusedPush.fetch_add(1, std::memory_order_relaxed); return false;
+                case ShaderRecompiler::RecordedRefusal::PushConstants:
+                    counters.refusedPush.fetch_add(1, std::memory_order_relaxed);
+                    traceRefusal(materialized.refusal, *job.program, record);
+                    return false;
                 case ShaderRecompiler::RecordedRefusal::Classes: counters.refusedClasses.fetch_add(1, std::memory_order_relaxed); return false;
                 case ShaderRecompiler::RecordedRefusal::NotCompute: counters.failed.fetch_add(1, std::memory_order_relaxed); return false;
             }

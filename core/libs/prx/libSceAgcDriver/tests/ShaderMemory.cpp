@@ -3386,7 +3386,7 @@ void verifyUnsetFormatImageMaterialization() {
     expectInvalidType(15u, "an unimplemented TYPE 15 T# with an unset format was accepted as a null image");
 }
 
-void CompileDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t address, const char* message, std::ptrdiff_t optionalImages = 2, const char* refusal = nullptr) {
+void CompileDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t address, const char* message, std::ptrdiff_t optionalImages = 2, const char* refusal = nullptr, bool faultBuffer = true) {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Format8888UNorm = 56;
     constexpr std::uint32_t Type2D = 9;
@@ -3429,7 +3429,7 @@ void CompileDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t 
         return;
     }
     const auto plan = GetResourcePlan(request);
-    require(plan->info.usesFaultBuffer && plan->info.images.size() >= 2u && std::ranges::count_if(plan->info.images, [](const ImageResource& image) { return image.optionalDescriptor; }) >= optionalImages, message);
+    require(plan->info.usesFaultBuffer == faultBuffer && plan->info.images.size() >= 2u && std::ranges::count_if(plan->info.images, [](const ImageResource& image) { return image.optionalDescriptor; }) >= optionalImages, message);
     AgcDriver::ShaderMemory memory({});
     const auto capture = memory.Capture(request);
     const auto memoryRegions = memory.Regions();
@@ -3455,6 +3455,14 @@ void verifyDescriptorWebTexelFold() {
         0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u,
         0xbf810000u};
     CompileDescriptorWeb(code, 0x26000u, "descriptor web texel: the path whose T# holds a texel from an image read was not folded beside the read's T# into a faulting arm", 1);
+}
+
+void verifyDescriptorWebDeepDwordChain() {
+    const std::vector<std::uint32_t> code{
+        0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xbf068010u, 0xbf850004u,
+        0x80080881u, 0x80080881u, 0x80080881u, 0x80080881u,
+        0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    CompileDescriptorWeb(code, 0x27000u, "descriptor web deep dword chain: a uniform dword chain longer than the phi search bound was folded into a faulting arm instead of rebuilt", 0, nullptr, false);
 }
 
 void verifyDescriptorWebSelectOrder() {
@@ -3837,6 +3845,27 @@ void verifyPendingBranchCapture() {
     {
         AgcDriver::ShaderMemory memory({}, pending);
         expectFailure([&] { static_cast<void>(memory.Capture(request)); }, "runtime image descriptor is invalid", "pending branch capture: an invalid T# behind a taken branch was accepted after the capture was redone waiting");
+    }
+    {
+        static std::uint64_t recorded = 0;
+        static std::uint64_t submitted = 0;
+        struct QueuedWriteReset {
+            ~QueuedWriteReset() {
+                AgcDriver::GuestMemory::SetQueuedWriteRecorder(nullptr);
+                AgcDriver::GuestMemory::SetQueuedWriteSubmitter(nullptr);
+            }
+        } queuedWriteReset;
+        recorded = 0;
+        submitted = 0;
+        AgcDriver::GuestMemory::SetQueuedWriteRecorder([](std::uint64_t, std::size_t) {
+            ++recorded;
+            return true;
+        });
+        AgcDriver::GuestMemory::SetQueuedWriteSubmitter([] { ++submitted; });
+        AgcDriver::ShaderMemory memory({}, pending, nullptr, nullptr, pending);
+        expectFailure([&] { static_cast<void>(memory.Capture(request)); }, "runtime image descriptor is invalid", "pending branch capture: an invalid T# behind a taken branch was accepted with queued labels recorded");
+        require(recorded != 0u, "pending branch capture: the failing capture recorded no queued labels over the pages it read");
+        require(submitted != 0u, "pending branch capture: a capture that recorded queued labels and then failed left them in the open batch");
     }
     std::cout << "pending branch capture passed\n";
 }
@@ -6164,6 +6193,19 @@ void verifySharedImageTableResolutionInputs() {
         require(resolve(other, stableSnapshots[index], resolutions) == stable[index] && resolutions == 0u, "equal-input table snapshots evicted each other during round-robin reuse");
     }
     std::cout << "shared image table inputs passed\n";
+}
+
+void verifyTableResolutionVerifySwitchKeepsCacheKey() {
+    using namespace ShaderRecompiler;
+    constexpr std::string_view Switch = "APS5_VERIFY_TABLE_RESOLUTION_REUSE";
+    if (std::getenv(Switch.data()) == nullptr) return;
+    alignas(4096) static TableGuest guest;
+    const std::vector<std::uint32_t> endCode{0xbf810000u};
+    const auto userData = TableUserData(guest);
+    const auto request = TableRequest(endCode, userData);
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(request, request.target.subgroupSize, key);
+    require(std::string_view(reinterpret_cast<const char*>(key.data()), key.size()).find(Switch) == std::string_view::npos, "the table resolution verify switch changed the shader cache key");
 }
 
 void verifyImageTableResolutionGrowth() {
@@ -11417,6 +11459,11 @@ void verifyMeshConfiguration() {
     ShaderMeshInputInfo points;
     points.inputPrimitive = 1u;
     require(lines.InputPrimitiveSize() == 2u && lines.InputPrimitiveStep() == 2u && points.InputPrimitiveSize() == 1u && points.InputVertexCount(5u) == 5u, "line or point subgroup sizes changed");
+    for (const std::uint32_t primitive : {7u, 17u}) {
+        ShaderMeshInputInfo rect;
+        rect.inputPrimitive = primitive;
+        require(rect.InputPrimitiveSize() == 3u && rect.InputPrimitiveStep() == 3u && rect.InputVertexCount(21u) == 63u && rect.InputPrimitiveCount(63u) == 21u && rect.InputPrimitiveCount(2u) == 0u && rect.InputVertexCount(0u) == 0u, "rect-list subgroup sizes changed");
+    }
 
     static constexpr std::array<std::uint32_t, 1> code{0xbf810000u};
     RecompileRequest request{};
@@ -11934,7 +11981,7 @@ void verifyPixelRequestSerialization() {
     minimal.context.pixel->layerExported = true;
     minimal.context.pixel->ditheredAlphaToCoverage = true;
     const auto encoded = serializer.Serialize(minimal);
-    require(requestPrefix(encoded, 8u) == "NVNQQUMAAAA=", "new requests did not use serialization version 67");
+    require(requestPrefix(encoded, 8u) == "NVNQQUQAAAA=", "new requests did not use serialization version 68");
     auto withBarycentric = minimal;
     withBarycentric.target.fragmentBarycentricBuiltins = true;
     require(serializer.Deserialize(serializer.Serialize(withBarycentric)).request.target.fragmentBarycentricBuiltins && !serializer.Deserialize(encoded).request.target.fragmentBarycentricBuiltins, "barycentric built-ins were lost in serialization");
@@ -12055,7 +12102,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUQAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUUAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -12113,8 +12160,8 @@ std::vector<std::uint8_t> decodeBase64(std::string_view text) {
 }
 
 std::vector<std::uint8_t> version56Bytes(std::vector<std::uint8_t> bytes) {
-    require(bytes.size() > 34u && bytes[4] == 67u, "a legacy fixture did not start from serialization version 67");
-    bytes.resize(bytes.size() - 26u);
+    require(bytes.size() > 35u && bytes[4] == 68u, "a legacy fixture did not start from serialization version 68");
+    bytes.resize(bytes.size() - 27u);
     bytes[4] = 56u;
     return bytes;
 }
@@ -12175,9 +12222,9 @@ void verifyEmulatedBarycentricRequests() {
     require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics && serializer.Serialize(replay.request) == encoded, "emulated barycentrics were lost in serialization");
     auto bytes = decodeBase64(serializer.Serialize(request));
     auto flagged = decodeBase64(encoded);
-    require(bytes[4] == 67u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
+    require(bytes[4] == 68u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
     auto legacyBytes = bytes;
-    legacyBytes.resize(legacyBytes.size() - 20u);
+    legacyBytes.resize(legacyBytes.size() - 21u);
     legacyBytes[4] = 62u;
     const auto legacy = serializer.Deserialize(encodeBase64(legacyBytes));
     require(legacy.request.graphics.has_value() && !legacy.request.graphics->emulateBarycentrics, "a version 62 request emulated barycentrics");
@@ -12186,7 +12233,7 @@ void verifyEmulatedBarycentricRequests() {
     require(legacyKey == native && serializer.Serialize(legacy.request) == serializer.Serialize(request), "a version 62 request changed its cache key or its upgraded bytes");
     flagged[4] = 62u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "unexpected trailing data", "a version 62 request accepted an emulated barycentrics flag");
-    flagged[4] = 67u;
+    flagged[4] = 68u;
     flagged.back() = 0u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "flag is clear", "a written but clear emulated barycentrics flag was accepted");
     auto orphanBytes = decodeBase64(serializer.Serialize(unset));
@@ -12441,7 +12488,7 @@ void verifyVertexInfoVersion19() {
     require(mergingBytes.size() == plainPixel.size() && std::equal(plainPixel.begin(), plainPixel.begin() + mergeOffset, mergingBytes.begin()) && mergingBytes[mergeOffset] == 3u && mergingBytes[mergeOffset + 1] == 0x0fu && mergingBytes[mergeOffset + 2] == 0xf0u && mergingBytes[mergeOffset + 5] == 2u && mergingBytes[mergeOffset + 6] == 1u && mergingBytes[mergeOffset + 34] == 0xefu && mergingBytes[mergeOffset + 37] == 0x89u && mergingBytes[mergeOffset + 38] == 1u && mergingBytes[mergeOffset + 39] == 1u && mergingBytes[mergeOffset + 40] == 0u && mergingBytes[mergeOffset + 41] == static_cast<std::uint8_t>(ColorExportPacking::Float11_11_10) && mergingBytes[mergeOffset + 42] == 0x01u && mergingBytes[mergeOffset + 45] == 0x20u && mergingBytes[mergeOffset + 46] == 1u && mergingBytes[mergeOffset + 47] == 2u && mergingBytes[mergeOffset + 51] == 0x05u && mergingBytes[mergeOffset + 52] == 0x01u && std::equal(plainPixel.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes), plainPixel.end(), mergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes)), "the color target merge is not the 55 bytes the version 54 pixel info adds after the sample order");
     require(serializer.Deserialize(serializer.Serialize(merging)).request.context.pixel->targetMerges == merging.context.pixel->targetMerges, "a serialized request lost its color target merge");
     auto version54 = mergingBytes;
-    version54.resize(version54.size() - 26u);
+    version54.resize(version54.size() - 27u);
     version54.erase(version54.begin() + mergeOffset + 40, version54.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes));
     version54[4] = 54u;
     auto version53 = version54;
@@ -12478,7 +12525,7 @@ void verifyVertexInfoVersion19() {
         at[3] = flags;
     };
     auto blendVersion49 = blendMergingBytes;
-    blendVersion49.resize(blendVersion49.size() - 26u);
+    blendVersion49.resize(blendVersion49.size() - 27u);
     blendRecordToVersion49(blendVersion49, mergeOffset);
     blendVersion49.resize(blendVersion49.size() - 5u);
     blendVersion49[4] = 49u;
@@ -12490,7 +12537,7 @@ void verifyVertexInfoVersion19() {
     require(twoMergingBytes.size() == blendMergingBytes.size() + mergeBytes + blendPayloadBytes && twoMergingBytes[static_cast<std::size_t>(twoMergingFlags)] == 0x03u && std::equal(blendMergingBytes.begin() + mergeOffset, blendMergingBytes.begin() + twoMergingFlags, twoMergingBytes.begin() + mergeOffset) && std::equal(blendMergingBytes.begin() + twoMergingFlags + 1, blendMergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes), twoMergingBytes.begin() + twoMergingFlags + 1), "a second color target merge did not follow the first, counted in the first merge's flags");
     require(serializer.Deserialize(serializer.Serialize(twoMerging)).request.context.pixel->targetMerges == twoMerging.context.pixel->targetMerges, "a serialized request lost its second color target merge");
     auto twoVersion49 = twoMergingBytes;
-    twoVersion49.resize(twoVersion49.size() - 26u);
+    twoVersion49.resize(twoVersion49.size() - 27u);
     blendRecordToVersion49(twoVersion49, mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes));
     blendRecordToVersion49(twoVersion49, mergeOffset);
     twoVersion49.resize(twoVersion49.size() - 5u);
@@ -15321,7 +15368,7 @@ void verifyQuadMaskNeighbourReads() {
 
 void verifyReadFirstLaneWaveSum() {
     using namespace ShaderRecompiler;
-    constexpr std::array<std::uint32_t, 6> explicitExec{0xbefe04c1u, 0x7e000500u, 0x7e020200u, 0xf800180fu, 0x01010101u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 6> explicitExec{0xbefe04c1u, 0x7e000500u, 0x7e020200u, 0xf800180fu, 0x01010101u, 0xbf810000u};
     constexpr std::array<std::uint32_t, 5> shuffleOnly{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle};
     constexpr std::array<std::uint32_t, 6> arithmetic{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
     constexpr std::array<std::uint32_t, 7> clustered{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityGroupNonUniformClustered};
@@ -16044,6 +16091,11 @@ void verifyOutlinedRegions() {
         std::vector<std::uint32_t> parameters;
         std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> calls;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> stores;
+        std::vector<std::uint32_t> storeBlocks;
+        std::vector<std::uint32_t> callResults;
+        std::vector<std::uint32_t> returns;
+        std::map<std::uint32_t, std::vector<std::uint32_t>> phis;
+        std::map<std::uint32_t, std::uint32_t> caseLabels;
     };
     struct Layout {
         std::map<std::uint32_t, Function> functions;
@@ -16054,6 +16106,7 @@ void verifyOutlinedRegions() {
     const auto layout = [](std::span<const std::uint32_t> words) {
         Layout result;
         Function* function = nullptr;
+        std::uint32_t block = 0;
         for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
             const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
             const auto count = words[cursor] >> 16u;
@@ -16067,8 +16120,23 @@ void verifyOutlinedRegions() {
             }
             if (function == nullptr) continue;
             if (op == spv::OpFunctionParameter && count >= 3u) function->parameters.push_back(operands[1]);
-            if (op == spv::OpFunctionCall && count >= 4u) function->calls.emplace_back(operands[2], std::vector<std::uint32_t>(operands.begin() + 3, operands.end()));
-            if (op == spv::OpStore && count >= 3u) function->stores.emplace_back(operands[0], operands[1]);
+            if (op == spv::OpLabel && count >= 2u) block = operands[0];
+            if (op == spv::OpFunctionCall && count >= 4u) {
+                function->calls.emplace_back(operands[2], std::vector<std::uint32_t>(operands.begin() + 3, operands.end()));
+                function->callResults.push_back(operands[1]);
+            }
+            if (op == spv::OpStore && count >= 3u) {
+                function->stores.emplace_back(operands[0], operands[1]);
+                function->storeBlocks.push_back(block);
+            }
+            if (op == spv::OpReturnValue && count >= 2u) function->returns.push_back(operands[0]);
+            if (op == spv::OpPhi && count >= 5u) {
+                auto& incoming = function->phis[operands[1]];
+                for (std::size_t operand = 2u; operand + 1u < operands.size(); operand += 2u) incoming.push_back(operands[operand]);
+            }
+            if (op == spv::OpSwitch && count >= 3u) {
+                for (std::size_t operand = 2u; operand + 1u < operands.size(); operand += 2u) function->caseLabels[operands[operand]] = operands[operand + 1u];
+            }
             if (op == spv::OpFunctionEnd) function = nullptr;
         }
         return result;
@@ -16106,6 +16174,25 @@ void verifyOutlinedRegions() {
     const auto shared = build({{}, {}}, true);
     const auto sharedCensus = census(shared.words);
     require(shared.outlined == std::vector<bool>{false, true} && sharedCensus.functions == 2u && sharedCensus.calls == 2u && sharedCensus.dontInline == 1u, "outlined regions: two identical regions are not one DontInline function called twice");
+    const auto sharedLayout = layout(shared.words);
+    const auto sharedArm = [&](std::uint32_t value, spv::Op op, std::uint32_t operand) {
+        const auto found = sharedLayout.definitions.find(value);
+        return found != sharedLayout.definitions.end() && found->second[0] == static_cast<std::uint32_t>(op) && sharedLayout.constants.contains(found->second[2]) && sharedLayout.constants.at(found->second[2]) == operand;
+    };
+    const auto returning = std::ranges::find_if(sharedLayout.functions, [](const auto& entry) { return entry.second.dontInline; });
+    require(returning != sharedLayout.functions.end() && returning->second.returns.size() == 1u, "outlined regions: the shared function of two identical regions does not return one value");
+    const auto returnedPhi = returning->second.phis.find(returning->second.returns.front());
+    require(returnedPhi != returning->second.phis.end() && returnedPhi->second.size() == 2u && ((sharedArm(returnedPhi->second[0], spv::OpIAdd, 1u) && sharedArm(returnedPhi->second[1], spv::OpIMul, 3u)) || (sharedArm(returnedPhi->second[0], spv::OpIMul, 3u) && sharedArm(returnedPhi->second[1], spv::OpIAdd, 1u))), "outlined regions: the shared function does not return the phi of its two arms");
+    std::size_t storedCalls = 0;
+    for (const auto& [id, function] : sharedLayout.functions) {
+        if (id == returning->first) continue;
+        for (std::size_t index = 0; index < function.calls.size(); ++index) {
+            if (function.calls[index].first != returning->first) continue;
+            const auto called = function.callResults[index];
+            storedCalls += std::ranges::any_of(function.stores, [&](const auto& store) { return store.second == called; }) ? 1u : 0u;
+        }
+    }
+    require(storedCalls == 2u, "outlined regions: a site does not store the result of its own call to the shared function");
     validate("two identical regions", shared.words);
     const auto three = build({{}, {}, {}}, true);
     require(three.outlined == std::vector<bool>{false, true, true} && census(three.words).functions == 2u && census(three.words).calls == 3u, "outlined regions: three identical regions are not one function called three times");
@@ -16119,6 +16206,9 @@ void verifyOutlinedRegions() {
     const auto namedCensus = census(named.words);
     require(named.outlined == std::vector<bool>{false, true} && namedCensus.functions == 2u && namedCensus.evenNames == 1u && namedCensus.nonUniformDecorations == 1u, "outlined regions: the replaced first site kept a name or decoration on an id it no longer defines");
     validate("a replaced first site with names and decorations", named.words);
+    const auto decorated = build({{}, {.named = true}}, true);
+    require(decorated.outlined == std::vector<bool>{false, false} && decorated.words == build({{}, {.named = true}}, false).words, "outlined regions: two regions that differ only in a decoration on an internal result are not each emitted inline, word for word");
+    validate("regions that differ in an internal decoration", decorated.words);
     const auto fenced = build({{.barrier = true}}, true);
     const auto inlineFenced = build({{.barrier = true}}, false);
     require(fenced.outlined == std::vector<bool>{false} && fenced.words == inlineFenced.words, "outlined regions: a region the outliner refuses is not word-identical to the region emitted without it");
@@ -16146,7 +16236,17 @@ void verifyOutlinedRegions() {
         tailStores += function.stores.size();
     }
     const auto& armStores = storing->second.stores;
-    const bool bothArms = armStores.size() == 2u && armStores[0].first == armStores[1].first && ((arm(armStores[0].second, spv::OpIAdd, 1u) && arm(armStores[1].second, spv::OpIMul, 3u)) || (arm(armStores[0].second, spv::OpIMul, 3u) && arm(armStores[1].second, spv::OpIAdd, 1u)));
+    const auto& armBlocks = storing->second.storeBlocks;
+    const auto& cases = storing->second.caseLabels;
+    const auto storedIn = [&](std::uint32_t literal, spv::Op op, std::uint32_t operand) {
+        const auto label = cases.find(literal);
+        if (label == cases.end()) return false;
+        for (std::size_t index = 0; index < armStores.size(); ++index) {
+            if (armBlocks[index] == label->second && arm(armStores[index].second, op, operand)) return true;
+        }
+        return false;
+    };
+    const bool bothArms = armStores.size() == 2u && armStores[0].first == armStores[1].first && storedIn(0u, spv::OpIAdd, 1u) && storedIn(1u, spv::OpIMul, 3u);
     require(sharedCalls == 2u && tailStores == 2u && bothArms, "outlined regions: the shared write function is not called by both sites, or does not store each arm's own value");
     validate("write regions", stores.words);
     const auto helpers = build({{.helper = true}, {.helper = true}}, true);
@@ -16154,6 +16254,39 @@ void verifyOutlinedRegions() {
     validate("regions that create and call a helper function", helpers.words);
     const auto inlineHelpers = build({{.helper = true}, {.helper = true}}, false);
     validate("the same regions emitted inline", inlineHelpers.words);
+    {
+        IrProgram program;
+        program.Resources().stage = IrShaderStage::Compute;
+        SpirvEmitterState state(program, {});
+        EmitBaseHeader(state.module, program);
+        state.module.RequireVersion(0x00010500u);
+        const auto u32 = TypeU32(state);
+        const auto output = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassPrivate, u32), spv::StorageClassPrivate);
+        const auto one = ConstantU32(state, 1u);
+        const auto main = state.module.AllocateId();
+        state.module.AddFunction(spv::OpFunction, TypeVoid(state), main, spv::FunctionControlMaskNone, TypeFunction(state));
+        EmitLabel(state, state.module.AllocateId());
+        const auto first = state.module.FunctionSize();
+        const auto defined = Binary(state, spv::OpIAdd, u32, one, one);
+        const auto second = state.module.FunctionSize();
+        const auto used = Binary(state, spv::OpIAdd, u32, defined, one);
+        const auto third = state.module.FunctionSize();
+        state.module.AddFunction(spv::OpStore, output, used);
+        state.module.AddFunction(spv::OpReturn);
+        state.module.AddFunction(spv::OpFunctionEnd);
+        state.module.AddExecutionMode(main, spv::ExecutionModeLocalSize, 64u, 1u, 1u);
+        state.module.EmitEntryPoint(spv::ExecutionModelGLCompute, main, "main", {output});
+        state.module.ReplaceFunctionRange(first, second - first, {}, {defined});
+        state.module.ReplaceFunctionRange(second, third - second, {}, {used});
+        state.module.ApplyFunctionReplacements();
+        const auto words = state.module.Finalize();
+        bool definedKept = false;
+        for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+            if ((words[cursor] & 0xffffu) == spv::OpIAdd && (words[cursor] >> 16u) >= 5u && words[cursor + 2u] == defined) definedKept = true;
+        }
+        require(definedKept, "outlined regions: a replaced range removed a value that a range kept inline still uses");
+        validate("a kept range that uses a value of a replaced one", words);
+    }
 }
 
 void verifySpannedShuffleThroughMemory() {
@@ -17044,6 +17177,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution-inputs") {
             verifySharedImageTableResolutionInputs();
+            verifyTableResolutionVerifySwitchKeepsCacheKey();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-binding-growth") {
@@ -17307,6 +17441,7 @@ int main(int argc, char** argv) {
         verifyOutOfRangeConstantReads();
         verifyDescriptorWebLaneIndexFold();
         verifyDescriptorWebTexelFold();
+        verifyDescriptorWebDeepDwordChain();
         verifyDescriptorWebSelectOrder();
         verifyDescriptorWebStateCap();
         verifySignedMinimum();

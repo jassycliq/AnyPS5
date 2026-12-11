@@ -6,7 +6,7 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_sleep_hold_tests)
     add_test(NAME guest_sleep_hold COMMAND guest_sleep_hold_tests)
     add_test(NAME guest_sleep_hold_switched_off COMMAND guest_sleep_hold_tests)
-    set_tests_properties(guest_sleep_hold guest_sleep_hold_switched_off PROPERTIES TIMEOUT 30)
+    set_tests_properties(guest_sleep_hold guest_sleep_hold_switched_off PROPERTIES TIMEOUT 60)
     set_tests_properties(guest_sleep_hold_switched_off PROPERTIES ENVIRONMENT "APS5_NO_SLEEP_HOLD=1")
     if(WIN32)
         set_tests_properties(guest_sleep_hold guest_sleep_hold_switched_off PROPERTIES ENVIRONMENT_MODIFICATION

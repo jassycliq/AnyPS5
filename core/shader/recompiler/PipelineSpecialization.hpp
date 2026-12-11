@@ -28,7 +28,7 @@ inline constexpr std::uint32_t ImageComponentBits = 2u;
 inline constexpr std::uint32_t NormalizedImageBase = 65664u;
 inline constexpr std::uint32_t CompareReferenceFormatBase = 65920u;
 inline constexpr std::uint32_t D16TowardZeroBase = 65792u;
-inline constexpr std::uint32_t RectListCullNan = 69632u;
+inline constexpr std::uint32_t RectListCullNan = 65407u;
 inline constexpr std::uint32_t NullBufferBase = 69760u;
 inline constexpr std::uint32_t NullImageBase = 69888u;
 inline constexpr std::uint32_t NullImageGuardBase = 70016u;
@@ -121,9 +121,13 @@ inline bool RuntimeBufferStride(bool compute) {
     return compute && enabled;
 }
 
-inline bool RuntimeBufferFormat(bool compute, bool unformatted) {
+inline bool RuntimeBufferFormat(bool compute, bool descriptorFormatted, bool typed, bool readOnly) {
     static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
-    return compute && unformatted && enabled;
+    static const bool typedFormat = std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
+    static const bool formattedFormat = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
+    if (!compute || !enabled) return false;
+    if (descriptorFormatted) return formattedFormat && readOnly;
+    return !typed || typedFormat;
 }
 
 inline bool RuntimeBufferAlignment(bool compute, bool readOnly) {

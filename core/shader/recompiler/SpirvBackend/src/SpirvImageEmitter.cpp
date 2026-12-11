@@ -1715,14 +1715,14 @@ struct StorageReadAlias {
 
 StorageReadAlias StorageReadAliasFor(SpirvEmitterState& state, const ImageEmitAccess& access) {
     if (state.registrationModules || access.mem.imagePacked || access.mem.imageHasMip || access.mem.imageDimension != access.image.dimension || access.image.table != NoTable) return {};
-    if (std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) == state.supportedCapabilities.end()) return {};
+    const bool formatless = std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) != state.supportedCapabilities.end();
     const auto& info = state.program.Info();
     StorageReadAlias alias;
     alias.image = ResourceMaterializer::StorageReadImage(info, access.mem.resource);
     if (alias.image == NoTable || alias.image >= info.runtimeImageModes.size()) return {};
     const auto& modes = info.runtimeImageModes[alias.image];
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
-        if (ResourceMaterializer::StorageReadCandidate(modes[index], access.image)) alias.modes.push_back(index);
+        if ((formatless || modes[index].atomic64) && ResourceMaterializer::StorageReadCandidate(modes[index], access.image)) alias.modes.push_back(index);
     }
     return alias;
 }
@@ -1732,9 +1732,29 @@ std::uint32_t StorageReadTexel(SpirvEmitterState& state, std::uint32_t image, co
     state.runtimeImage = &mode;
     const auto pointer = StorageImageDescriptorPointer(state, image);
     state.runtimeImage = sampled;
-    state.module.EmitCapability(spv::CapabilityStorageImageReadWithoutFormat);
     const auto descriptor = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, ImageType(state, mode), descriptor, pointer);
+    if (mode.atomic64) {
+        if (state.requirements.imageAtomicLocks) {
+            const auto pair = state.module.AllocateId();
+            state.module.AddFunction(spv::OpImageRead, TypeU32Vector(state, 4), pair, descriptor, coord);
+            return pair;
+        }
+        const auto scalar = TypeScalarU64(state);
+        const auto wide = state.module.AllocateId();
+        state.module.AddFunction(spv::OpImageRead, state.module.Type(spv::OpTypeVector, scalar, 4u), wide, descriptor, coord);
+        const auto texel = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, scalar, texel, wide, 0u);
+        const auto pair = Unary(state, spv::OpBitcast, TypeU64(state), texel);
+        const auto low = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, pair, 0u);
+        const auto high = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), high, pair, 1u);
+        const auto loaded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), loaded, low, high, ConstantU32(state, 0u), ConstantU32(state, 1u));
+        return loaded;
+    }
+    state.module.EmitCapability(spv::CapabilityStorageImageReadWithoutFormat);
     const auto raw = state.module.AllocateId();
     state.module.AddFunction(spv::OpImageRead, ImageVectorType(state, mode.numericClass, 4), raw, descriptor, coord);
     if (mode.conversionFormat == IrBufferFormat::Invalid || GetImageFormatInfo(mode.conversionFormat).packedBitfield) return raw;
@@ -2044,6 +2064,8 @@ void EmitByStoreOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     });
 }
 
+void EmitAtomic64ImageStore(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t coord, std::uint32_t texel);
+
 void EmitWriteOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.mem.imagePacked && access.mem.imageByElements != 0u) {
         EmitPackedByStoreOp(ctx, access);
@@ -2075,6 +2097,10 @@ void EmitWriteOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         const auto coord = CoordU32(ctx, access);
         auto texel = access.mem.imagePacked ? PackedStoreTexel(ctx, access, ctx.Arg(access.inst, 2)) : StoreTexel(ctx, access, ctx.Arg(access.inst, 2), uintImage);
         if (!uintImage && !access.mem.imagePacked && !access.image.atomic && access.image.table == NoTable && access.image.conversionFormat == IrBufferFormat::Invalid) texel = QuantizeStoreTexel(state, access.mem.resource, texel);
+        if (access.image.atomic64) {
+            EmitAtomic64ImageStore(ctx, access, coord, texel);
+            return;
+        }
         EmitStorageImageWrite(state, access.mem.resource, mipLod, coord, texel, ImageSampleIndex(ctx, access));
     });
 }
@@ -2156,6 +2182,31 @@ std::uint32_t LockedImageAtomic64(SpirvValueEmitContext& ctx, const ImageEmitAcc
         state.module.AddFunction(spv::OpImageWrite, image, coord, stored);
         return old;
     });
+}
+
+void EmitAtomic64ImageStore(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t coord, std::uint32_t texel) {
+    auto& state = ctx.state;
+    if (access.image.numericClass != IrTextureNumericClass::Uint || access.mem.imagePacked || access.mem.dmask != 3u || access.mem.dataBits != 32u) ctx.Fail(access.inst, "is a store other than two whole dwords to an image used by 64-bit atomics, which is not implemented");
+    if (RdnaImageDimensionInfoFor(access.image.dimension).multisampled != 0u || access.image.mipMode == ImageMipMode::DynamicStorage) ctx.Fail(access.inst, "is a store to a multisampled or mipped image used by 64-bit atomics, which is not implemented");
+    if (state.requirements.imageAtomicLocks) {
+        const auto lock = EmitAtomicLockPointer(state, ImageTexelLockIndex(state, coord, RdnaImageDimensionInfoFor(access.image.dimension).coordinateComponents));
+        LockedDeviceUpdate(state, lock, TypeU32(state), ConstantU32(state, 0u), [&]() {
+            EmitStorageImageWrite(state, access.mem.resource, 0u, coord, texel, 0u);
+            return ConstantU32(state, 0u);
+        });
+        return;
+    }
+    const auto scalar = TypeScalarU64(state);
+    const auto pair = state.module.AllocateId();
+    state.module.AddFunction(spv::OpVectorShuffle, TypeU64(state), pair, texel, texel, 0u, 1u);
+    const auto wide = Unary(state, spv::OpBitcast, scalar, pair);
+    const auto zero = state.module.Constant(spv::OpConstant, scalar, 0u, 0u);
+    const auto stored = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, state.module.Type(spv::OpTypeVector, scalar, 4u), stored, wide, zero, zero, zero);
+    const auto image = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, ImageType(state, access.image), image, StorageImageDescriptorPointer(state, access.mem.resource));
+    if (access.image.table != NoTable) DecorateTableNonUniform(state, image);
+    state.module.AddFunction(spv::OpImageWrite, image, coord, stored);
 }
 
 std::uint32_t NarrowImageAtomicNext(SpirvEmitterState& state, IrOpcode opcode, std::uint32_t current, std::uint32_t data, std::uint32_t comparator, std::uint32_t bits) {
@@ -3614,6 +3665,11 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     state.tableAccess.element = Binary(state, spv::OpBitwiseAnd, u32, first, ConstantU32(state, BindlessImageAbi::SlotMask));
     DecorateTableNonUniform(state, state.tableAccess.element);
     state.tableAccess.dword3 = BindlessExtract(state, result, 2u);
+    const bool swizzled = inst.Opcode() != IrOpcode::ImageQueryDimensions && inst.Opcode() != IrOpcode::ImageQueryLod && ImageOpcodeInfoOf(inst.Opcode()).access != ImageAccess::Atomic;
+    for (std::uint32_t component = 0u; swizzled && component < state.tableAccess.swizzle.size(); ++component) {
+        const auto selector = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, state.tableAccess.dword3, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
+        state.tableAccess.swizzle[component] = DecodeSwizzleSelector(state, selector);
+    }
     if (BindlessSamplerClass(state, memory, inst) != BindlessImageAbi::NoSamplerClass) {
         state.tableAccess.samplerElement = BindlessExtract(state, result, 3u);
         DecorateTableNonUniform(state, state.tableAccess.samplerElement);
@@ -4409,13 +4465,13 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         std::vector<std::uint32_t> phi{spv::OpPhi, TypeId(state, inst.Type()), resultId};
         phi.insert(phi.end(), incoming.begin(), incoming.end());
         state.module.AddFunction(phi);
-        if (quadValid != 0u) {
-            const auto mask = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, quadValid, quadValid, quadValid, quadValid);
-            state.module.AddFunction(spv::OpSelect, TypeId(state, inst.Type()), guardedId, mask, resultId, ConstantU32CompositeZero(state, 4u));
-        }
     }
     outline.End(returnsValue ? TypeId(state, inst.Type()) : TypeVoid(state), returnsValue ? resultId : 0u);
+    if (returnsValue && quadValid != 0u) {
+        const auto mask = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, quadValid, quadValid, quadValid, quadValid);
+        state.module.AddFunction(spv::OpSelect, TypeId(state, inst.Type()), guardedId, mask, resultId, ConstantU32CompositeZero(state, 4u));
+    }
     const auto resultLabel = state.currentLabel;
     if (samplerGuard != 0u) {
         state.module.AddFunction(spv::OpBranch, guardMerge);

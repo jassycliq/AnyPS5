@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
@@ -778,6 +779,7 @@ struct Outcome {
     std::uint32_t imageTableFaults = 0;
     std::uint32_t poisonedSrtReads = 0;
     bool cacheable = false;
+    bool fullSubgroups = false;
     bool bindlessHeap = false;
     std::vector<ShaderRecompiler::BindlessImageAbi::TableRegistration> bindlessTables;
     bool fullSubgroups = false;
@@ -4951,7 +4953,9 @@ void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
     std::copy(floatImage.begin(), floatImage.end(), GraphicsTable.begin());
     std::copy(uintImage.begin(), uintImage.end(), GraphicsTable.begin() + 4);
     std::copy(sintImage.begin(), sintImage.end(), GraphicsTable.begin() + 8);
+    const auto linked = AgcDriver::Graphics::PipelineLibraryCountersOf(device.Device()).linked;
     const auto first = DrawTables(device, 1u, 2u);
+    Require(!device.GraphicsPipelineLibraries() || AgcDriver::Graphics::PipelineLibraryCountersOf(device.Device()).linked > linked, "image table graphics: the table draw was not linked from pipeline libraries");
     for (std::uint32_t vertex = 0; vertex < 3u; ++vertex) Require(VertexResults[vertex * 4u] == UintTexels[0], "image table graphics: the vertex stage read the wrong entry (" + Hex(VertexResults[vertex * 4u]) + ")");
     Require(PixelResults[0] == static_cast<std::uint32_t>(SintTexels[0]), "image table graphics: the pixel stage read the wrong entry (" + Hex(PixelResults[0]) + ")");
     const auto second = DrawTables(device, 2u, 0u);
@@ -5071,6 +5075,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--pointer-vsharp-fixed-offset") == 0) {
             RunPointerFixedVsharpTests(*device, 0x40u);
             return 0;
+        }
+        for (const auto& [option, group] : {std::pair{"--conversion-uint", 0u}, std::pair{"--conversion-unorm", 1u}, std::pair{"--conversion-float", 2u}}) {
+            if (argc == 2 && std::strcmp(argv[1], option) == 0) {
+                RunConversionModeTests(*device, group);
+                return 0;
+            }
         }
         if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);

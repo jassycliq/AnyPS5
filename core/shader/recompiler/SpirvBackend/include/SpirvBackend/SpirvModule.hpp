@@ -66,6 +66,7 @@ public:
     void BeginCapture();
     [[nodiscard]] std::vector<std::uint32_t> EndCapture();
     [[nodiscard]] bool Capturing() const { return capturing; }
+    [[nodiscard]] std::span<const std::uint32_t> ExtInstImportWords() const { return extInstImports; }
     void AppendCaptured(std::span<const std::uint32_t> words);
     void AbandonCapture() noexcept;
     void AppendHelperFunction(std::span<const std::uint32_t> words);
@@ -73,6 +74,7 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> FunctionResultType(std::uint32_t id) const;
     [[nodiscard]] bool FunctionLabel(std::uint32_t id) const;
     [[nodiscard]] bool Decorated(std::uint32_t target, std::uint32_t decoration) const;
+    [[nodiscard]] std::vector<std::uint32_t> DecorationKey(std::uint32_t target) const;
     [[nodiscard]] bool ValueType(std::uint32_t type) const;
     void RemoveDecorationsAndNames(const std::unordered_set<std::uint32_t>& targets);
     void AllowInliningSingleCalls(std::span<const std::uint32_t> functions);
@@ -302,6 +304,7 @@ private:
         std::unordered_set<std::uint32_t> functionLabels;
         std::size_t annotationsScanned = 0;
         std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> decorations;
+        std::unordered_map<std::uint32_t, std::vector<std::vector<std::uint32_t>>> decorationWords;
         std::unordered_map<std::uint32_t, bool> valueTypes;
     };
     mutable ResultIndex resultIndex;

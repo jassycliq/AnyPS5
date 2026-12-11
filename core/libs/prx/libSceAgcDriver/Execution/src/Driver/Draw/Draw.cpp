@@ -1363,7 +1363,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             stages.insert(stages.begin() + 1, {{Stage::TessellationControl, &results[first], 0}, {Stage::TessellationEvaluation, &results[first + 1], 0}});
             if (drawParameters.indirect && !indirectCpu && graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) {
                 indirectCpu = Graphics::IndirectDrawPath::StripPatches;
-                if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = true;
+                if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress].classified = true;
             }
         }
     }

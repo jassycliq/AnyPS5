@@ -125,6 +125,7 @@ public:
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
         std::uint64_t idlePresents = 8u;
+        std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
         bool lateBinding = false;
         bool sweepWatched = false;
@@ -209,6 +210,7 @@ public:
         std::uint64_t maxServeNanoseconds = 0;
         std::uint64_t unwaitedPresents = 0;
         std::uint64_t lateLines = 0;
+        std::uint64_t keptRecent = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
@@ -287,6 +289,7 @@ private:
         Binding binding = Binding::Old;
         bool swept = false;
         bool dirty = false;
+        std::uint64_t createdFrame = 0;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -325,7 +328,7 @@ private:
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent);
     UseScan collectScan(std::uint64_t idleBefore) const;
     void runScan(UseScan& scan);
     void applyScan(const UseScan& scan);

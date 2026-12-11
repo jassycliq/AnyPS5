@@ -17668,9 +17668,9 @@ void allBuffersWrittenProgramTests(std::string_view mode) {
         const CompiledShader listedPixel{ShaderRecompiler::ShaderStage::Fragment, &pixelProgram, 0, nullptr, First};
         const AgcDriver::Graphics::State state{};
         const AgcDriver::Pm4::DrawParameters draw{};
-        const auto first = AgcDriver::Graphics::DrawResourceContentKey(context, state, draw, std::span(&unlistedPixel, 1));
-        const auto memoized = AgcDriver::Graphics::DrawResourceContentKey(context, state, draw, std::span(&unlistedPixel, 1));
-        const auto other = AgcDriver::Graphics::DrawResourceContentKey(context, state, draw, std::span(&listedPixel, 1));
+        const auto first = AgcDriver::Graphics::CommitterContentKeyForTest(context, state, draw, std::span(&unlistedPixel, 1));
+        const auto memoized = AgcDriver::Graphics::CommitterContentKeyForTest(context, state, draw, std::span(&unlistedPixel, 1));
+        const auto other = AgcDriver::Graphics::CommitterContentKeyForTest(context, state, draw, std::span(&listedPixel, 1));
         Require(!first.empty() && first == memoized, "an unlisted draw stage's resource key changed between two draws");
         Require((other != memoized) == listed, "a draw stage of a program APS5_ALL_BUFFERS_WRITTEN lists shares its resource key with an unlisted program translated to the same result, or two draw stages are keyed apart without a list");
     }

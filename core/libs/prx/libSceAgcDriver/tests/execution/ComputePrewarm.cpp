@@ -525,7 +525,8 @@ std::uint32_t JournalResultFormat(const std::filesystem::path& folder) {
     return header.resultFormat;
 }
 
-void RewriteJournal(const std::filesystem::path& folder, std::uint32_t resultFormat, bool withoutTablesSlim) {
+void RewriteJournal(const std::filesystem::path& folder, std::uint32_t resultFormat, std::uint32_t layoutFormat) {
+    const bool earlierLayout = layoutFormat != ShaderRecompiler::ShaderDiskCache::FormatVersion;
     std::vector<std::byte> journal;
     Require(ShaderRecompiler::ReadWholeFile(folder / "pipelines.journal", journal) && journal.size() >= sizeof(JournalFileHeader), "cannot read the copied journal");
     JournalFileHeader header{};
@@ -541,17 +542,15 @@ void RewriteJournal(const std::filesystem::path& folder, std::uint32_t resultFor
         Require(record.payloadBytes <= journal.size() - payloadOffset, "a journal record runs past the end of the journal");
         const auto payloadBytes = static_cast<std::size_t>(record.payloadBytes);
         std::vector<std::byte> payload(journal.begin() + static_cast<std::ptrdiff_t>(payloadOffset), journal.begin() + static_cast<std::ptrdiff_t>(payloadOffset + payloadBytes));
-        if (record.kind == JournalModuleRecord && withoutTablesSlim) {
+        if (record.kind == JournalModuleRecord && earlierLayout) {
             Require(payload.size() >= JournalModuleHeaderBytes, "a journal module record has no module header");
             std::uint32_t bytes = 0;
             std::memcpy(&bytes, payload.data() + 20, sizeof(bytes));
             std::vector<std::byte> module(bytes);
             const auto expanded = ZSTD_decompress(module.data(), module.size(), payload.data() + JournalModuleHeaderBytes, payload.size() - JournalModuleHeaderBytes);
             Require(!ZSTD_isError(expanded) && expanded == bytes, "a journal module does not expand");
-            ShaderRecompiler::RecompileResult result;
-            Require(ShaderRecompiler::ShaderDiskCache::DecodeResult(module, result), "a journal module does not decode");
-            const auto earlier = ForeignCacheEntryFixture::ResultWithoutTablesSlim(module, result.shaderDataUserWords.size());
-            Require(!earlier.empty(), "a journal module does not end in its imageTablesSlim byte, an empty bindless table list, its workgroup memory and its shader data user words");
+            const auto earlier = ForeignCacheEntryFixture::ResultInLayout(module, layoutFormat);
+            Require(!earlier.empty(), "a journal module could not be laid out as format " + std::to_string(layoutFormat) + " writes it");
             std::vector<std::byte> frame(ZSTD_compressBound(earlier.size()));
             const auto compressed = ZSTD_compress(frame.data(), frame.size(), earlier.data(), earlier.size(), 1);
             Require(!ZSTD_isError(compressed), "a journal module in the earlier layout does not compress");
@@ -570,7 +569,7 @@ void RewriteJournal(const std::filesystem::path& folder, std::uint32_t resultFor
         rewritten.resize((rewritten.size() + 7u) / 8u * 8u, std::byte{0});
         cursor = (payloadOffset + payloadBytes + 7u) / 8u * 8u;
     }
-    Require(!withoutTablesSlim || modules != 0u, "the copied journal holds no module");
+    Require(!earlierLayout || modules != 0u, "the copied journal holds no module");
     Require(ShaderRecompiler::WriteFileAtomically(folder / "pipelines.journal", rewritten), "cannot rewrite the copied journal");
 }
 
@@ -608,20 +607,21 @@ void ImportEarlierFormatTest(const std::filesystem::path& directory) {
     for (const auto format : {DiskCache::OldestForeignFormatVersion - 1u, DiskCache::FormatVersion + 1u}) {
         const auto folder = directory / ("journal-format-" + std::to_string(format));
         WriteFormatFolder(source, folder, DiskCache::FormatVersion, DiskCache::FormatVersion);
-        RewriteJournal(folder, format, false);
+        RewriteJournal(folder, format, DiskCache::FormatVersion);
         const auto refused = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, refusedManifest, &target32, &target64);
         Require(!refused.has_value(), "a journal whose modules are of result format " + std::to_string(format) + " was read: " + ImportDescription(refused));
     }
     const auto unrecordedFolder = directory / "journal-unrecorded-current-layout";
     WriteFormatFolder(source, unrecordedFolder, DiskCache::FormatVersion, DiskCache::FormatVersion);
-    RewriteJournal(unrecordedFolder, 0u, false);
+    RewriteJournal(unrecordedFolder, 0u, ForeignCacheEntryFixture::TablesSlimFormat);
     const auto unrecorded = AgcDriver::ComputePrewarm::ImportVersionFolder(unrecordedFolder, directory / "journal-unrecorded-current-layout.manifest", &target32, &target64);
     Require(unrecorded.has_value() && unrecorded->journalPipelines == 1u && unrecorded->linkedPipelines == 1u && unrecorded->pipelineRecords != 0u, "modules in the layout of format " + std::to_string(ForeignCacheEntryFixture::TablesSlimFormat) + " were not read from a journal that records no result format, as builds of that format wrote before the header recorded it: " + ImportDescription(unrecorded));
     for (auto format = DiskCache::OldestForeignFormatVersion; format <= DiskCache::FormatVersion; ++format) {
+        if (!DiskCache::ReadableForeignFormat(format)) continue;
         const auto folder = directory / ("journal-of-format-" + std::to_string(format));
         WriteFormatFolder(source, folder, format, format);
         const bool earlier = format < ForeignCacheEntryFixture::TablesSlimFormat;
-        RewriteJournal(folder, earlier ? 0u : format, earlier);
+        RewriteJournal(folder, earlier ? 0u : format, format);
         const auto imported = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, directory / ("journal-of-format-" + std::to_string(format) + ".manifest"), &target32, &target64);
         Require(imported.has_value() && imported->journalPipelines == 1u && imported->linkedPipelines == 1u && imported->pipelineRecords != 0u, "a version folder of format " + std::to_string(format) + (earlier ? " whose journal predates the recorded result format" : " whose journal records its result format") + " was not imported: " + ImportDescription(imported));
     }
@@ -635,7 +635,7 @@ void ImportEarlierFormatTest(const std::filesystem::path& directory) {
     Require(Manifest::Append(manifest, std::vector<Manifest::Record>{Manifest::Encode(Manifest::VersionRecord{version, Manifest::OriginImported, 0})}), "the manifest of an import that found no pipelines could not be written");
     const auto folder = directory / "format-oldest";
     WriteFormatFolder(source, folder, DiskCache::OldestForeignFormatVersion, DiskCache::OldestForeignFormatVersion);
-    RewriteJournal(folder, 0u, true);
+    RewriteJournal(folder, 0u, DiskCache::OldestForeignFormatVersion);
     const auto summary = AgcDriver::ComputePrewarm::ImportVersionFolder(folder, manifest, &target32, &target64);
     Require(summary.has_value() && summary->sourceVersion == version && summary->journalPipelines == 1u && summary->linkedPipelines == 1u && summary->specializedEntries != 0u && summary->variantEntries != 0u && summary->pipelineRecords != 0u && summary->programRecords != 0u && summary->programsUnparsed == 0u && !summary->inManifest, "a version folder of the oldest readable format whose version the manifest records as imported without pipeline records was not imported: " + ImportDescription(summary));
     const auto imported = Manifest::Read(manifest);

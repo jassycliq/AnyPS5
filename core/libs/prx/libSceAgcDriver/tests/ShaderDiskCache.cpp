@@ -2355,12 +2355,20 @@ int runForeignFormats() {
         const auto expected = format == ShaderDiskCache::FormatVersion ? ShaderDiskCache::LoadStatus::Loaded : ShaderDiskCache::LoadStatus::Rejected;
         require(ShaderDiskCache::DecodeEntry(Fixture::Encode({format, ShaderDiskCache::SourceVersion(), key, variant->payload}), key, decoded) == expected, what + " of this source version does not load only in the current format");
         const bool marks = format >= Fixture::TablesSlimFormat;
-        require(ShaderDiskCache::DecodeResult(marks ? result : earlierResult, decodedResult, nullptr, format), what + ": a result in its layout does not decode");
+        const auto layoutResult = Fixture::ResultInLayout(result, format);
+        const auto layoutMarked = Fixture::ResultInLayout(markedResult, format);
+        const auto otherLayout = Fixture::ResultInLayout(result, format == ShaderDiskCache::FormatVersion ? ShaderDiskCache::LastEarlierLayoutFormatVersion : marks ? Fixture::TablesSlimFormat - 1u : Fixture::TablesSlimFormat);
+        require(!layoutResult.empty() && !layoutMarked.empty() && !otherLayout.empty() && otherLayout != layoutResult, what + ": the compute fixture's result could not be laid out as an earlier format writes it");
+        require(ShaderDiskCache::DecodeResult(layoutResult, decodedResult, nullptr, format), what + ": a result in its layout does not decode");
         std::vector<std::byte> reencoded;
         ShaderDiskCache::EncodeResult(decodedResult, reencoded);
-        require(reencoded == result, what + ": a result in its layout does not decode into the result it was written from");
-        require(!ShaderDiskCache::DecodeResult(marks ? earlierResult : result, decodedResult, nullptr, format), what + ": a result in the layout of another format decodes");
-        require(ShaderDiskCache::DecodeResult(marks ? markedResult : earlierResult, decodedResult, nullptr, format) && decodedResult.imageTablesSlim == marks, what + (marks ? ": a result marked imageTablesSlim lost its mark" : ": a result has imageTablesSlim set, which its format does not store"));
+        auto writtenFrom = unmarked;
+        if (format < Fixture::TexelBytesGroupMultiplierFormat) writtenFrom.groupMultiplier = 1u;
+        std::vector<std::byte> writtenBytes;
+        ShaderDiskCache::EncodeResult(writtenFrom, writtenBytes);
+        require(reencoded == writtenBytes, what + ": a result in its layout does not decode into the result it was written from");
+        require(!ShaderDiskCache::DecodeResult(otherLayout, decodedResult, nullptr, format), what + ": a result in the layout of another format decodes");
+        require(ShaderDiskCache::DecodeResult(layoutMarked, decodedResult, nullptr, format) && decodedResult.imageTablesSlim == marks, what + (marks ? ": a result marked imageTablesSlim lost its mark" : ": a result has imageTablesSlim set, which its format does not store"));
     }
     removeCacheDirectory(directory);
     std::cout << "entries of formats " << ShaderDiskCache::OldestForeignFormatVersion << " to " << ShaderDiskCache::FormatVersion << " give their headers, keys and leading SPIR-V to the foreign readers and their results decode in their own layout, other formats are refused, and only the current format loads for use\n";

@@ -166,10 +166,11 @@ static_assert(fieldCount<ResourceBlock>() == 5, "ResourceBlock changed: update t
 static_assert(fieldCount<SrtRead>() == 2, "SrtRead changed: update the plan encoder");
 static_assert(fieldCount<UniformFill>() == 5, "UniformFill changed: update the plan encoder");
 static_assert(fieldCount<UniformFillPlan>() == 2, "UniformFillPlan changed: update the plan encoder");
-static_assert(FormatVersion == 104 && OldestForeignFormatVersion == 100, "FormatVersion changed: raise OldestForeignFormatVersion unless the new format lays out the entry header, the cache keys and the artifact's leading runtime ABI version and SPIR-V as the formats from OldestForeignFormatVersion do, and give DecodeResult the result layout of each format it reads");
+static_assert(FormatVersion == 122 && OldestForeignFormatVersion == 100 && LastEarlierLayoutFormatVersion == 104, "FormatVersion changed: raise OldestForeignFormatVersion unless the new format lays out the entry header, the cache keys and the artifact's leading runtime ABI version and SPIR-V as the formats from OldestForeignFormatVersion do, and give DecodeResult the result layout of each format it reads");
 
 constexpr std::uint32_t ImageTablesSlimFormat = 102;
 constexpr std::uint32_t MeshSmoothOffsetFormat = 103;
+constexpr std::uint32_t TexelBytesGroupMultiplierFormat = 122;
 
 constexpr std::uint32_t FileMagic = 0x43535041u;
 
@@ -731,7 +732,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result, std::uint32_
     reader.Value(result.hostSubgroupSize);
     reader.Value(result.fullSubgroups);
     reader.Value(result.windowSelects);
-    reader.Value(result.groupMultiplier);
+    if (format >= TexelBytesGroupMultiplierFormat) reader.Value(result.groupMultiplier);
     reader.Value(result.functionLdsBuffer);
     reader.Value(result.meshWindowBuffer);
     reader.Value(result.dispatchThreadLimit);
@@ -1039,7 +1040,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
     writer.Value(info.smoothOffsetBarycentrics);
 }
 
-void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
+void decodeShaderInfo(Reader& reader, ShaderInfo& info, std::uint32_t format = FormatVersion) {
     reader.Value(info.scratchDwords);
     reader.Value(info.sharedMemoryBytes);
     reader.List(info.buffers, 469, [](Reader& in, BufferResource& buffer) {
@@ -1059,7 +1060,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.staticReadExtent);
         decodeStoreBound(in, buffer.storeBound);
     });
-    reader.List(info.images, 236, [](Reader& in, ImageResource& image) {
+    reader.List(info.images, 236, [format](Reader& in, ImageResource& image) {
         in.Value(image.source);
         in.Value(image.firstUsePc);
         in.Value(image.resourceClass);
@@ -1107,7 +1108,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.volumeGather);
         in.Value(image.byElements);
         in.Value(image.byComponents);
-        in.Value(image.byTexelBytes);
+        if (format >= TexelBytesGroupMultiplierFormat) in.Value(image.byTexelBytes);
         in.Value(image.packedFormat);
         in.Value(image.emulatedCompare);
         in.Value(image.table);
@@ -1178,7 +1179,7 @@ void encodeInfo(Writer& writer, const CompiledShaderInfo& compiled) {
     encodeLayout(writer, compiled.bindings);
 }
 
-void decodeInfo(Reader& reader, CompiledShaderInfo& compiled) {
+void decodeInfo(Reader& reader, CompiledShaderInfo& compiled, std::uint32_t format = FormatVersion) {
     reader.Value(compiled.stage);
     reader.Value(compiled.shaderHash);
     reader.Value(compiled.waveSize);
@@ -1186,7 +1187,7 @@ void decodeInfo(Reader& reader, CompiledShaderInfo& compiled) {
     reader.Value(compiled.userDataCount);
     reader.Value(compiled.scratchDwords);
     reader.Value(compiled.paramExportMask);
-    decodeShaderInfo(reader, compiled.info);
+    decodeShaderInfo(reader, compiled.info, format);
     decodeLayout(reader, compiled.bindings);
 }
 
@@ -2743,7 +2744,7 @@ std::optional<ForeignVariantInfo> ReadForeignVariantInfo(const std::filesystem::
     Reader reader(payload);
     CompiledVariant decoded;
     decodeArtifact(reader, decoded.artifact, header.format);
-    decodeInfo(reader, decoded.info);
+    decodeInfo(reader, decoded.info, header.format);
     decodeAllocation(reader, decoded.bindings);
     if (!reader.Done()) return std::nullopt;
     return ForeignVariantInfo{decoded.info.shaderHash, std::move(decoded.artifact.vertexInputs)};

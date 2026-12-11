@@ -2,6 +2,8 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_TESTS_FOREIGNCACHEENTRYFIXTURE_HPP
 
 #include "ShaderCacheDirectory.hpp"
+#include "ShaderDiskCache.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +17,7 @@ constexpr std::uint32_t EntryMagic = 0x43535041u;
 constexpr std::size_t HeaderBytes = 48u;
 constexpr std::size_t PayloadAlignment = 8u;
 constexpr std::uint32_t TablesSlimFormat = 102u;
+constexpr std::uint32_t TexelBytesGroupMultiplierFormat = 122u;
 
 struct Entry {
     std::uint32_t format = 0;
@@ -115,6 +118,27 @@ inline std::vector<std::byte> ResultWithoutTablesSlim(std::span<const std::byte>
     std::vector<std::byte> earlier(result.begin(), result.begin() + static_cast<std::ptrdiff_t>(slim));
     earlier.insert(earlier.end(), result.begin() + static_cast<std::ptrdiff_t>(slim) + 1, result.end());
     return earlier;
+}
+
+
+// The result in the layout of an earlier format: those before TexelBytesGroupMultiplierFormat hold no group multiplier, and those before
+// TablesSlimFormat no imageTablesSlim byte either.
+inline std::vector<std::byte> ResultInLayout(std::span<const std::byte> result, std::uint32_t format) {
+    ShaderRecompiler::RecompileResult decoded;
+    if (!ShaderRecompiler::ShaderDiskCache::DecodeResult(result, decoded)) return {};
+    std::vector<std::byte> layout(result.begin(), result.end());
+    if (format < TexelBytesGroupMultiplierFormat) {
+        auto shifted = decoded;
+        shifted.groupMultiplier ^= 1u;
+        std::vector<std::byte> other;
+        ShaderRecompiler::ShaderDiskCache::EncodeResult(shifted, other);
+        if (other.size() != layout.size()) return {};
+        const auto at = static_cast<std::size_t>(std::ranges::mismatch(layout, other).in1 - layout.begin());
+        if (at + sizeof(std::uint32_t) > layout.size() || !std::equal(layout.begin() + static_cast<std::ptrdiff_t>(at + sizeof(std::uint32_t)), layout.end(), other.begin() + static_cast<std::ptrdiff_t>(at + sizeof(std::uint32_t)))) return {};
+        layout.erase(layout.begin() + static_cast<std::ptrdiff_t>(at), layout.begin() + static_cast<std::ptrdiff_t>(at + sizeof(std::uint32_t)));
+    }
+    if (format < TablesSlimFormat) layout = ResultWithoutTablesSlim(layout, decoded.shaderDataUserWords.size());
+    return layout;
 }
 
 }

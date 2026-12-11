@@ -20,11 +20,13 @@ struct NanSpeculationConfig;
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 104;
+inline constexpr std::uint32_t FormatVersion = 122;
 inline constexpr std::uint32_t OldestForeignFormatVersion = 100;
+// Formats 105 to 121 were written by builds whose layouts this reader does not know.
+inline constexpr std::uint32_t LastEarlierLayoutFormatVersion = 104;
 
 [[nodiscard]] constexpr bool ReadableForeignFormat(std::uint32_t format) {
-    return format >= OldestForeignFormatVersion && format <= FormatVersion;
+    return (format >= OldestForeignFormatVersion && format <= LastEarlierLayoutFormatVersion) || format == FormatVersion;
 }
 
 enum class LoadStatus {

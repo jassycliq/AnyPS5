@@ -57,6 +57,8 @@ enum class RuntimeSwitch : std::size_t {
     BindlessKeepRecent,
     SplitWaveGroups,
     NoJoinRetiresDirectImports,
+    NoHeapMirrorRetry,
+    NoImportRetireCredit,
     Count,
 };
 

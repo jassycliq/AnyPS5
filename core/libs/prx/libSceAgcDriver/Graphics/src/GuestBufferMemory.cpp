@@ -313,6 +313,18 @@ void SetImportRetireCredit(bool enabled) {
 }
 
 namespace {
+// APS5_HEAP_MIRROR_RETRY=0 and APS5_IMPORT_RETIRE_CREDIT=0 turn these off for the whole run. The runtime switches
+// APS5_NO_HEAP_MIRROR_RETRY and APS5_NO_IMPORT_RETIRE_CREDIT turn them off while set, so APS5_AB can compare them
+// inside one run: owed heap bytes are dropped at the next build with retry off, and retired bytes already credited
+// stay pinned until their work completes.
+bool heapMirrorRetryOn() {
+    return heapMirrorRetry.load(std::memory_order_relaxed) && !RuntimeSwitches::Set(RuntimeSwitch::NoHeapMirrorRetry);
+}
+
+bool importRetireCreditOn() {
+    return importRetireCredit.load(std::memory_order_relaxed) && !RuntimeSwitches::Set(RuntimeSwitch::NoImportRetireCredit);
+}
+
 void clearCarriedShadows(VkDevice device);
 void clearPassShadows(VkDevice device);
 struct RefreshBlock;
@@ -2262,7 +2274,7 @@ bool stillRefused(const HostImports& state, const ImportRefusal* refusal, std::u
     const auto replaced = replacedWithin(state, refusal->base, refusal->bytes);
     if (replaced == 0) return true;
     const auto retired = pinned - budgetedLive(state);
-    const bool credited = retireFreesAtOnce(true) || (importRetireCredit.load(std::memory_order_relaxed) && retired + replaced <= budget / 4);
+    const bool credited = retireFreesAtOnce(true) || (importRetireCreditOn() && retired + replaced <= budget / 4);
     return !credited || pinned - std::min(pinned, replaced) + refusal->bytes > budget;
 }
 
@@ -3315,7 +3327,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         return value != nullptr ? std::strtoull(value, nullptr, 10) << 20u : std::uint64_t{0};
     }();
     const bool largeEvicts = !freed && evict && requester != ImportRequester::Label && largeImportBytes != 0 && bytes >= largeImportBytes && retired <= budget / 4;
-    const auto creditAllowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
+    const auto creditAllowance = !freed && importRetireCreditOn() ? budget / 4 : 0;
     const auto allowance = largeEvicts ? std::max<std::uint64_t>(creditAllowance, retired + replaced + bytes) : creditAllowance;
     const bool credited = allowance != 0 && retired + replaced <= allowance;
     const bool immediate = freed || credited || samePages;
@@ -3345,7 +3357,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         noteHeadroom(state, budget, bytes, false);
         if (bytes > HotRunMaxBytes) {
             char detail[256];
-            std::snprintf(detail, sizeof(detail), "; %llu MiB pinned (%llu retired, %llu in the imports it replaces, %s), budget %llu MiB, %llu MiB evictable, retire credit %s", static_cast<unsigned long long>(pinned >> 20u), static_cast<unsigned long long>(retired >> 20u), static_cast<unsigned long long>(replaced >> 20u), !immediate ? "those still counted" : freed || credited ? "those counted as gone" : "those counted as gone, the join pins no other page", static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(evictable >> 20u), importRetireCredit.load(std::memory_order_relaxed) ? "on" : "off");
+            std::snprintf(detail, sizeof(detail), "; %llu MiB pinned (%llu retired, %llu in the imports it replaces, %s), budget %llu MiB, %llu MiB evictable, retire credit %s", static_cast<unsigned long long>(pinned >> 20u), static_cast<unsigned long long>(retired >> 20u), static_cast<unsigned long long>(replaced >> 20u), !immediate ? "those still counted" : freed || credited ? "those counted as gone" : "those counted as gone, the join pins no other page", static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(evictable >> 20u), importRetireCreditOn() ? "on" : "off");
             noteLargeImportExit(base, bytes, joined, requester, "over budget", detail);
         }
         // A refused import turns every later use of the range into CPU copies, so say so.
@@ -9170,7 +9182,7 @@ void GuestBufferMemory::AcquireRegistered() {
                 patches.refused[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
                 return nullptr;
             };
-            if (heapMirrorRetry.load(std::memory_order_relaxed) && !old->heapMirrors.empty()) return refuse(PatchRefusal::Retry);
+            if (heapMirrorRetryOn() && !old->heapMirrors.empty()) return refuse(PatchRefusal::Retry);
             if (importable) refreshImports(context, state, old->lease);
             if (old->generation != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return refuse(PatchRefusal::Generation);
             auto built = std::make_shared<AddressSpace>();
@@ -9201,7 +9213,7 @@ void GuestBufferMemory::AcquireRegistered() {
         {
             auto& state = Imports();
             std::lock_guard lock(state.mutex);
-            const bool retry = heapMirrorRetry.load(std::memory_order_relaxed);
+            const bool retry = heapMirrorRetryOn();
             if (retry) ++state.heapBuilds;
             if (state.heapOwedBytes != 0 && (!retry || state.heapBuilds - state.heapOwedAt >= HeapRetryBuilds || peekImport(state, state.heapOwedBase, state.heapOwedBase + state.heapOwedBytes) != nullptr)) state.heapOwedBytes = 0;
             const auto keeps = [&](ImageMirror* mirror) { return heapMirrorWatched(*mirror) || !importsNow(context, state, current->lease, mirror->base); };
@@ -10233,7 +10245,7 @@ bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
         if (current->device != context.device || current->generation != generation || current->importsEpoch != state.epoch) return false;
-        if (heapMirrorRetry.load(std::memory_order_relaxed) && !current->heapMirrors.empty()) {
+        if (heapMirrorRetryOn() && !current->heapMirrors.empty()) {
             ++state.heapBuilds;
             const bool due = state.heapOwedBytes == 0 ? state.heapBuilds - state.heapTriedAt >= HeapRetryBuilds : state.heapBuilds - state.heapOwedAt >= HeapRetryBuilds || (!state.heapOwedFired && pinnedTotal(state) + state.heapOwedBytes <= effectiveBudget(context, state));
             if (due) {

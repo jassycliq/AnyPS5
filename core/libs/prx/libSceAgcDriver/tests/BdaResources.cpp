@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ImportHeat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -3639,6 +3640,9 @@ void importRetireCreditTests(const Context& context) {
         const auto before = HostImportCounters();
         Require(!use(wanted) && HostImportCounters().retiredPinnedBytes == before.retiredPinnedBytes && HostImportCounters().credited == before.credited, "an import over the budget was made under recorded work without APS5_IMPORT_RETIRE_CREDIT");
         SetImportRetireCredit(true);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoImportRetireCredit, true);
+        Require(!use(wanted) && HostImportCounters().retiredPinnedBytes == before.retiredPinnedBytes && HostImportCounters().credited == before.credited, "an import over the budget was made under recorded work while APS5_NO_IMPORT_RETIRE_CREDIT was set");
+        RuntimeSwitches::Assign(RuntimeSwitch::NoImportRetireCredit, false);
         Require(use(wanted), "an import that retires one idle import was refused under recorded work with APS5_IMPORT_RETIRE_CREDIT");
         const auto credited = HostImportCounters();
         Require(credited.liveBytes == before.liveBytes && credited.retiredPinnedBytes == before.retiredPinnedBytes + bytes && credited.credited == before.credited + 1, "the retire credit did not keep one retired import pinned beside the new one");
@@ -3733,6 +3737,12 @@ void heapMirrorRetryTests(const Context& context) {
         Require(MirrorCounters().heapMirrors == before.heapMirrors + 1 && HostImportCovers(importing, idleAt, 16) && AddressSpaceCounters().heapRetries == off.heapRetries, "a heap mirror was tried as an import again without APS5_HEAP_MIRROR_RETRY" + name);
         if (retaken) Require(retakes(2 * builds) == 2 * builds && AddressSpaceCounters().heapRetryRetakes == off.heapRetryRetakes, "a reused address space was sent to a build without APS5_HEAP_MIRROR_RETRY");
         SetHeapMirrorRetry(true);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHeapMirrorRetry, true);
+        const auto switched = AddressSpaceCounters();
+        for (int pass = 0; pass < 2 * builds; ++pass) build();
+        Require(MirrorCounters().heapMirrors == before.heapMirrors + 1 && HostImportCovers(importing, idleAt, 16) && AddressSpaceCounters().heapRetries == switched.heapRetries, "a heap mirror was tried as an import again while APS5_NO_HEAP_MIRROR_RETRY was set" + name);
+        if (retaken) Require(retakes(2 * builds) == 2 * builds && AddressSpaceCounters().heapRetryRetakes == switched.heapRetryRetakes, "a reused address space was sent to a build while APS5_NO_HEAP_MIRROR_RETRY was set");
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHeapMirrorRetry, false);
         const auto counted = AddressSpaceCounters();
         if (retaken) {
             const auto taken = retakes(builds);

@@ -573,6 +573,54 @@ bool Compact(const std::filesystem::path& path, std::uint64_t currentVersion, st
     return true;
 }
 
+std::optional<RekeyCounts> Rekey(const std::filesystem::path& path, const std::map<ProgramKey, ProgramKey>& keys) {
+    RekeyCounts counts;
+    if (keys.empty()) return counts;
+    const JournalFileLock lock(lockPath(path));
+    if (!lock.Held()) return std::nullopt;
+    std::vector<std::byte> bytes;
+    if (!ShaderRecompiler::ReadWholeFile(path, bytes)) return std::nullopt;
+    const auto contents = Parse(bytes, false);
+    if (!contents.headerValid) return std::nullopt;
+    std::vector<std::byte> out = NewFileHeader();
+    std::uint64_t cursor = FileHeaderBytes;
+    while (cursor + sizeof(JournalRecordHeader) <= contents.validBytes) {
+        JournalRecordHeader header;
+        std::memcpy(&header, bytes.data() + cursor, sizeof(header));
+        const auto payloadOffset = cursor + sizeof(JournalRecordHeader);
+        const auto end = PaddedJournalBytes(payloadOffset + header.payloadBytes);
+        const std::span<const std::byte> payload(bytes.data() + payloadOffset, static_cast<std::size_t>(header.payloadBytes));
+        std::optional<Record> rewritten;
+        if (header.kind == ProgramKind) {
+            if (auto record = DecodeProgram(payload, true); record.has_value() && keys.contains(record->key)) {
+                record->key = keys.at(record->key);
+                rewritten = Encode(*record);
+                ++counts.programs;
+            }
+        } else if (header.kind == PipelineKind) {
+            if (auto record = DecodePipeline(payload); record.has_value() && keys.contains(record->key)) {
+                record->key = keys.at(record->key);
+                rewritten = Encode(*record);
+                ++counts.pipelines;
+            }
+        }
+        if (rewritten.has_value()) appendFramed(out, *rewritten);
+        else out.insert(out.end(), bytes.begin() + static_cast<std::ptrdiff_t>(cursor), bytes.begin() + static_cast<std::ptrdiff_t>(end));
+        cursor = end;
+    }
+    if (counts.programs + counts.pipelines == 0u) return counts;
+    auto temporary = path;
+    temporary += ".rekey";
+    if (!writeAll(temporary, out, false) || !ReplaceJournalFile(temporary, path)) {
+        std::error_code error;
+        std::filesystem::remove(temporary, error);
+        return std::nullopt;
+    }
+    std::lock_guard stateLock(fileStatesMutex());
+    fileStates()[path] = {true, out.size(), contents.versionOrder};
+    return counts;
+}
+
 struct Writer::State {
     std::filesystem::path path;
     std::mutex mutex;

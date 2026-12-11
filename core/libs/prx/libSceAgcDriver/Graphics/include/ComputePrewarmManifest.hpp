@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -137,6 +138,15 @@ bool Append(const std::filesystem::path& path, std::span<const Record> records);
 // Rewrites the file with the current version and the newest `keepVersions` others; false when it
 // would keep every version (the file is then neither rewritten nor changed) or cannot.
 bool Compact(const std::filesystem::path& path, std::uint64_t currentVersion, std::uint32_t keepVersions);
+
+struct RekeyCounts {
+    std::uint64_t programs = 0;
+    std::uint64_t pipelines = 0;
+};
+
+// Rewrites the program and pipeline records whose key `keys` maps to another key and leaves every
+// other record as it was; nullopt when the file cannot be locked, read or replaced.
+[[nodiscard]] std::optional<RekeyCounts> Rekey(const std::filesystem::path& path, const std::map<ProgramKey, ProgramKey>& keys);
 [[nodiscard]] std::uint64_t MaxBytes();
 [[nodiscard]] std::uint32_t KeptVersions();
 

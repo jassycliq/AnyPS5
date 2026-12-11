@@ -218,6 +218,7 @@ public:
 
     void EnsureLoaded() {
         std::call_once(loadOnce, [&] {
+            loadStarted.store(true, std::memory_order_relaxed);
             try {
                 load();
             } catch (const std::exception& error) {
@@ -368,6 +369,50 @@ public:
         return totals;
     }
 
+    // Gives earlier records this build's program keys where only the key changed: a program
+    // record whose request, read under this device's compute target, keys the same code (hash,
+    // words and stage) under another interface hash, as when a merge adds a field to the target's
+    // part of the key. Its pipeline records follow it. A record whose code keys differently is
+    // left as it is. Runs before the manifest is loaded, so the predictions use the new keys.
+    void Rekey(VulkanDevice& device, PrecompileSummary& summary) {
+        if (loadStarted.load(std::memory_order_relaxed)) {
+            std::fprintf(stderr, "[prewarm] manifest keys: not checked, this process had already read the manifest\n");
+            return;
+        }
+        const auto contents = Manifest::Read(path, true);
+        std::map<ProgramKey, ProgramKey> keys;
+        std::uint64_t otherKey = 0;
+        for (const auto& record : contents.programs) {
+            if ((record.flags & Manifest::ProgramHasRequest) == 0u || record.request.empty()) continue;
+            try {
+                auto deserialized = std::make_unique<ShaderRecompiler::DeserializedRequest>(ShaderRecompiler::RequestSerializer{}.Deserialize(record.request));
+                auto& request = deserialized->request;
+                request.target = device.ComputeTarget(request.context.waveSize);
+                const auto key = KeyOf(request);
+                if (key == record.key) continue;
+                ++otherKey;
+                if (key.codeHash != record.key.codeHash || key.codeWords != record.key.codeWords || key.stage != record.key.stage) continue;
+                keys.emplace(record.key, key);
+            } catch (const std::exception&) {
+                // The precompile counts a request that does not read as failed.
+            }
+        }
+        summary.programsKeyedElsewhere = otherKey;
+        summary.programsKeyedElsewhereSameCode = keys.size();
+        std::fprintf(stderr, "[prewarm] manifest keys: %llu of %llu program records key differently under this build's compute target, %llu of them with the same code (hash, words, stage)\n",
+                     static_cast<unsigned long long>(otherKey), static_cast<unsigned long long>(contents.programs.size()), static_cast<unsigned long long>(keys.size()));
+        if (keys.empty()) return;
+        const auto counts = Manifest::Rekey(path, keys);
+        if (!counts.has_value()) {
+            std::fprintf(stderr, "[prewarm] manifest keys: the manifest could not be rewritten, so those programs stay keyed for another target\n");
+            return;
+        }
+        summary.programsRekeyed = counts->programs;
+        summary.pipelinesRekeyed = counts->pipelines;
+        std::fprintf(stderr, "[prewarm] manifest keys: re-keyed %llu program records and %llu pipeline records to this build's compute target\n",
+                     static_cast<unsigned long long>(counts->programs), static_cast<unsigned long long>(counts->pipelines));
+    }
+
     void SetPrecompile() {
         std::lock_guard lock(mutex);
         precompiling = true;
@@ -498,6 +543,7 @@ private:
     std::filesystem::path path;
     std::uint64_t version = 0;
     std::once_flag loadOnce;
+    std::atomic<bool> loadStarted{false};
     std::once_flag writerOnce;
     std::atomic<Manifest::Writer*> writerInstance{nullptr};
     std::unordered_map<std::uint64_t, ProgramKey> variantKeys;
@@ -925,9 +971,10 @@ std::shared_ptr<Run> Start(VulkanDevice& device, Mode mode) {
 PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& options) {
     auto& service = Service::Instance();
     if (!service.Enabled()) throw std::runtime_error("AGC prewarm: the shader cache is off, so there is no manifest to precompile from");
+    PrecompileSummary summary;
+    service.Rekey(device, summary);
     service.SetPrecompile();
     service.EnsureLoaded();
-    PrecompileSummary summary;
     if (options.untilPresent.has_value()) {
         if (!Manifest::PresentMilestone(*options.untilPresent)) throw std::runtime_error("AGC prewarm: presents are recorded at 1, 10, 100 and further powers of ten only");
         summary.stop = service.KeepUsedByPresent(*options.untilPresent, summary.leftOut);

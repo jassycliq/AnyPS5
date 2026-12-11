@@ -741,6 +741,47 @@ void PrecompileTest() {
     std::puts("compute prewarm precompile: a recorded program and pipeline are built into the pipeline cache without a dispatch, by the one worker the memory gate always admits");
 }
 
+// A merge that adds a field to the compute target's part of the program key renumbers every
+// program an earlier build recorded. The precompile gives those records this build's key when
+// the code still keys the same, and leaves a record whose code keys differently as it is.
+void PrecompileRekeyTest() {
+    Block compute(BlockBytes);
+    AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::Precompile{});
+    ComputeProgram program(device, compute);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    const auto earlier = ShaderRecompiler::ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+    auto keyedBefore = program.request;
+    keyedBefore.target.splitWaveGroups = !keyedBefore.target.splitWaveGroups;
+    const auto before = AgcDriver::ComputePrewarm::KeyOf(keyedBefore);
+    const auto now = AgcDriver::ComputePrewarm::KeyOf(program.request);
+    Require(before != now && before.codeHash == now.codeHash && before.codeWords == now.codeWords && before.stage == now.stage, "toggling the target's wave group split did not change only the interface part of the program key");
+    Manifest::ProgramRecord request;
+    request.sourceVersion = earlier;
+    request.key = before;
+    request.waveSize = program.request.context.waveSize;
+    request.flags = Manifest::ProgramHasRequest;
+    request.request = ShaderRecompiler::RequestSerializer{}.Serialize(program.request);
+    auto otherCode = request;
+    otherCode.key.codeHash ^= 1u;
+    auto pipeline = PipelineRecordOf(program, atUse, earlier);
+    pipeline.key = before;
+    auto otherPipeline = pipeline;
+    otherPipeline.key = otherCode.key;
+    const std::vector<Manifest::Record> records{Manifest::Encode(Manifest::VersionRecord{earlier, Manifest::OriginRecorded, 0}), Manifest::Encode(request), Manifest::Encode(otherCode), Manifest::Encode(pipeline), Manifest::Encode(otherPipeline)};
+    Require(Manifest::Append(Manifest::DefaultPath(), records), "the manifest could not be written");
+    const auto summary = AgcDriver::ComputePrewarm::Precompile(device, {2u, std::numeric_limits<std::uint64_t>::max() >> 21u, false});
+    Require(summary.programsKeyedElsewhere == 2u && summary.programsKeyedElsewhereSameCode == 1u, "the precompile did not find the two records keyed another way, one of them with the same code");
+    Require(summary.programsRekeyed == 1u && summary.pipelinesRekeyed == 1u, "the precompile did not give the same-code program and its pipeline this build's key");
+    Require(summary.programsPrepared == 1u && summary.programsOtherTarget == 1u && summary.programsFailed == 0u, "the re-keyed program was not prepared, or the record of other code was");
+    Require(summary.counters.built == 1u && summary.counters.failed == 0u, "the re-keyed program's pipeline was not built");
+    AgcDriver::ComputePrewarm::Flush();
+    const auto contents = Manifest::Read(Manifest::DefaultPath());
+    Require(std::ranges::none_of(contents.programs, [&](const Manifest::ProgramRecord& record) { return record.key == before; }) && std::ranges::none_of(contents.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == before; }), "a record kept the key of the earlier build");
+    Require(std::ranges::count_if(contents.programs, [&](const Manifest::ProgramRecord& record) { return record.sourceVersion == earlier && record.key == now && record.request == request.request; }) == 1, "the re-keyed program record lost its request or version");
+    Require(std::ranges::count_if(contents.programs, [&](const Manifest::ProgramRecord& record) { return record.key == otherCode.key; }) == 1 && std::ranges::count_if(contents.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == otherCode.key; }) == 1, "the record of other code was changed");
+    std::puts("compute prewarm precompile re-key: a program recorded under an earlier key of the same code is re-keyed with its pipeline, prepared and built; a record of other code is left as it was");
+}
+
 ShaderRecompiler::RecompileResult WithExtraConstant(const ShaderRecompiler::RecompileResult& atUse, std::uint32_t value) {
     auto changed = atUse;
     auto specialization = *atUse.moduleSpecialization;
@@ -963,6 +1004,7 @@ int main(int argc, char** argv) {
         else if (mode == "--milestones") MilestoneTest();
         else if (mode == "--precompile-until-present") PrecompileUntilPresentTest();
         else if (mode == "--precompile-order") PrecompileOrderTest();
+        else if (mode == "--precompile-rekey") PrecompileRekeyTest();
         else if (mode == "--busy-process") BusyProcessTest(directory);
         else if (mode == "--precompile-busy") PrecompileBusyTest();
         else if (mode == "--replacement") ReplacementTest();

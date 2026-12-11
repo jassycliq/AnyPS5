@@ -91,6 +91,12 @@ struct PrecompileSummary {
     std::uint64_t programsPrepared = 0;
     std::uint64_t programsFailed = 0;
     std::uint64_t programsOtherTarget = 0;
+    // Program records whose key differs under this build's compute target, those of them with the
+    // same code, and the program and pipeline records given this build's key before the precompile.
+    std::uint64_t programsKeyedElsewhere = 0;
+    std::uint64_t programsKeyedElsewhereSameCode = 0;
+    std::uint64_t programsRekeyed = 0;
+    std::uint64_t pipelinesRekeyed = 0;
     std::uint64_t predictions = 0;
     std::vector<std::uint64_t> programFirstUses;
     std::optional<Graphics::PrewarmManifest::PresentStop> stop;

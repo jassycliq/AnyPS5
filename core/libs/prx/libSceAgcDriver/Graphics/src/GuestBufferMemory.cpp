@@ -12113,7 +12113,7 @@ void noteReadOverViews(Recorder& recorder, const GuestTopology& topology, std::u
 void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* reason) {
     const auto topology = guestTopology(begin, end);
     if (topology.listing != ViewListing::Listed) {
-        StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, reason);
+        StorageTexture::FlushPendingGpuOrdered(begin, static_cast<std::size_t>(end - begin), reason);
         if (topology.listing == ViewListing::Unwatched) return;
         constexpr auto entireSpace = std::numeric_limits<std::size_t>::max();
         auto pending = LiveShadowedRanges(0u, entireSpace, PublishScope::Whole);
@@ -12126,11 +12126,11 @@ void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* r
             const auto candidates = guestTopology(address, address + bytes);
             if (candidates.listing == ViewListing::Unwatched) continue;
             if (candidates.listing == ViewListing::Listed && std::ranges::none_of(candidates.views, [&](const auto& view) { return view.first < end && begin < view.second; })) continue;
-            StorageTexture::FlushPending(address, static_cast<std::size_t>(bytes), nullptr, reason);
+            StorageTexture::FlushPendingGpuOrdered(address, static_cast<std::size_t>(bytes), reason);
         }
         return;
     }
-    for (const auto& [from, to] : topology.views) StorageTexture::FlushPending(from, static_cast<std::size_t>(to - from), nullptr, reason);
+    for (const auto& [from, to] : topology.views) StorageTexture::FlushPendingGpuOrdered(from, static_cast<std::size_t>(to - from), reason);
 }
 
 bool otherViewsUnchanged(const GuestTopology& topology, std::uint64_t begin, std::uint64_t end, std::uint64_t generation) {

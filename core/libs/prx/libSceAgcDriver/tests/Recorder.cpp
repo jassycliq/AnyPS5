@@ -5891,6 +5891,103 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+bool copiedFlushOrderedTests(const Device& device, Recorder& recorder) {
+    const auto& context = device.GetContext();
+    if (context.hostImportAlignment == 0) {
+        std::cout << "skipped, host imports unavailable: the GPU-ordered flush of a copied region not tested\n";
+        return false;
+    }
+    constexpr std::size_t bytes = 4u << 20u;
+    void* block = AllocateWatched(bytes, 65536);
+    Require(block != nullptr, "cannot allocate the test block");
+    struct Cleanup {
+        const Context& context;
+        void* block;
+        ~Cleanup() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+            ReleaseWatched(block, bytes);
+        }
+    };
+    std::memset(block, 0x11, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    const Cleanup cleanup{context, block};
+    if (HostImportFor(context, address, bytes) == nullptr) {
+        std::cout << "skipped, host import of the test block refused: the GPU-ordered flush of a copied region not tested\n";
+        return false;
+    }
+    const bool ordered = std::getenv("APS5_NO_COPIED_FLUSH_GPU_ORDERED") == nullptr;
+    const auto element = address + 4096;
+    constexpr std::size_t elementBytes = 1u << 20u;
+    constexpr std::size_t stored = 8192;
+    auto surface = GuestTextureResource{};
+    surface.baseAddress = element + stored;
+    surface.width = 64;
+    surface.height = 16;
+    surface.mipCount = 1;
+    surface.dimension = TextureDimension::k2D;
+    surface.tileMode = TextureTileMode::kLinear;
+    surface.format = 56;
+    surface.dstSelX = 4;
+    surface.dstSelY = 5;
+    surface.dstSelZ = 6;
+    surface.dstSelW = 7;
+    auto* backing = reinterpret_cast<std::uint8_t*>(surface.baseAddress);
+    const auto surfaceBytes = DescribeSurfaceGuestBytes(surface);
+    std::memset(backing, 0x29, surfaceBytes);
+    TextureDetiler detiler(context);
+    auto image = StorageTexture::Create(context, detiler, surface, 0);
+    image->Refresh();
+    {
+        const auto commands = recorder.Commands();
+        recorder.Keep(image);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue value{{1.0f, 1.0f, 1.0f, 1.0f}};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        image->MarkDirty();
+    }
+    Require(StorageTexture::FindPending(surface.baseAddress, image->GuestBytes()) == image, "the copied region fixture has no pending storage result");
+    static_cast<void>(StorageTexture::TakeOrderedSkipCounts());
+    const auto submissions = recorder.Submissions();
+    const auto readBase = element + 4;
+    GuestBufferMemory memory(context);
+    memory.AddReadable(readBase, elementBytes);
+    memory.Upload(false);
+    Require(memory.InPlaceReads().empty(), "the misaligned 1 MiB read was bound in place, not copied out of the import");
+    const auto counts = StorageTexture::TakeOrderedSkipCounts();
+    Require(StorageTexture::FindPending(surface.baseAddress, image->GuestBytes()) == nullptr, "the copied region's upload left the pending storage result over it");
+    if (ordered) {
+        Require(counts.flushes != 0, "the copied region's flush waited for the storage image's writer instead of ordering its write-back on the GPU");
+        Require(recorder.Submissions() == submissions, "the copied region's flush submitted the open batch to wait for the storage image's writer");
+    } else {
+        Require(counts.flushes == 0, "the copied region's flush ordered its write-back on the GPU with APS5_NO_COPIED_FLUSH_GPU_ORDERED set");
+    }
+    auto readback = std::make_shared<Buffer>(context, 4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    recorder.Keep(readback);
+    std::uint32_t adjustment = 0;
+    const auto view = memory.Descriptor(readBase, elementBytes, adjustment);
+    const auto commands = recorder.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    const VkBufferCopy copy{view.offset + adjustment + (surface.baseAddress - readBase), 0u, 4096u};
+    context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, view.buffer, readback->Handle(), 1u, &copy);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Sync();
+    readback->Invalidate();
+    Require(std::ranges::all_of(readback->Bytes(), [](std::byte value) { return value == std::byte{0xff}; }), "the copy of the region read guest bytes from before the storage image's write-back");
+    Require(std::all_of(backing, backing + surfaceBytes, [](auto value) { return value == 0xff; }), "the storage image's write-back did not reach guest memory");
+    std::cout << (ordered ? "copied region flush ordered on the GPU: checked\n" : "copied region flush with the writer wait: checked\n");
+    return true;
+}
+
 bool wholeCopyBackTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
@@ -22313,6 +22410,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--carried-shadow-only") {
             if (!carriedShadowTests(device, recorder)) return 77;
             std::cout << "carried shadow tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--copied-flush-ordered-only") {
+            if (!copiedFlushOrderedTests(device, recorder)) return 77;
+            std::cout << "copied region flush tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--whole-copy-back-only") {

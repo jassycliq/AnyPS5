@@ -421,6 +421,14 @@ if(BUILD_TESTING)
         set_tests_properties(agc_carried_shadow PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_copied_flush_gpu_ordered COMMAND agc_driver_recorder_tests --copied-flush-ordered-only)
+    add_test(NAME agc_copied_flush_gpu_ordered_off COMMAND agc_driver_recorder_tests --copied-flush-ordered-only)
+    set_tests_properties(agc_copied_flush_gpu_ordered agc_copied_flush_gpu_ordered_off PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    set_property(TEST agc_copied_flush_gpu_ordered_off APPEND PROPERTY ENVIRONMENT "APS5_NO_COPIED_FLUSH_GPU_ORDERED=1")
+    if(WIN32)
+        set_tests_properties(agc_copied_flush_gpu_ordered agc_copied_flush_gpu_ordered_off PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_whole_copy_back_traced COMMAND agc_driver_recorder_tests --whole-copy-back-only)
     set_tests_properties(agc_whole_copy_back_traced PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30
         ENVIRONMENT "APS5_TRACE_WHOLE_COPY_BACK=1"

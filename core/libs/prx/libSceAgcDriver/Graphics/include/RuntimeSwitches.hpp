@@ -62,6 +62,7 @@ enum class RuntimeSwitch : std::size_t {
     NoSleepHold,
     NoWatcherBusyCheck,
     NoJoinReleasesRetiredImports,
+    NoCopiedFlushGpuOrdered,
     Count,
 };
 

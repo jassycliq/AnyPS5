@@ -2968,6 +2968,53 @@ void importReportFloorTests(const Context& context, bool setBudget, VkResult fai
     ::operator delete(block, std::align_val_t{piece});
 }
 
+void importRoomFailureTests(const Context& context, bool killed) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t count = 8;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
+    static std::uintptr_t physical = 0x900000;
+    auto* block = static_cast<std::uint8_t*>(::operator new(2 * count * piece, std::align_val_t{piece}));
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    ImportAllocationProbe probe(importing);
+    importing.memory.memoryHeapCount = 2;
+    importing.memory.memoryHeaps[0] = {8 * GiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    importing.memory.memoryHeaps[1] = {16 * GiB, 0};
+    importing.memoryProperties2 = reportHostHeap;
+    importing.physical = reinterpret_cast<VkPhysicalDevice>(physical += 0x10);
+    const bool previous = RuntimeSwitches::Set(RuntimeSwitch::NoImportRoomFailure);
+    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, killed);
+    reportedHostHeapBudget = GiB;
+    reportedHostHeapUsage = GiB - 32 * 1024;
+    SetHostImportWindow(0);
+    SetHostImportBudget(0);
+    ClearHostImports(importing.device);
+    {
+        GuestAllocations::Mutation mutation;
+        for (std::size_t index = 0; index < count; ++index) mutation.Add(block + 2 * index * piece, piece, true, true, true);
+    }
+    std::size_t next = 0;
+    const auto lookup = [&] { return HostImportFor(importing, reinterpret_cast<std::uintptr_t>(block + 2 * next++ * piece), 16) != nullptr; };
+    for (int made = 0; made < 2; ++made) Require(lookup(), "the room failure test's import " + std::to_string(made + 1) + " was not made");
+    probe.failure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    Require(!lookup(), "an import with an injected out-of-memory failure was made");
+    probe.failure = VK_SUCCESS;
+    reportedHostHeapUsage = GiB - 100 * MiB;
+    importing.physical = reinterpret_cast<VkPhysicalDevice>(physical += 0x10);
+    const bool made = lookup();
+    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, previous);
+    if (killed) Require(!made, "APS5_NO_IMPORT_ROOM_FAILURE did not hold an eighth of the host heap back after an import larger than its room failed");
+    else Require(made, "an import larger than the host heap's room failed and later imports were held to an eighth of the heap below the report");
+    SetHostImportBudget(0);
+    {
+        GuestAllocations::Mutation mutation;
+        for (std::size_t index = 0; index < count; ++index) mutation.Remove(block + 2 * index * piece);
+    }
+    ClearHostImports(importing.device);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
 void importReportRefusalMemoryTests(const Context& context, const BdaTestAccess& access) {
     constexpr std::size_t piece = 65536;
     constexpr std::size_t count = 24;
@@ -6397,6 +6444,8 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         importReportFloorTests(context, true, failure);
         importReportFloorTests(context, false, failure);
     }
+    importRoomFailureTests(context, false);
+    importRoomFailureTests(context, true);
     importReportRefusalMemoryTests(context, access);
     sparseImportedHeapTests(context, access, true);
     sparseImportedHeapTests(context, access, false);

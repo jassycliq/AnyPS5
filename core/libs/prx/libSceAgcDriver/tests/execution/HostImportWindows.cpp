@@ -280,10 +280,12 @@ Outcome MixedBlocksImportInSmallerRuns() {
 Outcome JoinRetiresResidentDirectImports() {
 #ifdef _WIN32
     constexpr std::size_t piece = 64 * 1024;
-    constexpr std::size_t pieces = 8;
+    constexpr std::size_t modes = 3;
+    constexpr std::size_t piecesPerMode = 4;
+    constexpr std::size_t pieces = modes * piecesPerMode;
     auto* data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(pieces * piece, 8 * MiB));
     Require(data != nullptr, "cannot allocate the resident join block");
-    std::array<HANDLE, 2> sections{};
+    std::array<HANDLE, 2 * modes> sections{};
     for (auto& section : sections) {
         section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, piece, nullptr);
         Require(section != nullptr, "cannot reserve the resident join backing");
@@ -296,14 +298,16 @@ Outcome JoinRetiresResidentDirectImports() {
         return info.Type;
     };
     // Mapped once, a section stays a resident run; mapped twice, its pages are shared views.
-    GuestArena::GuestArenaMapDirect_nid_postfix(at(0), piece, sections[0], 0, PAGE_READWRITE);
-    GuestArena::GuestArenaMapDirect_nid_postfix(at(1), piece, sections[1], 0, PAGE_READWRITE);
-    GuestArena::GuestArenaMapDirect_nid_postfix(at(3), piece, sections[1], 0, PAGE_READWRITE);
-    std::memset(at(0), 0x5a, piece);
-    Require(type(at(0)) == MEM_PRIVATE && type(at(1)) == MEM_MAPPED, "the resident join block does not hold a resident run beside a shared view");
-    // Two registrations side by side: a range across both needs a join.
-    GuestAllocations::Mutation().Add(at(0), piece, true, true, true);
-    GuestAllocations::Mutation().Add(at(1), piece, true, true, true);
+    for (std::size_t index = 0; index < modes; ++index) {
+        const auto first = index * piecesPerMode;
+        GuestArena::GuestArenaMapDirect_nid_postfix(at(first), piece, sections[2 * index], 0, PAGE_READWRITE);
+        GuestArena::GuestArenaMapDirect_nid_postfix(at(first + 1), piece, sections[2 * index + 1], 0, PAGE_READWRITE);
+        GuestArena::GuestArenaMapDirect_nid_postfix(at(first + 3), piece, sections[2 * index + 1], 0, PAGE_READWRITE);
+        std::memset(at(first), 0x5a, piece);
+        Require(type(at(first)) == MEM_PRIVATE && type(at(first + 1)) == MEM_MAPPED, "the resident join block does not hold a resident run beside a shared view");
+        GuestAllocations::Mutation().Add(at(first), piece, true, true, true);
+        GuestAllocations::Mutation().Add(at(first + 1), piece, true, true, true);
+    }
     GuestBlock scratch(BlockBytes);
     {
         auto device = OpenVulkanTestDevice();
@@ -312,6 +316,7 @@ Outcome JoinRetiresResidentDirectImports() {
         Graphics::SetHostImportRangeWindow(WindowBytes);
         enum class Mode { Refuses, RetiresWaits, RetiresReleases };
         for (const auto mode : {Mode::Refuses, Mode::RetiresWaits, Mode::RetiresReleases}) {
+            const auto first = static_cast<std::size_t>(mode) * piecesPerMode;
             const bool retires = mode != Mode::Refuses;
             Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinRetiresDirectImports, !retires);
             Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinReleasesRetiredImports, mode == Mode::RetiresWaits);
@@ -319,20 +324,20 @@ Outcome JoinRetiresResidentDirectImports() {
             const Graphics::HostImport* joined = nullptr;
             {
                 std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-                const auto* direct = Graphics::HostImportFor(context, address(0), ProbeBytes, Graphics::ImportRequester::Build);
-                Require(direct != nullptr && direct->alias == nullptr && direct->base == address(0) && direct->bytes == piece, what + ": the resident run was not imported directly");
-                joined = Graphics::HostImportJoinedFor(context, address(0), 2 * piece);
+                const auto* direct = Graphics::HostImportFor(context, address(first), ProbeBytes, Graphics::ImportRequester::Build);
+                Require(direct != nullptr && direct->alias == nullptr && direct->base == address(first) && direct->bytes == piece, what + ": the resident run was not imported directly");
+                joined = Graphics::HostImportJoinedFor(context, address(first), 2 * piece);
                 if (!retires) {
                     Require(joined == nullptr, what + ": a join demoted a resident run a direct import pins");
-                    Require(Graphics::ExistingHostImportFor(context, address(0), ProbeBytes) == direct && type(at(0)) == MEM_PRIVATE, what + ": the refused join disturbed the resident import");
+                    Require(Graphics::ExistingHostImportFor(context, address(first), ProbeBytes) == direct && type(at(first)) == MEM_PRIVATE, what + ": the refused join disturbed the resident import");
                 } else if (joined == nullptr) {
-                    Require(Graphics::ExistingHostImportFor(context, address(0), ProbeBytes) == nullptr, what + ": the refused join did not retire the direct import over its resident run");
-                    Require(Graphics::HostImportFor(context, address(0), ProbeBytes, Graphics::ImportRequester::Build) == nullptr, what + ": a direct import was made again over the resident run the join waits for");
+                    Require(Graphics::ExistingHostImportFor(context, address(first), ProbeBytes) == nullptr, what + ": the refused join did not retire the direct import over its resident run");
+                    Require(Graphics::HostImportFor(context, address(first), ProbeBytes, Graphics::ImportRequester::Build) == nullptr, what + ": a direct import was made again over the resident run the join waits for");
                 }
             }
             if (retires && joined == nullptr) {
                 std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-                joined = Graphics::HostImportJoinedFor(context, address(0), 2 * piece);
+                joined = Graphics::HostImportJoinedFor(context, address(first), 2 * piece);
                 if (mode == Mode::RetiresReleases) Require(joined != nullptr, what + ": the join was not made in the first lookup of a later GPU hold, with the batch that keeps the retired import still open");
                 else Require(joined == nullptr, what + ": the join was made although nothing submitted the batch that keeps the retired import");
             }
@@ -340,21 +345,23 @@ Outcome JoinRetiresResidentDirectImports() {
             for (unsigned int round = 0; retires && joined == nullptr && round < 3; ++round) {
                 Require(Fill(*device, scratch.Address()), what + ": the scratch fill failed");
                 std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-                joined = Graphics::HostImportJoinedFor(context, address(0), 2 * piece);
+                joined = Graphics::HostImportJoinedFor(context, address(first), 2 * piece);
             }
             if (retires) {
-                Require(joined != nullptr && joined->base == address(0) && joined->bytes == 2 * piece && joined->alias != nullptr, what + ": the join was not made once the retired direct import was released");
+                Require(joined != nullptr && joined->base == address(first) && joined->bytes == 2 * piece && joined->alias != nullptr, what + ": the join was not made once the retired direct import was released");
                 std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-                Require(Graphics::ExistingHostImportFor(context, address(0), ProbeBytes) == joined, what + ": the join does not serve the resident range");
-                Require(at(0)[0] == 0x5a && at(0)[piece - 1] == 0x5a, what + ": demoting the resident run for the join lost its bytes");
+                Require(Graphics::ExistingHostImportFor(context, address(first), ProbeBytes) == joined, what + ": the join does not serve the resident range");
+                Require(at(first)[0] == 0x5a && at(first)[piece - 1] == 0x5a, what + ": demoting the resident run for the join lost its bytes");
             }
             Graphics::ClearHostImports(device->Device());
         }
         Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinRetiresDirectImports, false);
         Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinReleasesRetiredImports, false);
     }
-    GuestAllocations::Mutation().Remove(at(0));
-    GuestAllocations::Mutation().Remove(at(1));
+    for (std::size_t index = 0; index < modes; ++index) {
+        GuestAllocations::Mutation().Remove(at(index * piecesPerMode));
+        GuestAllocations::Mutation().Remove(at(index * piecesPerMode + 1));
+    }
     GuestArena::GuestArenaReset_nid_postfix(data, pieces * piece);
     GuestArena::GuestArenaRelease_nid_postfix(data, pieces * piece);
     for (const auto section : sections) {

@@ -3216,6 +3216,7 @@ void releaseRetiredForWaitingJoins() {
     std::uint64_t joinBytes = 0;
     std::uint64_t attempts = 0;
     std::size_t held = 0;
+    bool settlePinned = false;
     {
         std::lock_guard lock(state.mutex);
         if (state.waitingJoins.empty()) return;
@@ -3224,12 +3225,15 @@ void releaseRetiredForWaitingJoins() {
             if (waiting.drainedHold == hold) continue;
             std::size_t blocking = 0;
             bool keptHere = false;
+            bool pinned = false;
             for (const auto& entry : state.retiredDirect) {
                 if (!residentInside(base, base + waiting.bytes, entry.base, entry.bytes)) continue;
                 ++blocking;
-                keptHere = keptHere || entry.hold == hold || entry.settle;
+                keptHere = keptHere || entry.hold == hold;
+                pinned = pinned || entry.settle;
             }
             if (blocking == 0 || keptHere) continue;
+            settlePinned = pinned;
             waiting.drainedHold = hold;
             joinBase = base;
             joinBytes = waiting.bytes;
@@ -3244,6 +3248,7 @@ void releaseRetiredForWaitingJoins() {
     Recorder::CountSync(4);
     recorder->Sync();
     Recorder::DestroyThreadDeferred();
+    if (settlePinned) releaseSettleRetired(state, joinBase, joinBase + joinBytes);
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     std::size_t left = 0;
     {

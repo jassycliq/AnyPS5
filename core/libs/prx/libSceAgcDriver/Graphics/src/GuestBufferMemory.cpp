@@ -126,6 +126,8 @@ struct ImageMirror {
     bool heap = false;
     bool joinedHeap = false;
     bool sparse = false;
+    // The path that made a heap mirror (MirrorMaker), for the release report under APS5_PROFILE_DRAW.
+    std::uint8_t madeBy = 0;
     std::uint64_t reserved = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
@@ -6747,6 +6749,19 @@ const char* heapCopyReason(bool overBudget, bool watched) {
 // The mirror for a leased image range: the existing one, or a new one when none exists or the
 // registered Range object changed (a protection change). Null when the range cannot be mirrored. An
 // existing writable mirror's blocks are appended to `blocks` for the caller's one compare of every
+// Which path asks acquireMirror for a mirror; stored on the mirror it makes (ImageMirror::madeBy).
+enum class MirrorMaker : std::uint8_t { Other, BuildRange, BuildPiece, SparseOwner, SparseJoined, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(MirrorMaker::Count)> MirrorMakerNames{"other", "build range", "build piece", "sparse bind of the range's owner", "sparse bind of a joined heap"};
+thread_local MirrorMaker mirrorMaker = MirrorMaker::Other;
+
+struct MirrorMakerScope {
+    explicit MirrorMakerScope(MirrorMaker maker) : previous(mirrorMaker) { mirrorMaker = maker; }
+    ~MirrorMakerScope() { mirrorMaker = previous; }
+    MirrorMakerScope(const MirrorMakerScope&) = delete;
+    MirrorMakerScope& operator=(const MirrorMakerScope&) = delete;
+    MirrorMaker previous;
+};
+
 std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::shared_ptr<const GuestAllocations::Range>& range, std::vector<RefreshBlock>& blocks, bool heap, std::uint64_t begin = 0, std::uint64_t bytes = 0, bool joinedHeap = false, const Pieces& spans = {}) {
     auto selected = *range;
     if (bytes != 0) {
@@ -6792,6 +6807,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
     mirror->writable = range->HostWritable();
     mirror->heap = heap;
     mirror->joinedHeap = joinedHeap;
+    mirror->madeBy = static_cast<std::uint8_t>(mirrorMaker);
     mirror->spans = spans;
     mirror->range = range;
     GuestRuns backed;
@@ -7013,6 +7029,30 @@ constexpr std::array<const char*, static_cast<std::size_t>(MirrorReleaser::Count
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(MirrorReleaser::Count) * 2> heapReleasedBy{};
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(MirrorReleaser::Count) * 2> heapReleasedBytesBy{};
 
+// The same releases by the path that made the mirror, and how often one address is released again.
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(MirrorMaker::Count)> heapReleasedMadeBy{};
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(MirrorMaker::Count)> heapReleasedMadeByBytes{};
+struct ReleasedMirrorAddress {
+    std::uint64_t count = 0;
+    std::uint64_t bytes = 0;
+    std::uint8_t madeBy = 0;
+    bool joined = false;
+    bool sparse = false;
+};
+// Under Mirrors().mutex; cleared when it passes 65,536 addresses.
+std::unordered_map<std::uint64_t, ReleasedMirrorAddress> releasedMirrorAddresses;
+std::uint64_t releasedAgain = 0;
+
+void noteReleasedMirror(const ImageMirror& mirror) {
+    const auto maker = std::min<std::size_t>(mirror.madeBy, heapReleasedMadeBy.size() - 1);
+    heapReleasedMadeBy[maker].fetch_add(1, std::memory_order_relaxed);
+    heapReleasedMadeByBytes[maker].fetch_add(mirror.accounted, std::memory_order_relaxed);
+    if (releasedMirrorAddresses.size() > 65536) releasedMirrorAddresses.clear();
+    auto& seen = releasedMirrorAddresses[mirror.base];
+    if (seen.count != 0) ++releasedAgain;
+    seen = {seen.count + 1, mirror.bytes, mirror.madeBy, mirror.joinedHeap, mirror.sparse};
+}
+
 std::uint8_t releaserTag(MirrorReleaser path, bool made) {
     return static_cast<std::uint8_t>(static_cast<std::uint8_t>(path) * 2u + (made ? 1u : 0u));
 }
@@ -7052,6 +7092,7 @@ void releaseImportedMirrors(const Context& context, std::span<const std::pair<st
             else {
                 ++state.heapImported;
                 state.heapImportedBytes += mirror->accounted;
+                if (importHeatProfiled()) noteReleasedMirror(*mirror);
                 if (index < by.size() && by[index] < heapReleasedBy.size()) {
                     heapReleasedBy[by[index]].fetch_add(1, std::memory_order_relaxed);
                     heapReleasedBytesBy[by[index]].fetch_add(mirror->accounted, std::memory_order_relaxed);
@@ -7097,6 +7138,32 @@ void reportMirrors() {
             paths += text;
         }
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] heap mirrors released for imports, by the build's import path (cumulative): %s\n", paths.c_str());
+        std::string makers;
+        for (std::size_t maker = 0; maker < MirrorMakerNames.size(); ++maker) {
+            char text[128];
+            std::snprintf(text, sizeof(text), "%s%s %llu (%.1f MiB)", maker == 0 ? "" : ", ", MirrorMakerNames[maker], static_cast<unsigned long long>(heapReleasedMadeBy[maker].load(std::memory_order_relaxed)), static_cast<double>(heapReleasedMadeByBytes[maker].load(std::memory_order_relaxed)) / 1048576.0);
+            makers += text;
+        }
+        std::vector<std::pair<std::uint64_t, ReleasedMirrorAddress>> top;
+        std::size_t addresses = 0;
+        std::uint64_t again = 0;
+        {
+            std::lock_guard lock(state.mutex);
+            addresses = releasedMirrorAddresses.size();
+            again = releasedAgain;
+            for (const auto& [address, seen] : releasedMirrorAddresses) {
+                top.emplace_back(address, seen);
+                std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.count > b.second.count; });
+                if (top.size() > 6) top.pop_back();
+            }
+        }
+        std::string most;
+        for (const auto& [address, seen] : top) {
+            char text[192];
+            std::snprintf(text, sizeof(text), "%s0x%llx+0x%llx x%llu (%s%s)", most.empty() ? "" : ", ", static_cast<unsigned long long>(address), static_cast<unsigned long long>(seen.bytes), static_cast<unsigned long long>(seen.count), MirrorMakerNames[std::min<std::size_t>(seen.madeBy, MirrorMakerNames.size() - 1)], seen.joined ? ", joined" : seen.sparse ? ", sparse" : "");
+            most += text;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[buffers] heap mirrors released for imports, by the path that made them (cumulative): %s; %zu addresses, %llu releases at an address released before; most released: %s\n", makers.c_str(), addresses, static_cast<unsigned long long>(again), most.empty() ? "none" : most.c_str());
     }
     if (spaceRefreshMemo()) {
         std::string missed;
@@ -9439,6 +9506,7 @@ void GuestBufferMemory::AcquireRegistered() {
                         part.hostBacked = true;
                         part.direct = piece.entry;
                     } else {
+                        const MirrorMakerScope maker(MirrorMaker::BuildPiece);
                         part.mirror = acquireMirror(context, range, blocks, true, piece.begin, piece.end - piece.begin);
                         lap(timing.mirrorsUs, at);
                         Require(part.mirror != nullptr, "a partial heap import has no mirror for its remaining bytes");
@@ -9472,6 +9540,7 @@ void GuestBufferMemory::AcquireRegistered() {
                         region.mirror->compared = true;
                     }
                 } else {
+                    const MirrorMakerScope maker(MirrorMaker::BuildRange);
                     region.mirror = acquireMirror(context, range, blocks, range->releasable);
                     if (region.mirror == nullptr && comparable) {
                         region.mirror = acquireMirror(context, range, blocks, false);
@@ -9903,6 +9972,7 @@ bool GuestBufferMemory::bindSparseMirror(Region& region, const GuestAllocations:
     const auto rebuildsBefore = traceBig && joined ? MirrorCounters().rebuilds : 0;
     const auto began = std::chrono::steady_clock::now();
     try {
+        const MirrorMakerScope maker(joined ? MirrorMaker::SparseJoined : MirrorMaker::SparseOwner);
         mirror = acquireMirror(context, owner, blocks, true, 0, 0, joined, spans);
     } catch (const std::runtime_error& error) {
         static std::atomic<int> reported{0};

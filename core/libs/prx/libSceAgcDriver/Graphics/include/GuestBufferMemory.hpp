@@ -187,6 +187,7 @@ std::shared_ptr<HostImport> UnregisteredHostImport(const Context& context, std::
 void SetHostImportWindow(std::uint64_t bytes);
 void SetHostImportRangeWindow(std::uint64_t bytes);
 void SetHostImportBudget(std::uint64_t bytes);
+void ForceHostImportRoomFailure();
 void SetHostImportHotTier(std::uint64_t bytes);
 std::uint64_t HostImportBudgetFor(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t configured, std::uint64_t liveBytes, std::uint32_t reserveDivisor = 8);
 bool HostImportsInHeapUsage(VkDriverId driver);

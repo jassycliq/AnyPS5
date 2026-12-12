@@ -2968,7 +2968,7 @@ void importReportFloorTests(const Context& context, bool setBudget, VkResult fai
     ::operator delete(block, std::align_val_t{piece});
 }
 
-void importRoomFailureTests(const Context& context, bool killed) {
+void importRoomFailureTests(const Context& context, bool killed, bool forced) {
     constexpr std::size_t piece = 65536;
     constexpr std::size_t count = 8;
     constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
@@ -2997,15 +2997,22 @@ void importRoomFailureTests(const Context& context, bool killed) {
     std::size_t next = 0;
     const auto lookup = [&] { return HostImportFor(importing, reinterpret_cast<std::uintptr_t>(block + 2 * next++ * piece), 16) != nullptr; };
     for (int made = 0; made < 2; ++made) Require(lookup(), "the room failure test's import " + std::to_string(made + 1) + " was not made");
-    probe.failure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const auto calls = probe.calls.size();
+    if (forced) ForceHostImportRoomFailure();
+    else probe.failure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     Require(!lookup(), "an import with an injected out-of-memory failure was made");
+    if (forced) Require(probe.calls.size() == calls, "a forced room failure still called vkAllocateMemory");
     probe.failure = VK_SUCCESS;
     reportedHostHeapUsage = GiB - 100 * MiB;
     importing.physical = reinterpret_cast<VkPhysicalDevice>(physical += 0x10);
     const bool made = lookup();
-    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, previous);
     if (killed) Require(!made, "APS5_NO_IMPORT_ROOM_FAILURE did not hold an eighth of the host heap back after an import larger than its room failed");
     else Require(made, "an import larger than the host heap's room failed and later imports were held to an eighth of the heap below the report");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, !killed);
+    Require(lookup() == killed, "APS5_NO_IMPORT_ROOM_FAILURE switched after a room failure did not change the next import's budget");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, killed);
+    Require(lookup() == !killed, "APS5_NO_IMPORT_ROOM_FAILURE switched back after a room failure did not restore the next import's budget");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, previous);
     SetHostImportBudget(0);
     {
         GuestAllocations::Mutation mutation;
@@ -6444,8 +6451,10 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         importReportFloorTests(context, true, failure);
         importReportFloorTests(context, false, failure);
     }
-    importRoomFailureTests(context, false);
-    importRoomFailureTests(context, true);
+    for (const bool forced : {false, true}) {
+        importRoomFailureTests(context, false, forced);
+        importRoomFailureTests(context, true, forced);
+    }
     importReportRefusalMemoryTests(context, access);
     sparseImportedHeapTests(context, access, true);
     sparseImportedHeapTests(context, access, false);

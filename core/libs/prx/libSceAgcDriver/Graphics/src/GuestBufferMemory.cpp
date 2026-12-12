@@ -1031,6 +1031,18 @@ bool retireFreesAtOnce(bool hold) {
 
 std::atomic<std::uint64_t> retiredImports{0};
 
+// Import retirements by what retired them, for the [address] line (APS5_PROFILE_DRAW). Each one moves
+// RetiredImportSerial, which voids every cached resource template's epoch proof.
+enum class RetireCause : std::size_t { Budget, Replaced, Join, Registry, GuestChange, Label, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(RetireCause::Count)> RetireCauseNames{"budget", "replaced by a new import", "direct under a join", "registry change", "guest free or remap", "label room"};
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RetireCause::Count)> retiredByCause{};
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RetireCause::Count)> retiredBytesByCause{};
+
+void countRetire(RetireCause cause, const HostImport& entry) {
+    retiredByCause[static_cast<std::size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
+    retiredBytesByCause[static_cast<std::size_t>(cause)].fetch_add(entry.bytes, std::memory_order_relaxed);
+}
+
 void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, HostImport>::iterator it, const GuestAllocations::Lease& lease, bool hold = true) {
 #ifdef _WIN32
     auto* reading = forgetSettle(state, it->first);
@@ -2614,6 +2626,7 @@ std::uint64_t retireLeastRecent(const Context& context, HostImports& state, cons
         if (oldest == state.imports.end()) break;
         freed += oldest->second.pinnedBytes;
         noteRetiredUnwatched(unwatched, oldest->second, lease);
+        countRetire(RetireCause::Budget, oldest->second);
         retireImport(context.device, state, oldest, lease);
     }
     rewatchRetired(state, std::move(unwatched));
@@ -3133,6 +3146,7 @@ std::pair<std::uint64_t, std::uint64_t> retireDirectImportsUnderJoin(const Conte
             ++retired.first;
             retired.second += it->second.pinnedBytes;
             noteRetiredUnwatched(unwatched, it->second, lease);
+            countRetire(RetireCause::Join, it->second);
             retireImport(context.device, state, it, lease);
         }
         it = next;
@@ -3205,6 +3219,7 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
             break;
         }
         noteRetiredUnwatched(unwatched, oldest->second, lease);
+        countRetire(RetireCause::Label, oldest->second);
         retireImport(context.device, state, oldest, lease);
     }
     rewatchRetired(state, std::move(unwatched));
@@ -3587,6 +3602,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     for (auto it = first; it != state.imports.end() && it->first < base + bytes;) {
         const auto next = std::next(it);
         noteRetiredUnwatched(unwatched, it->second, lease);
+        countRetire(RetireCause::Replaced, it->second);
         retireImport(context.device, state, it, lease);
         it = next;
     }
@@ -3779,6 +3795,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         if (trace && leasedRangeOwner(lease, it->first, it->first + it->second.bytes) != nullptr) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx retired: the range was mapped again\n", static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.bytes));
         const auto next = std::next(it);
         noteRetiredUnwatched(unwatched, it->second, lease);
+        countRetire(RetireCause::Registry, it->second);
         retireImport(context.device, state, it, lease);
         return next;
     };
@@ -6988,7 +7005,19 @@ void sweepMirrors(std::uint64_t neededBytes, std::uint64_t protectAddress) {
     state.pinnedVersion = state.version;
 }
 
-void releaseImportedMirrors(const Context& context, std::span<const std::pair<std::uint64_t, std::uint64_t>> imported) {
+// Heap mirrors released for imports, by the build path whose import covered them (pieces of a range,
+// the range's own import, or the import made by evicting idle imports past APS5_ADDRESS_COPY_MAX_MIB)
+// and by whether that build made the import or found it held. Index: path * 2 + made.
+enum class MirrorReleaser : std::uint8_t { Pieces, Build, BuildEvicting, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(MirrorReleaser::Count)> MirrorReleaserNames{"pieces", "range import", "import by evicting idle imports"};
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(MirrorReleaser::Count) * 2> heapReleasedBy{};
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(MirrorReleaser::Count) * 2> heapReleasedBytesBy{};
+
+std::uint8_t releaserTag(MirrorReleaser path, bool made) {
+    return static_cast<std::uint8_t>(static_cast<std::uint8_t>(path) * 2u + (made ? 1u : 0u));
+}
+
+void releaseImportedMirrors(const Context& context, std::span<const std::pair<std::uint64_t, std::uint64_t>> imported, std::span<const std::uint8_t> by = {}) {
     if (imported.empty()) return;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> coverage(imported.begin(), imported.end());
     std::sort(coverage.begin(), coverage.end());
@@ -7002,7 +7031,8 @@ void releaseImportedMirrors(const Context& context, std::span<const std::pair<st
     auto& state = Mirrors();
     std::lock_guard lock(state.mutex);
     if (state.device != context.device || state.entries.empty()) return;
-    for (const auto& [begin, end] : imported) {
+    for (std::size_t index = 0; index < imported.size(); ++index) {
+        const auto [begin, end] = imported[index];
         auto it = state.entries.upper_bound(begin);
         if (it != state.entries.begin()) --it;
         while (it != state.entries.end() && it->first < end) {
@@ -7022,6 +7052,10 @@ void releaseImportedMirrors(const Context& context, std::span<const std::pair<st
             else {
                 ++state.heapImported;
                 state.heapImportedBytes += mirror->accounted;
+                if (index < by.size() && by[index] < heapReleasedBy.size()) {
+                    heapReleasedBy[by[index]].fetch_add(1, std::memory_order_relaxed);
+                    heapReleasedBytesBy[by[index]].fetch_add(mirror->accounted, std::memory_order_relaxed);
+                }
             }
             unlistMirror(state, *mirror);
             released.push_back(std::move(it->second));
@@ -7055,6 +7089,15 @@ void reportMirrors() {
     }
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] image mirrors: %zu ranges (%.1f MiB, %zu writable, %zu heap %.1f MiB), %llu address-based builds served, %llu descriptor sub-ranges bound, %llu sparse heaps bound, %llu rebuilds, %llu refreshes: %llu blocks compared, %llu copied, %llu refresh syncs (unchanged heap runs refreshed without one %llu; kept for an open-batch mirror span %llu, other pending writes %llu, no recorded write %llu, changed or unwatched %llu); heap refills %llu, unwatched heaps %llu (compared instead: %llu new, %llu reused), %llu heap mirrors evicted for budget, %llu heap mirrors released for imports (%.1f MiB)\n", count, bytes / 1048576.0, writable, heaps, heapBytes / 1048576.0, static_cast<unsigned long long>(state.builds), static_cast<unsigned long long>(state.subranges), static_cast<unsigned long long>(state.sparseBinds), static_cast<unsigned long long>(state.rebuilds), static_cast<unsigned long long>(state.refreshes), static_cast<unsigned long long>(state.blocksCompared), static_cast<unsigned long long>(state.blocksCopied), static_cast<unsigned long long>(state.syncs), static_cast<unsigned long long>(state.cleanSkips), static_cast<unsigned long long>(state.cleanOpen), static_cast<unsigned long long>(state.cleanOther), static_cast<unsigned long long>(state.cleanNone), static_cast<unsigned long long>(state.cleanDirty), static_cast<unsigned long long>(state.heapRefills), static_cast<unsigned long long>(state.heapUnwatched), static_cast<unsigned long long>(state.comparedHeaps), static_cast<unsigned long long>(state.comparedHeapReuses), static_cast<unsigned long long>(state.evictions), static_cast<unsigned long long>(state.heapImported), state.heapImportedBytes / 1048576.0);
     if (state.comparedReleased != 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] compared heaps: %llu released for imports\n", static_cast<unsigned long long>(state.comparedReleased));
+    if (state.heapImported != 0) {
+        std::string paths;
+        for (std::size_t path = 0; path < MirrorReleaserNames.size(); ++path) {
+            char text[160];
+            std::snprintf(text, sizeof(text), "%s%s: made %llu (%.1f MiB), held %llu (%.1f MiB)", path == 0 ? "" : "; ", MirrorReleaserNames[path], static_cast<unsigned long long>(heapReleasedBy[path * 2 + 1].load(std::memory_order_relaxed)), static_cast<double>(heapReleasedBytesBy[path * 2 + 1].load(std::memory_order_relaxed)) / 1048576.0, static_cast<unsigned long long>(heapReleasedBy[path * 2].load(std::memory_order_relaxed)), static_cast<double>(heapReleasedBytesBy[path * 2].load(std::memory_order_relaxed)) / 1048576.0);
+            paths += text;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[buffers] heap mirrors released for imports, by the build's import path (cumulative): %s\n", paths.c_str());
+    }
     if (spaceRefreshMemo()) {
         std::string missed;
         for (std::size_t reason = 0; reason < static_cast<std::size_t>(SpaceMemoMiss::Count); ++reason) {
@@ -7172,6 +7215,7 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
                     break;
                 }
                 const auto next = std::next(it);
+                countRetire(RetireCause::GuestChange, it->second);
                 retireImport(imports.device, imports, it, lease, false);
                 it = next;
                 retired = true;
@@ -8970,6 +9014,23 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     const auto space = AddressSpaceCounters();
     const auto& spaceSeen = totals.spaceSeen;
     AgcDriver::ProfilePrint_nid_no_patch("[address] %llu address-based builds (10 s), us per build: lease %.0f, imports pass %.0f, mirror prepare %.0f, compare %.0f (%.0f blocks, %.1f copied), snapshots %.0f; space hits %llu (patched after an import change %llu) / rebuilds: generation %llu, epoch %llu, growth %llu (after a release that made room for a refused run %llu, releases that left none %llu), device %llu, waiter drop %llu, first %llu; unpublished %llu, dissolved: overlap %llu (half-over V# %llu, write over a read %llu, half-over snapshot %llu), imports %llu%s; heap mirror retries %llu (imported %llu, owed %llu, %llu reuses sent to a build); [bda-table] hits %llu / misses %llu (space tables %llu), first entry: expired %llu, hash differs low %llu / heap %llu, same hash %llu, none held %llu\n", static_cast<unsigned long long>(totals.builds), per(totals.sums.leaseUs), per(totals.sums.importsUs), per(totals.sums.mirrorsUs), per(totals.sums.compareUs), per(static_cast<double>(totals.sums.blocksCompared)), per(static_cast<double>(totals.sums.blocksCopied)), per(totals.snapshotsUs), delta(space.hits, spaceSeen.hits), delta(space.patchedEpoch, spaceSeen.patchedEpoch), delta(space.rebuiltGeneration, spaceSeen.rebuiltGeneration), delta(space.rebuiltEpoch, spaceSeen.rebuiltEpoch), delta(space.rebuiltGrowth, spaceSeen.rebuiltGrowth), delta(space.rebuiltGrowthRelease, spaceSeen.rebuiltGrowthRelease), delta(space.releasesWithoutRoom, spaceSeen.releasesWithoutRoom), delta(space.rebuiltDevice, spaceSeen.rebuiltDevice), delta(space.rebuiltWaiterDrop, spaceSeen.rebuiltWaiterDrop), delta(space.rebuiltFirst, spaceSeen.rebuiltFirst), delta(space.unpublished, spaceSeen.unpublished), delta(space.dissolvedOverlap, spaceSeen.dissolvedOverlap), delta(space.dissolvedPartialView, spaceSeen.dissolvedPartialView), delta(space.dissolvedWriteOverRead, spaceSeen.dissolvedWriteOverRead), delta(space.dissolvedPartialSnapshot, spaceSeen.dissolvedPartialSnapshot), delta(space.dissolvedImports, spaceSeen.dissolvedImports), space.enabled ? "" : " (cache off)", delta(space.heapRetries, spaceSeen.heapRetries), delta(space.heapRetryImports, spaceSeen.heapRetryImports), delta(space.heapRetryOwed, spaceSeen.heapRetryOwed), delta(space.heapRetryRetakes, spaceSeen.heapRetryRetakes), delta(table.hits, seen.hits), delta(table.misses, seen.misses), delta(table.spaceTables, seen.spaceTables), delta(table.firstExpired, seen.firstExpired), delta(table.firstDiffersLow, seen.firstDiffersLow), delta(table.firstDiffersHeap, seen.firstDiffersHeap), delta(table.firstSameHash, seen.firstSameHash), delta(table.firstEmpty, seen.firstEmpty));
+    {
+        static std::array<std::uint64_t, static_cast<std::size_t>(RetireCause::Count)> countSeen{};
+        static std::array<std::uint64_t, static_cast<std::size_t>(RetireCause::Count)> bytesSeen{};
+        std::string causes;
+        std::uint64_t retired = 0;
+        for (std::size_t cause = 0; cause < countSeen.size(); ++cause) {
+            const auto count = retiredByCause[cause].load(std::memory_order_relaxed);
+            const auto bytes = retiredBytesByCause[cause].load(std::memory_order_relaxed);
+            char text[96];
+            std::snprintf(text, sizeof(text), "%s%s %llu (%.1f MiB)", cause == 0 ? "" : ", ", RetireCauseNames[cause], delta(count, countSeen[cause]), static_cast<double>(bytes - bytesSeen[cause]) / 1048576.0);
+            causes += text;
+            retired += count - countSeen[cause];
+            countSeen[cause] = count;
+            bytesSeen[cause] = bytes;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[address] import retirements (10 s): %llu; %s\n", static_cast<unsigned long long>(retired), causes.c_str());
+    }
     static StorageTexture::MirrorPublishCounts publishSeen{};
     const auto publish = StorageTexture::MirrorPublishTotals();
     std::string fallbackReasons;
@@ -9320,6 +9381,7 @@ void GuestBufferMemory::AcquireRegistered() {
         const auto cap = copyOverride != 0 ? copyOverride : copyLimit;
         std::vector<AddressCopy> copies;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> imported;
+        std::vector<std::uint8_t> importedBy;
         const HostImport* covering = nullptr;
         std::uint64_t coveredBegin = 0;
         std::uint64_t coveredEnd = 0;
@@ -9330,6 +9392,7 @@ void GuestBufferMemory::AcquireRegistered() {
             Region region{range->address, range->address + range->bytes, range->HostWritable(), {}, nullptr};
             const HostImport* entry = nullptr;
             bool overBudget = false;
+            bool made = false;
             std::vector<ImportPiece> pieces;
             const auto limit = importMaxBytes.load(std::memory_order_relaxed);
             if (importable && covering != nullptr && range->address >= coveredBegin && range->address + range->bytes <= coveredEnd) {
@@ -9337,12 +9400,16 @@ void GuestBufferMemory::AcquireRegistered() {
             } else if (importable && limit != 0 && range->bytes > limit) {
                 auto& state = Imports();
                 std::lock_guard lock(state.mutex);
+                const auto inserted = state.inserted;
                 pieces = importPieces(context, state, *range, lease);
+                made = state.inserted != inserted;
             } else if (importable) {
                 auto& state = Imports();
                 std::lock_guard lock(state.mutex);
                 const auto refusals = state.budgetRefusals;
+                const auto inserted = state.inserted;
                 entry = importAllocation(context, state, range->address, lease, ImportRequester::Build, 0, false);
+                made = state.inserted != inserted;
                 overBudget = state.budgetRefusals != refusals;
                 covering = entry;
                 if (entry != nullptr) {
@@ -9353,13 +9420,19 @@ void GuestBufferMemory::AcquireRegistered() {
             if (importable && mirrorsEnabled() && entry == nullptr && pieces.empty()) {
                 auto& state = Imports();
                 std::lock_guard lock(state.mutex);
+                const auto inserted = state.inserted;
                 pieces = budgetedImportPieces(context, state, *range, lease);
+                made = state.inserted != inserted;
             }
             lap(timing.importsUs, at);
             if (!pieces.empty()) {
                 const auto firstImported = imported.size();
-                for (const auto& piece : pieces) if (piece.entry != nullptr) imported.emplace_back(piece.begin, piece.end);
-                releaseImportedMirrors(context, std::span(imported).subspan(firstImported));
+                for (const auto& piece : pieces) {
+                    if (piece.entry == nullptr) continue;
+                    imported.emplace_back(piece.begin, piece.end);
+                    importedBy.push_back(releaserTag(MirrorReleaser::Pieces, made));
+                }
+                releaseImportedMirrors(context, std::span(imported).subspan(firstImported), std::span(importedBy).subspan(firstImported));
                 for (const auto& piece : pieces) {
                     Region part{piece.begin, piece.end, range->HostWritable(), {}, nullptr};
                     if (piece.entry != nullptr) {
@@ -9385,6 +9458,7 @@ void GuestBufferMemory::AcquireRegistered() {
                 region.direct = entry;
                 regions.push_back(std::move(region));
                 imported.emplace_back(range->address, range->address + range->bytes);
+                importedBy.push_back(releaserTag(MirrorReleaser::Build, made));
                 continue;
             }
             if (mirrorsEnabled() && !WasEvicted(range->address)) {
@@ -9432,7 +9506,9 @@ void GuestBufferMemory::AcquireRegistered() {
                 std::lock_guard lock(state.mutex);
                 {
                     const MirrorsYield yield(state, state.buildFloor);
+                    const auto inserted = state.inserted;
                     entry = importAllocation(context, state, range->address, lease, ImportRequester::Build, 0, true);
+                    made = state.inserted != inserted;
                 }
                 if (entry != nullptr) {
                     covering = entry;
@@ -9451,13 +9527,14 @@ void GuestBufferMemory::AcquireRegistered() {
                 region.direct = entry;
                 regions.push_back(std::move(region));
                 imported.emplace_back(range->address, range->address + range->bytes);
+                importedBy.push_back(releaserTag(MirrorReleaser::BuildEvicting, made));
                 continue;
             }
             copiedBytes += committed;
             const char* reason = !mirrorsEnabled() ? "mirrors disabled by APS5_NO_LEASE_MIRROR" : copied.sparse ? "unreadable pages" : !range->releasable ? "image mirror refused" : nullptr;
             copies.push_back({copied.begin, copied.end, committed, reason, reason == nullptr, overBudget});
         }
-        releaseImportedMirrors(context, imported);
+        releaseImportedMirrors(context, imported, importedBy);
         for (const auto& region : regions) {
             if (region.mirror != nullptr && region.mirror->heap && !region.mirror->sparse) heaps.push_back(region.mirror.get());
         }

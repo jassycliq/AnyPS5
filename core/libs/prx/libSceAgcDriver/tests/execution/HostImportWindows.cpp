@@ -310,9 +310,12 @@ Outcome JoinRetiresResidentDirectImports() {
         Require(device != nullptr, "resident join test lost its Vulkan device");
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         Graphics::SetHostImportRangeWindow(WindowBytes);
-        for (const bool retires : {false, true}) {
+        enum class Mode { Refuses, RetiresWaits, RetiresReleases };
+        for (const auto mode : {Mode::Refuses, Mode::RetiresWaits, Mode::RetiresReleases}) {
+            const bool retires = mode != Mode::Refuses;
             Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinRetiresDirectImports, !retires);
-            const std::string what = retires ? "joins retiring direct imports" : "with APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS";
+            Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinReleasesRetiredImports, mode == Mode::RetiresWaits);
+            const std::string what = mode == Mode::Refuses ? "with APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS" : mode == Mode::RetiresWaits ? "joins retiring direct imports with APS5_NO_JOIN_RELEASES_RETIRED_IMPORTS" : "joins retiring direct imports";
             const Graphics::HostImport* joined = nullptr;
             {
                 std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
@@ -326,6 +329,12 @@ Outcome JoinRetiresResidentDirectImports() {
                     Require(Graphics::ExistingHostImportFor(context, address(0), ProbeBytes) == nullptr, what + ": the refused join did not retire the direct import over its resident run");
                     Require(Graphics::HostImportFor(context, address(0), ProbeBytes, Graphics::ImportRequester::Build) == nullptr, what + ": a direct import was made again over the resident run the join waits for");
                 }
+            }
+            if (retires && joined == nullptr) {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                joined = Graphics::HostImportJoinedFor(context, address(0), 2 * piece);
+                if (mode == Mode::RetiresReleases) Require(joined != nullptr, what + ": the join was not made in the first lookup of a later GPU hold, with the batch that keeps the retired import still open");
+                else Require(joined == nullptr, what + ": the join was made although nothing submitted the batch that keeps the retired import");
             }
             // The retired import's memory is released once the batch that keeps it completes.
             for (unsigned int round = 0; retires && joined == nullptr && round < 3; ++round) {
@@ -342,6 +351,7 @@ Outcome JoinRetiresResidentDirectImports() {
             Graphics::ClearHostImports(device->Device());
         }
         Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinRetiresDirectImports, false);
+        Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinReleasesRetiredImports, false);
     }
     GuestAllocations::Mutation().Remove(at(0));
     GuestAllocations::Mutation().Remove(at(1));

@@ -565,6 +565,7 @@ public:
     // Reaps that retired at least one batch so far (the [recorder] line's 'with work' count).
     static std::uint64_t ReapsWithWork();
     static std::size_t ThreadDeferredBatches();
+    static void DestroyThreadDeferred();
     static std::uint64_t DeferredReleasesPending();
 
     // A store of `bytes` into a host import (a label, or a COPY_DATA/DMA_DATA/DUMP_CONST_RAM store

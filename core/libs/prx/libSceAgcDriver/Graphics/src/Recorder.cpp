@@ -2373,6 +2373,10 @@ std::size_t Recorder::ThreadDeferredBatches() {
     return DeferredBatches().size();
 }
 
+void Recorder::DestroyThreadDeferred() {
+    DestroyDeferred(TakeDeferred(), false);
+}
+
 std::uint64_t Recorder::DeferredReleasesPending() {
     return deferredPending.load(std::memory_order_acquire);
 }

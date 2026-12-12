@@ -614,6 +614,7 @@ struct HostImports {
         std::uint64_t attempts = 0;
         std::uint64_t retired = 0;
         std::uint64_t retiredBytes = 0;
+        std::uint64_t drainedHold = 0;
         bool waitingNow = false;
     };
     std::map<std::uint64_t, WaitingJoin> waitingJoins;
@@ -3197,6 +3198,61 @@ void noteWaitingJoinHolders(const HostImports& state, std::uint64_t base, std::u
         entries += text;
     }
     std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) waits, attempt %llu, %llu flips after the first: %zu retired direct imports over its resident pages not released (recorder open %llu, submitted %llu, finished %llu, completed through %llu; deferred batches: %zu on this thread, %llu pending in all):%s%s\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(waiting.attempts), static_cast<unsigned long long>(state.framesEnded - waiting.frame), count, static_cast<unsigned long long>(recorder != nullptr ? recorder->OpenSerial() : 0), static_cast<unsigned long long>(recorder != nullptr ? recorder->SubmittedSerial() : 0), static_cast<unsigned long long>(recorder != nullptr ? recorder->FinishedSerial() : 0), static_cast<unsigned long long>(recorder != nullptr ? recorder->CompletedThrough() : 0), Recorder::ThreadDeferredBatches(), static_cast<unsigned long long>(Recorder::DeferredReleasesPending()), entries.c_str(), count > 4 ? " (first 4)" : "");
+}
+
+std::atomic<std::uint64_t> joinDrains{0};
+
+bool joinReleasesRetiredImports() {
+    return joinRetiresDirectImports() && !RuntimeSwitches::Set(RuntimeSwitch::NoJoinReleasesRetiredImports);
+}
+
+void releaseRetiredForWaitingJoins() {
+    if (!joinReleasesRetiredImports() || Recorder::InCompletion() || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr) return;
+    auto& state = Imports();
+    const auto hold = GuestMemory::GpuHoldSerial();
+    std::uint64_t joinBase = 0;
+    std::uint64_t joinBytes = 0;
+    std::uint64_t attempts = 0;
+    std::size_t held = 0;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.waitingJoins.empty()) return;
+        forgetReleasedDirectImports(state);
+        for (auto& [base, waiting] : state.waitingJoins) {
+            if (waiting.drainedHold == hold) continue;
+            std::size_t blocking = 0;
+            bool keptHere = false;
+            for (const auto& entry : state.retiredDirect) {
+                if (!residentInside(base, base + waiting.bytes, entry.base, entry.bytes)) continue;
+                ++blocking;
+                keptHere = keptHere || entry.hold == hold || entry.settle;
+            }
+            if (blocking == 0 || keptHere) continue;
+            waiting.drainedHold = hold;
+            joinBase = base;
+            joinBytes = waiting.bytes;
+            attempts = waiting.attempts;
+            held = blocking;
+            break;
+        }
+    }
+    if (held == 0) return;
+    const auto started = std::chrono::steady_clock::now();
+    const auto batches = recorder->InFlightBatches() + (recorder->Recording() ? 1u : 0u);
+    Recorder::CountSync(4);
+    recorder->Sync();
+    Recorder::DestroyThreadDeferred();
+    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    std::size_t left = 0;
+    {
+        std::lock_guard lock(state.mutex);
+        forgetReleasedDirectImports(state);
+        left = static_cast<std::size_t>(std::count_if(state.retiredDirect.begin(), state.retiredDirect.end(), [&](const auto& entry) { return residentInside(joinBase, joinBase + joinBytes, entry.base, entry.bytes); }));
+    }
+    const auto count = joinDrains.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((count & (count - 1)) == 0 || left != 0) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) drained the recorder (%zu batches, %.1f ms) in a later GPU hold than the one that retired its %zu direct imports and freed them here: %zu still alive (after attempt %llu, #%llu)\n", static_cast<unsigned long long>(joinBase), static_cast<unsigned long long>(joinBytes), static_cast<unsigned long long>(joinBytes >> 20u), batches, ms, held, left, static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(count));
 }
 #endif
 
@@ -8318,6 +8374,9 @@ bool HostImportUsesDmaBuf(const Context& context, std::uint64_t address, std::si
 const HostImport* HostImportJoinedFor(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return nullptr;
     ensurePinWaiter();
+#ifdef _WIN32
+    releaseRetiredForWaitingJoins();
+#endif
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
 #ifdef _WIN32
@@ -11468,6 +11527,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     bool importsRefreshed = false;
     if (context.hostImportAlignment != 0) joinOverReadTraps(importRanges);
     if (context.hostImportAlignment != 0) {
+#ifdef _WIN32
+        releaseRetiredForWaitingJoins();
+#endif
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
         if (importsStale(context, state)) {

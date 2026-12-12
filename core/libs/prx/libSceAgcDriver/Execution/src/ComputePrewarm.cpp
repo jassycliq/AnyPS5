@@ -76,9 +76,42 @@ bool otherVersionFolders(const std::filesystem::path& root, std::uint64_t versio
     return false;
 }
 
-std::uint64_t interfaceHash(std::span<const std::uint64_t> words) {
+std::optional<std::uint64_t> contextHashOfComputeWords(std::span<const std::uint64_t> words) {
+    using Key = ShaderRecompiler::RecompileCacheKey;
+    if (words.size() < 4u || words[1] != static_cast<std::uint64_t>(ShaderRecompiler::ShaderStage::Compute)) return std::nullopt;
+    std::size_t position = 4u;
+    if (position < words.size() && words[position] == Key::NanMarker) ++position;
+    if (position < words.size() && words[position] == Key::LoopGuardMarker) position += 2u;
+    const auto start = position;
+    bool ok = position <= words.size();
+    const auto skip = [&](std::uint64_t count) {
+        if (!ok || count > words.size() - position) ok = false;
+        else position += static_cast<std::size_t>(count);
+    };
+    const auto take = [&]() -> std::uint64_t {
+        if (!ok || position >= words.size()) {
+            ok = false;
+            return 0;
+        }
+        return words[position++];
+    };
+    skip(3u);
+    const auto compute = take();
+    if (compute > 1u) return std::nullopt;
+    if (compute == 1u) skip(13u);
+    if (take() != 0u || take() != 0u) return std::nullopt;
+    const auto floatMode = take();
+    if (floatMode > 1u) return std::nullopt;
+    if (floatMode == 1u) skip(4u);
+    skip(2u);
+    skip(take());
+    skip(take());
+    if (!ok) return std::nullopt;
     std::uint64_t hash = 0xcbf29ce484222325ull;
-    for (const auto word : words) hash = (hash ^ word) * 0x100000001b3ull;
+    const auto mix = [&](std::uint64_t word) { hash = (hash ^ word) * 0x100000001b3ull; };
+    mix(words[0]);
+    mix(words[1]);
+    for (std::size_t index = start; index < position; ++index) mix(words[index]);
     return hash;
 }
 
@@ -848,23 +881,23 @@ PrewarmGate gateFor(Mode mode) {
 }
 
 ProgramKey KeyOf(const ShaderRecompiler::RecompileRequest& request) {
-    std::vector<std::uint64_t> words;
-    ShaderRecompiler::RecompileCacheKey::BuildInterface(request, words);
     ProgramKey key;
     key.codeHash = ShaderRecompiler::RecompileCacheKey::HashCode(request.shader.code);
     key.codeWords = static_cast<std::uint32_t>(request.shader.code.size());
     key.stage = static_cast<std::uint32_t>(request.shader.stage);
-    key.interfaceHash = interfaceHash(std::span<const std::uint64_t>(words).subspan(std::min<std::size_t>(2u, words.size())));
+    key.interfaceHash = ShaderRecompiler::RecompileCacheKey::ContextHash(request);
     return key;
 }
 
 std::optional<ProgramKey> KeyOfWords(std::span<const std::uint64_t> requestWords) {
     if (requestWords.size() < 4u || requestWords[2] > 0xffffffffull || requestWords[1] > 0xffffffffull) return std::nullopt;
+    const auto context = contextHashOfComputeWords(requestWords);
+    if (!context.has_value()) return std::nullopt;
     ProgramKey key;
     key.stage = static_cast<std::uint32_t>(requestWords[1]);
     key.codeWords = static_cast<std::uint32_t>(requestWords[2]);
     key.codeHash = requestWords[3];
-    key.interfaceHash = interfaceHash(requestWords.subspan(4u));
+    key.interfaceHash = *context;
     return key;
 }
 

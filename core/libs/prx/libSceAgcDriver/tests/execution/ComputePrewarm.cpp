@@ -12,6 +12,7 @@
 #include "../ForeignCacheEntryFixture.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "CacheKey.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
@@ -741,9 +742,16 @@ void PrecompileTest() {
     std::puts("compute prewarm precompile: a recorded program and pipeline are built into the pipeline cache without a dispatch, by the one worker the memory gate always admits");
 }
 
-// A merge that adds a field to the compute target's part of the program key renumbers every
-// program an earlier build recorded. The precompile gives those records this build's key when
-// the code still keys the same, and leaves a record whose code keys differently as it is.
+Manifest::ProgramKey KeyWithTarget(const ShaderRecompiler::RecompileRequest& request) {
+    std::vector<std::uint64_t> words;
+    ShaderRecompiler::RecompileCacheKey::BuildInterface(request, words);
+    auto key = AgcDriver::ComputePrewarm::KeyOf(request);
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (std::size_t index = 2; index < words.size(); ++index) hash = (hash ^ words[index]) * 0x100000001b3ull;
+    key.interfaceHash = hash;
+    return key;
+}
+
 void PrecompileRekeyTest() {
     Block compute(BlockBytes);
     AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::Precompile{});
@@ -752,9 +760,9 @@ void PrecompileRekeyTest() {
     const auto earlier = ShaderRecompiler::ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
     auto keyedBefore = program.request;
     keyedBefore.target.splitWaveGroups = !keyedBefore.target.splitWaveGroups;
-    const auto before = AgcDriver::ComputePrewarm::KeyOf(keyedBefore);
+    const auto before = KeyWithTarget(keyedBefore);
     const auto now = AgcDriver::ComputePrewarm::KeyOf(program.request);
-    Require(before != now && before.codeHash == now.codeHash && before.codeWords == now.codeWords && before.stage == now.stage, "toggling the target's wave group split did not change only the interface part of the program key");
+    Require(before != now && before.codeHash == now.codeHash && before.codeWords == now.codeWords && before.stage == now.stage, "the key of an earlier build did not differ only in the interface part of the program key");
     Manifest::ProgramRecord request;
     request.sourceVersion = earlier;
     request.key = before;
@@ -780,6 +788,51 @@ void PrecompileRekeyTest() {
     Require(std::ranges::count_if(contents.programs, [&](const Manifest::ProgramRecord& record) { return record.sourceVersion == earlier && record.key == now && record.request == request.request; }) == 1, "the re-keyed program record lost its request or version");
     Require(std::ranges::count_if(contents.programs, [&](const Manifest::ProgramRecord& record) { return record.key == otherCode.key; }) == 1 && std::ranges::count_if(contents.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == otherCode.key; }) == 1, "the record of other code was changed");
     std::puts("compute prewarm precompile re-key: a program recorded under an earlier key of the same code is re-keyed with its pipeline, prepared and built; a record of other code is left as it was");
+}
+
+void PrecompileTargetFieldTest() {
+    Block compute(BlockBytes);
+    AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::Precompile{});
+    ComputeProgram program(device, compute);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    const auto now = AgcDriver::ComputePrewarm::KeyOf(program.request);
+    auto otherTarget = program.request;
+    otherTarget.target.splitWaveGroups = !otherTarget.target.splitWaveGroups;
+    otherTarget.target.windowSelects = !otherTarget.target.windowSelects;
+    otherTarget.target.maxImageArrayLayers += 1u;
+    Require(AgcDriver::ComputePrewarm::KeyOf(otherTarget) == now, "a change to the compute target's fields changed the program key");
+    auto otherWave = program.request;
+    otherWave.context.waveSize = 64u;
+    Require(AgcDriver::ComputePrewarm::KeyOf(otherWave) != now, "a change to the program's wave size did not change the program key");
+    const std::array<std::uint32_t, 2> fallbacks{0x40u, 0x80u};
+    const std::array<std::uint32_t, 3> splitState{1u, 2u, 3u};
+    auto withContext = program.request;
+    withContext.context.linkedCallFallbacks = fallbacks;
+    withContext.context.splitState = splitState;
+    withContext.context.floatMode = ShaderRecompiler::ShaderFloatMode{0xc0u, true, false, false};
+    Require(AgcDriver::ComputePrewarm::KeyOf(withContext) != now, "fallbacks, split state and a float mode did not change the program key");
+    std::vector<std::uint64_t> words;
+    for (const auto* request : {&program.request, &otherTarget, &otherWave, &withContext}) {
+        ShaderRecompiler::RecompileCacheKey::Build(*request, words);
+        auto expected = AgcDriver::ComputePrewarm::KeyOf(*request);
+        Require(AgcDriver::ComputePrewarm::KeyOfWords(words) == std::optional(expected), "the program key read from a variant key's words differs from the program key of its request");
+    }
+    const auto earlier = ShaderRecompiler::ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+    Manifest::ProgramRecord request;
+    request.sourceVersion = earlier;
+    request.key = AgcDriver::ComputePrewarm::KeyOf(otherTarget);
+    request.waveSize = program.request.context.waveSize;
+    request.flags = Manifest::ProgramHasRequest;
+    request.request = ShaderRecompiler::RequestSerializer{}.Serialize(program.request);
+    auto pipeline = PipelineRecordOf(program, atUse, earlier);
+    pipeline.key = request.key;
+    const std::vector<Manifest::Record> records{Manifest::Encode(Manifest::VersionRecord{earlier, Manifest::OriginRecorded, 0}), Manifest::Encode(request), Manifest::Encode(pipeline)};
+    Require(Manifest::Append(Manifest::DefaultPath(), records), "the manifest could not be written");
+    const auto summary = AgcDriver::ComputePrewarm::Precompile(device, {2u, std::numeric_limits<std::uint64_t>::max() >> 21u, false});
+    Require(summary.programsKeyedElsewhere == 0u && summary.programsRekeyed == 0u && summary.pipelinesRekeyed == 0u, "a program recorded under another compute target was keyed another way: " + std::to_string(summary.programsKeyedElsewhere) + " keyed elsewhere, " + std::to_string(summary.programsRekeyed) + " re-keyed");
+    Require(summary.programsPrepared == 1u && summary.programsOtherTarget == 0u && summary.programsFailed == 0u, "the program recorded under another compute target was not prepared");
+    Require(summary.counters.built == 1u && summary.counters.failed == 0u, "the pipeline recorded under another compute target was not built");
+    std::puts("compute prewarm precompile target field: a program and pipeline recorded under a compute target with other field values keep their key and are prepared and built without a re-key");
 }
 
 ShaderRecompiler::RecompileResult WithExtraConstant(const ShaderRecompiler::RecompileResult& atUse, std::uint32_t value) {
@@ -1005,6 +1058,7 @@ int main(int argc, char** argv) {
         else if (mode == "--precompile-until-present") PrecompileUntilPresentTest();
         else if (mode == "--precompile-order") PrecompileOrderTest();
         else if (mode == "--precompile-rekey") PrecompileRekeyTest();
+        else if (mode == "--precompile-target-field") PrecompileTargetFieldTest();
         else if (mode == "--busy-process") BusyProcessTest(directory);
         else if (mode == "--precompile-busy") PrecompileBusyTest();
         else if (mode == "--replacement") ReplacementTest();

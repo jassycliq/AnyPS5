@@ -2369,6 +2369,14 @@ std::uint64_t Recorder::ReapsWithWork() {
     return holdCounters.reapsWithWork;
 }
 
+std::size_t Recorder::ThreadDeferredBatches() {
+    return DeferredBatches().size();
+}
+
+std::uint64_t Recorder::DeferredReleasesPending() {
+    return deferredPending.load(std::memory_order_acquire);
+}
+
 VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAccess) {
     ensureOpen();
     flushDeferredDispatch();

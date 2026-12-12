@@ -587,6 +587,13 @@ struct RetiredDirectImport {
     std::uint64_t base;
     std::uint64_t bytes;
     std::shared_ptr<const std::atomic<bool>> released;
+    std::weak_ptr<RetiredImport> holder;
+    std::chrono::steady_clock::time_point retiredAt{};
+    std::uint64_t frame = 0;
+    std::uint64_t keptIn = 0;
+    std::uint64_t hold = 0;
+    std::size_t cause = 0;
+    bool settle = false;
 };
 #endif
 
@@ -900,12 +907,13 @@ void forgetReleasedDirectImports(HostImports& state) {
     std::erase_if(state.retiredDirect, [](const auto& entry) { return entry.released->load(std::memory_order_acquire); });
 }
 
-void rememberRetiredDirectImport(HostImports& state, RetiredImport& holder) {
-    const auto& entry = holder.node.mapped();
+void rememberRetiredDirectImport(HostImports& state, const std::shared_ptr<RetiredImport>& holder, std::size_t cause, bool settle) {
+    const auto& entry = holder->node.mapped();
     if (entry.alias != nullptr) return;
     forgetReleasedDirectImports(state);
-    holder.released = std::make_shared<std::atomic<bool>>(false);
-    state.retiredDirect.push_back({entry.memoryBase, entry.pinnedBytes, holder.released});
+    holder->released = std::make_shared<std::atomic<bool>>(false);
+    const auto* recorder = Recorder::Active();
+    state.retiredDirect.push_back({entry.memoryBase, entry.pinnedBytes, holder->released, holder, std::chrono::steady_clock::now(), state.framesEnded, recorder != nullptr ? recorder->OpenSerial() : 0, GuestMemory::GpuHoldSerial(), cause, settle});
 }
 
 bool aliasOverlapsDirectImport(HostImports& state, std::uint64_t base, std::uint64_t bytes) {
@@ -1039,8 +1047,10 @@ enum class RetireCause : std::size_t { Budget, Replaced, Join, Registry, GuestCh
 constexpr std::array<const char*, static_cast<std::size_t>(RetireCause::Count)> RetireCauseNames{"budget", "replaced by a new import", "direct under a join", "registry change", "guest free or remap", "label room"};
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RetireCause::Count)> retiredByCause{};
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RetireCause::Count)> retiredBytesByCause{};
+std::size_t retiringCause = static_cast<std::size_t>(RetireCause::Count);
 
 void countRetire(RetireCause cause, const HostImport& entry) {
+    retiringCause = static_cast<std::size_t>(cause);
     retiredByCause[static_cast<std::size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
     retiredBytesByCause[static_cast<std::size_t>(cause)].fetch_add(entry.bytes, std::memory_order_relaxed);
 }
@@ -1060,7 +1070,7 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
 #ifdef _WIN32
-    rememberRetiredDirectImport(state, *holder);
+    rememberRetiredDirectImport(state, holder, retiringCause, reading != nullptr);
     if (reading != nullptr) {
         holder->Pin();
         reading->retired.push_back(holder);
@@ -3169,6 +3179,25 @@ std::string importPagesDetail(const ImportPages& pages) {
     std::snprintf(text, sizeof(text), "; pages: shared %d, first not writable at 0x%llx type 0x%lx protect 0x%lx allocation protect 0x%lx%s", pages.shared ? 1 : 0, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(page.BaseAddress)), static_cast<unsigned long>(page.Type), static_cast<unsigned long>(page.Protect), static_cast<unsigned long>(page.AllocationProtect), pages.refused.BaseAddress != nullptr ? ", one neither writable, read-only nor shared" : "");
     return text;
 }
+
+void noteWaitingJoinHolders(const HostImports& state, std::uint64_t base, std::uint64_t bytes, const HostImports::WaitingJoin& waiting) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto msSince = [&](std::chrono::steady_clock::time_point since) { return std::chrono::duration<double, std::milli>(now - since).count(); };
+    const auto* recorder = Recorder::Active();
+    const auto hold = GuestMemory::GpuHoldSerial();
+    std::string entries;
+    std::size_t count = 0;
+    for (const auto& entry : state.retiredDirect) {
+        if (entry.released->load(std::memory_order_acquire) || !residentInside(base, base + bytes, entry.base, entry.bytes)) continue;
+        if (++count > 4) continue;
+        const auto owners = entry.holder.use_count();
+        const char* cause = entry.cause < RetireCauseNames.size() ? RetireCauseNames[entry.cause] : "device change";
+        char text[320];
+        std::snprintf(text, sizeof(text), "%s 0x%llx+0x%llx (%llu MiB, %s) retired %.0f ms / %llu flips ago in %s hold, kept in batch %llu, %ld owners%s", count == 1 ? "" : ";", static_cast<unsigned long long>(entry.base), static_cast<unsigned long long>(entry.bytes), static_cast<unsigned long long>(entry.bytes >> 20u), cause, msSince(entry.retiredAt), static_cast<unsigned long long>(state.framesEnded - entry.frame), entry.hold == hold ? "this" : "an earlier", static_cast<unsigned long long>(entry.keptIn), static_cast<long>(owners), entry.settle ? ", pinned by a settle read" : "");
+        entries += text;
+    }
+    std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) waits, attempt %llu, %llu flips after the first: %zu retired direct imports over its resident pages not released (recorder open %llu, submitted %llu, finished %llu, completed through %llu; deferred batches: %zu on this thread, %llu pending in all):%s%s\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(waiting.attempts), static_cast<unsigned long long>(state.framesEnded - waiting.frame), count, static_cast<unsigned long long>(recorder != nullptr ? recorder->OpenSerial() : 0), static_cast<unsigned long long>(recorder != nullptr ? recorder->SubmittedSerial() : 0), static_cast<unsigned long long>(recorder != nullptr ? recorder->FinishedSerial() : 0), static_cast<unsigned long long>(recorder != nullptr ? recorder->CompletedThrough() : 0), Recorder::ThreadDeferredBatches(), static_cast<unsigned long long>(Recorder::DeferredReleasesPending()), entries.c_str(), count > 4 ? " (first 4)" : "");
+}
 #endif
 
 const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false) {
@@ -3265,6 +3294,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             waiting.retiredBytes += retiredBytes;
             waiting.waitingNow = aliasOverlapsDirectImport(state, base, bytes);
             if (waiting.waitingNow) {
+                if ((waiting.attempts & (waiting.attempts - 1)) == 0) noteWaitingJoinHolders(state, base, bytes, waiting);
                 char detail[160];
                 std::snprintf(detail, sizeof(detail), "; retired %llu direct imports there (%llu MiB) now, %llu so far, attempt %llu", static_cast<unsigned long long>(retired), static_cast<unsigned long long>(retiredBytes >> 20u), static_cast<unsigned long long>(waiting.retired), static_cast<unsigned long long>(waiting.attempts));
                 return gaveUp("it waits for the direct imports over its resident pages to be released", (detail + importPagesDetail(pages)).c_str());
@@ -3717,7 +3747,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
             if (state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr) {
                 auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, std::move(node));
 #ifdef _WIN32
-                rememberRetiredDirectImport(state, *parked);
+                rememberRetiredDirectImport(state, parked, static_cast<std::size_t>(RetireCause::Count), false);
 #endif
                 parked->Pin();
                 state.parked[state.device].push_back(std::move(parked));

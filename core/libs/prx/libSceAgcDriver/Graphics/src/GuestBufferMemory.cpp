@@ -11457,6 +11457,7 @@ void GuestBufferMemory::joinOverReadTraps(const Ranges& importRanges) {
 namespace {
 
 void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* reason);
+void reportTopologyCounts();
 
 }
 
@@ -11777,6 +11778,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     for (auto most = uploadRegionsMax.load(std::memory_order_relaxed); regions.size() > most && !uploadRegionsMax.compare_exchange_weak(most, regions.size(), std::memory_order_relaxed);) {}
     const auto uploads = uploadsProfiled.fetch_add(1, std::memory_order_relaxed) + 1;
     if (uploads % 2000 == 0) {
+        reportTopologyCounts();
         const auto& copies = Copies();
         AgcDriver::ProfilePrint_nid_no_patch("[buffers] %llu uploads: import lookup %.0f ms, buffer allocation %.0f ms, guest read %.0f ms; copies on the GPU: %llu regions (%.0f KiB) copied out of imports, %llu written sub-ranges (%.0f KiB) copied back, %llu staging stores by the CPU at write-back; import lookup split: prepare mirrors %.1f ms, prepare imports %.1f ms, lock wait %.1f ms, find %.1f ms, create %.1f ms (%llu calls, %llu imports made), sparse heap %.1f ms (%llu regions, %llu imports made), placement %.1f ms, flush pending %.1f ms (%llu in place) + %.1f ms (%llu copied), open batch %.1f ms (%llu), loop rest %.1f ms, depth writes %.1f ms, heap publish %.1f ms, copy recording %.1f ms, store spans and mirrors %.1f ms, heap references %.1f ms, resident flush %.1f ms; lease acquisitions %llu (%.1f ms); before the loop: CPU writes %.1f ms, flushes %.1f ms, refresh and joins %.1f ms (%llu refreshes, %llu joins, %llu imports made), space check %.1f ms; regions %llu (%llu pending), at most %llu in one upload; uploads with 0/1-15/16-255/256-4095/4096+ regions: %llu/%llu/%llu/%llu/%llu\n", static_cast<unsigned long long>(uploads), importUs.load(std::memory_order_relaxed) / 1000.0, allocateUs.load(std::memory_order_relaxed) / 1000.0, readUs.load(std::memory_order_relaxed) / 1000.0, static_cast<unsigned long long>(copies.gpuCopies.load(std::memory_order_relaxed)), copies.gpuCopyBytes.load(std::memory_order_relaxed) / 1024.0, static_cast<unsigned long long>(copies.gpuCopyBacks.load(std::memory_order_relaxed)), copies.gpuCopyBackBytes.load(std::memory_order_relaxed) / 1024.0, static_cast<unsigned long long>(copies.stagingStores.load(std::memory_order_relaxed)), splitMs(UploadSplit::PrepareMirrorsNs), splitMs(UploadSplit::PrepareImportsNs), splitMs(UploadSplit::LockWaitNs), splitMs(UploadSplit::FindNs), splitMs(UploadSplit::CreateNs), splitCount(UploadSplit::CreateCalls), splitCount(UploadSplit::CreatedImports), splitMs(UploadSplit::SparseHeapNs), splitCount(UploadSplit::SparseHeapRegions), splitCount(UploadSplit::SparseHeapImports), splitMs(UploadSplit::PlacementNs), splitMs(UploadSplit::FlushDirectNs), splitCount(UploadSplit::DirectFlushes), splitMs(UploadSplit::FlushCopiedNs), splitCount(UploadSplit::CopiedFlushes), splitMs(UploadSplit::OpenBatchNs), splitCount(UploadSplit::OpenBatches), splitMs(UploadSplit::LoopOtherNs), splitMs(UploadSplit::DepthWritesNs), splitMs(UploadSplit::HeapPublishNs), splitMs(UploadSplit::RecordCopiesNs), splitMs(UploadSplit::PublishNs), splitMs(UploadSplit::HeapReferencesNs), splitMs(UploadSplit::ResidentFlushNs), splitCount(UploadSplit::Leases), splitMs(UploadSplit::LeaseNs), splitMs(UploadSplit::CpuWritesNs), splitMs(UploadSplit::PreFlushesNs), splitMs(UploadSplit::RefreshJoinsNs), splitCount(UploadSplit::PreRefreshes), splitCount(UploadSplit::PreJoins), splitCount(UploadSplit::PreJoinedImports), splitMs(UploadSplit::SpaceCheckNs), splitCount(UploadSplit::Regions), splitCount(UploadSplit::PendingRegions), static_cast<unsigned long long>(uploadRegionsMax.load(std::memory_order_relaxed)), splitCount(UploadSplit::UploadsNoRegions), splitCount(UploadSplit::UploadsUnder16), splitCount(UploadSplit::UploadsUnder256), splitCount(UploadSplit::UploadsUnder4096), splitCount(UploadSplit::UploadsFrom4096));
     }
@@ -12072,6 +12074,7 @@ GuestTopology listGuestViews(std::uint64_t begin, std::uint64_t end) {
 
 struct GuestTopologies {
     static constexpr std::size_t MaxEntries = 4096;
+    static constexpr std::size_t KeptEntries = 16384;
     AgcDriver::Mutex mutex;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::pair<std::uint64_t, GuestTopology>> entries;
 };
@@ -12081,21 +12084,69 @@ GuestTopologies& Topologies() {
     return topologies;
 }
 
+struct TopologyCounts {
+    std::atomic<std::uint64_t> hits{0};
+    std::atomic<std::uint64_t> absent{0};
+    std::atomic<std::uint64_t> moved{0};
+    std::atomic<std::uint64_t> uncached{0};
+    std::atomic<std::uint64_t> listedBytes{0};
+    std::atomic<std::uint64_t> listNs{0};
+    std::atomic<std::uint64_t> dropped{0};
+    std::atomic<std::uint64_t> unlistedFlushes{0};
+    std::atomic<std::uint64_t> lastSerial{0};
+};
+
+TopologyCounts& topologyCounts() {
+    static TopologyCounts counts;
+    return counts;
+}
+
+bool topologyProfiled() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+
+void reportTopologyCounts() {
+    auto& counts = topologyCounts();
+    const auto serial = GuestAliasSerial();
+    const auto last = counts.lastSerial.exchange(serial, std::memory_order_relaxed);
+    const auto listings = counts.absent.load(std::memory_order_relaxed) + counts.moved.load(std::memory_order_relaxed) + counts.uncached.load(std::memory_order_relaxed);
+    AgcDriver::ProfilePrint_nid_no_patch("[topology] guest view listings (cumulative): cache hits %llu, listings %llu (no entry %llu, alias serial moved %llu, uncached %llu) over %.1f MiB in %.1f ms; cache entries dropped %llu; copied-region flushes over unlisted regions %llu; alias serial moved by %llu since the last line\n", static_cast<unsigned long long>(counts.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(listings), static_cast<unsigned long long>(counts.absent.load(std::memory_order_relaxed)), static_cast<unsigned long long>(counts.moved.load(std::memory_order_relaxed)), static_cast<unsigned long long>(counts.uncached.load(std::memory_order_relaxed)), counts.listedBytes.load(std::memory_order_relaxed) / 1048576.0, counts.listNs.load(std::memory_order_relaxed) / 1e6, static_cast<unsigned long long>(counts.dropped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(counts.unlistedFlushes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(last != 0 && serial >= last ? serial - last : 0));
+}
+
 GuestTopology guestTopology(std::uint64_t begin, std::uint64_t end) {
     const auto serial = GuestAliasSerial();
     auto& topologies = Topologies();
+    const bool profile = topologyProfiled();
+    bool moved = false;
     if (serial != 0) {
         std::lock_guard lock(topologies.mutex);
         const auto found = topologies.entries.find({begin, end});
         if (found != topologies.entries.end() && found->second.first == serial) {
+            if (profile) topologyCounts().hits.fetch_add(1, std::memory_order_relaxed);
             return found->second.second;
         }
+        moved = found != topologies.entries.end();
     }
+    const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto topology = listGuestViews(begin, end);
+    if (profile) {
+        auto& counts = topologyCounts();
+        (serial == 0 ? counts.uncached : moved ? counts.moved : counts.absent).fetch_add(1, std::memory_order_relaxed);
+        counts.listedBytes.fetch_add(end - begin, std::memory_order_relaxed);
+        counts.listNs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+    }
     topology.serial = serial;
     if (serial == 0) return topology;
     std::lock_guard lock(topologies.mutex);
-    if (topologies.entries.size() >= GuestTopologies::MaxEntries) topologies.entries.clear();
+    const bool keep = !RuntimeSwitches::Set(RuntimeSwitch::NoTopologyCacheKeep);
+    const auto limit = keep ? GuestTopologies::KeptEntries : GuestTopologies::MaxEntries;
+    if (topologies.entries.size() >= limit) {
+        const auto before = topologies.entries.size();
+        if (keep) std::erase_if(topologies.entries, [serial](const auto& entry) { return entry.second.first != serial; });
+        if (!keep || topologies.entries.size() >= limit / 4 * 3) topologies.entries.clear();
+        if (profile) topologyCounts().dropped.fetch_add(before - topologies.entries.size(), std::memory_order_relaxed);
+    }
     topologies.entries.insert_or_assign(std::pair{begin, end}, std::pair{serial, topology});
     return topology;
 }
@@ -12115,6 +12166,7 @@ void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* r
     if (topology.listing != ViewListing::Listed) {
         StorageTexture::FlushPendingGpuOrdered(begin, static_cast<std::size_t>(end - begin), reason);
         if (topology.listing == ViewListing::Unwatched) return;
+        if (topologyProfiled()) topologyCounts().unlistedFlushes.fetch_add(1, std::memory_order_relaxed);
         constexpr auto entireSpace = std::numeric_limits<std::size_t>::max();
         auto pending = LiveShadowedRanges(0u, entireSpace, PublishScope::Whole);
         for (auto& range : pending) range.second -= range.first;

@@ -76,6 +76,8 @@ struct Counters {
     // given 0 for them.
     std::uint64_t halfBorderFilledPipelines = 0;
     std::uint64_t halfBorderFilledIds = 0;
+    std::uint64_t cubeFaceLimitFilledPipelines = 0;
+    std::uint64_t cubeFaceLimitFilledIds = 0;
 };
 
 [[nodiscard]] Counters Totals();

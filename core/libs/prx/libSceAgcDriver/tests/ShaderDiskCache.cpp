@@ -2148,6 +2148,36 @@ int runRecordedHalfBorder() {
     return 0;
 }
 
+int runRecordedCubeFaceLimit() {
+    using namespace PipelineSpecialization;
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
+    const NullSlotDispatch dispatch(NullSlotUse::Present);
+    const auto atUse = Recompile(dispatch.request);
+    require(atUse.moduleSpecialization != nullptr, "the dispatch's result does not name the constants its module was specialized with");
+    const auto cubeFaceLimit = [](const PipelineSpecializationConstant& constant) { return constant.id - CubeFaceLimitBase < ShaderInfo::MaxImages; };
+    const auto imageMode = [](const PipelineSpecializationConstant& constant) { return constant.id - ImageBase < NullSlots * ImageWords && (constant.id - ImageBase) % ImageWords == 0u; };
+    const auto& constants = atUse.moduleSpecialization->constants;
+    const auto limitIds = static_cast<std::uint32_t>(std::ranges::count_if(constants, cubeFaceLimit));
+    require(limitIds != 0u && limitIds == static_cast<std::uint32_t>(std::ranges::count_if(constants, imageMode)), "the dispatch's module was not specialized with one cube face limit id per image");
+    require(std::ranges::all_of(constants, [&](const PipelineSpecializationConstant& constant) { return !cubeFaceLimit(constant) || constant.value == 0u; }), "an image that is not a cube of two to five slices has a cube face limit");
+    const auto handle = PrepareShader(dispatch.request);
+    require(handle != nullptr && handle->artifact != nullptr, "the program was not prepared");
+    const auto bindings = RecordedBindingsOf(atUse);
+    const auto pushBytes = static_cast<std::uint32_t>(atUse.pushConstants.size());
+    const auto current = MaterializeRecordedSpecialization(dispatch.request, *handle, {atUse.moduleSpecialization, bindings, pushBytes});
+    require(current.refusal == RecordedRefusal::None && current.result != nullptr && current.filledCubeFaceLimitIds == 0u, "a record of this build was refused or had cube face limit ids filled in");
+    auto earlier = *atUse.moduleSpecialization;
+    std::erase_if(earlier.constants, cubeFaceLimit);
+    const auto specializedBefore = SpecializedWordsTotals().specializations;
+    const auto filled = MaterializeRecordedSpecialization(dispatch.request, *handle, {std::make_shared<const ModuleSpecialization>(earlier), bindings, pushBytes});
+    require(filled.refusal == RecordedRefusal::None && filled.result != nullptr, "a record made before the cube face limit ids was refused");
+    require(filled.filledCubeFaceLimitIds == limitIds, "a record made before the cube face limit ids had " + std::to_string(filled.filledCubeFaceLimitIds) + " ids filled in, not " + std::to_string(limitIds));
+    require(SpecializedWordsTotals().specializations == specializedBefore, "a record made before the cube face limit ids specialized another module than the dispatch's");
+    requireRecordedMatches(atUse, *filled.result, "a record made before the cube face limit ids");
+    std::cout << "a record made before the cube face limit ids materializes the dispatch's module with " << limitIds << " ids given 0\n";
+    return 0;
+}
+
 int runSelfWithFile(const std::filesystem::path& self, const char* mode, const std::filesystem::path& file) {
 #ifdef _WIN32
     return _wsystem((L"\"\"" + self.native() + L"\" " + std::filesystem::path(mode).native() + L" \"" + file.native() + L"\"\"").c_str());
@@ -4832,6 +4862,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-normalized-image") return runRecordedNormalizedImage();
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-null-slots") return runRecordedNullSlots(ArgumentPath(argv, 0));
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-half-border") return runRecordedHalfBorder();
+        if (argc == 2 && std::string_view(argv[1]) == "--recorded-cube-face-limit") return runRecordedCubeFaceLimit();
         if (argc == 3 && std::string_view(argv[1]) == "--record-null-slot-uses") return recordNullSlotUses(ArgumentPath(argv, 2));
         if (argc == 3 && std::string_view(argv[1]) == "--materialize-null-slot-uses") return materializeNullSlotUses(ArgumentPath(argv, 2));
         if (argc == 2 && std::string_view(argv[1]) == "--key-parsers") return runKeyParsers();

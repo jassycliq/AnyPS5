@@ -183,6 +183,8 @@ struct Atomics {
     std::atomic<std::uint64_t> refusedIds{0};
     std::atomic<std::uint64_t> halfBorderFilledPipelines{0};
     std::atomic<std::uint64_t> halfBorderFilledIds{0};
+    std::atomic<std::uint64_t> cubeFaceLimitFilledPipelines{0};
+    std::atomic<std::uint64_t> cubeFaceLimitFilledIds{0};
     std::atomic<std::uint64_t> refusedShape{0};
     std::atomic<std::uint64_t> refusedPush{0};
     std::atomic<std::uint64_t> refusedClasses{0};
@@ -384,6 +386,8 @@ public:
         totals.refusedIds = counters.refusedIds.load(std::memory_order_relaxed);
         totals.halfBorderFilledPipelines = counters.halfBorderFilledPipelines.load(std::memory_order_relaxed);
         totals.halfBorderFilledIds = counters.halfBorderFilledIds.load(std::memory_order_relaxed);
+        totals.cubeFaceLimitFilledPipelines = counters.cubeFaceLimitFilledPipelines.load(std::memory_order_relaxed);
+        totals.cubeFaceLimitFilledIds = counters.cubeFaceLimitFilledIds.load(std::memory_order_relaxed);
         totals.refusedShape = counters.refusedShape.load(std::memory_order_relaxed);
         totals.refusedPush = counters.refusedPush.load(std::memory_order_relaxed);
         totals.refusedClasses = counters.refusedClasses.load(std::memory_order_relaxed);
@@ -759,6 +763,10 @@ private:
                 counters.halfBorderFilledPipelines.fetch_add(1, std::memory_order_relaxed);
                 counters.halfBorderFilledIds.fetch_add(materialized.filledHalfBorderIds, std::memory_order_relaxed);
             }
+            if (materialized.filledCubeFaceLimitIds != 0u) {
+                counters.cubeFaceLimitFilledPipelines.fetch_add(1, std::memory_order_relaxed);
+                counters.cubeFaceLimitFilledIds.fetch_add(materialized.filledCubeFaceLimitIds, std::memory_order_relaxed);
+            }
             switch (materialized.refusal) {
                 case ShaderRecompiler::RecordedRefusal::None: break;
                 case ShaderRecompiler::RecordedRefusal::SpecializationIds:
@@ -1084,6 +1092,8 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
     summary.counters = Totals();
     std::fprintf(stderr, "[prewarm] half-border sampler ids: %llu predicted pipelines were recorded before them; %llu ids given 0\n",
                  static_cast<unsigned long long>(summary.counters.halfBorderFilledPipelines), static_cast<unsigned long long>(summary.counters.halfBorderFilledIds));
+    std::fprintf(stderr, "[prewarm] cube face limit ids: %llu predicted pipelines were recorded before them; %llu ids given 0\n",
+                 static_cast<unsigned long long>(summary.counters.cubeFaceLimitFilledPipelines), static_cast<unsigned long long>(summary.counters.cubeFaceLimitFilledIds));
     return summary;
 }
 

@@ -2174,7 +2174,40 @@ bool declaresRecordedIds(std::span<const std::uint32_t> words, std::span<const P
     return true;
 }
 
-std::vector<PipelineSpecializationConstant> currentRecordedConstants(const CompiledVariant& variant, std::span<const PipelineSpecializationConstant> constants, std::uint32_t& filledHalfBorder) {
+std::vector<PipelineSpecializationConstant> fillCubeFaceLimits(std::vector<PipelineSpecializationConstant> current, std::uint32_t& filledCubeFaceLimit) {
+    using namespace PipelineSpecialization;
+    std::set<std::uint32_t> images;
+    std::set<std::uint32_t> limited;
+    for (const auto& constant : current) {
+        if (const auto image = imageModeOf(constant.id)) images.insert(*image);
+        if (constant.id - CubeFaceLimitBase < ShaderInfo::MaxImages) limited.insert(constant.id - CubeFaceLimitBase);
+    }
+    std::erase_if(images, [&](std::uint32_t image) { return limited.contains(image); });
+    if (images.empty()) return current;
+    const auto ownerOf = [](std::uint32_t id) -> std::optional<std::uint32_t> {
+        if (id - ImageBase < NullSlots * ImageWords) return (id - ImageBase) / ImageWords;
+        if (IsNullImageGuard(id)) return id - NullImageGuardBase;
+        if (IsNullImage(id)) return id - NullImageBase;
+        if (id - D16TowardZeroBase < ShaderInfo::MaxImages) return id - D16TowardZeroBase;
+        return std::nullopt;
+    };
+    std::map<std::uint32_t, std::size_t> last;
+    for (std::size_t index = 0; index < current.size(); ++index) {
+        if (const auto image = ownerOf(current[index].id); image.has_value() && images.contains(*image)) last[*image] = index;
+    }
+    std::vector<PipelineSpecializationConstant> filled;
+    filled.reserve(current.size() + images.size());
+    for (std::size_t index = 0; index < current.size(); ++index) {
+        filled.push_back(current[index]);
+        const auto image = ownerOf(current[index].id);
+        if (!image.has_value() || !images.contains(*image) || last.at(*image) != index) continue;
+        filled.push_back({CubeFaceLimitBase + *image, 0u});
+        ++filledCubeFaceLimit;
+    }
+    return filled;
+}
+
+std::vector<PipelineSpecializationConstant> currentRecordedConstants(const CompiledVariant& variant, std::span<const PipelineSpecializationConstant> constants, std::uint32_t& filledHalfBorder, std::uint32_t& filledCubeFaceLimit) {
     using namespace PipelineSpecialization;
     const bool sampledImageState = variant.bindings.layout.sampledImageStateCount != 0u;
     const bool nullBuffers = SharedNullSlots(true) && !GcnGuestShaders();
@@ -2202,7 +2235,7 @@ std::vector<PipelineSpecializationConstant> currentRecordedConstants(const Compi
         const auto sampler = constant.id - MirrorUnnormalizedBase;
         return sampler < ShaderInfo::MaxSamplers && !halfBorder.contains(sampler);
     };
-    if (std::ranges::none_of(current, unfilled)) return current;
+    if (std::ranges::none_of(current, unfilled)) return variant.artifact.registrationModule ? current : fillCubeFaceLimits(std::move(current), filledCubeFaceLimit);
     std::vector<PipelineSpecializationConstant> filled;
     filled.reserve(current.size() + ShaderInfo::MaxSamplers);
     for (const auto& constant : current) {
@@ -2212,7 +2245,7 @@ std::vector<PipelineSpecializationConstant> currentRecordedConstants(const Compi
         halfBorder.insert(constant.id - MirrorUnnormalizedBase);
         ++filledHalfBorder;
     }
-    return filled;
+    return variant.artifact.registrationModule ? filled : fillCubeFaceLimits(std::move(filled), filledCubeFaceLimit);
 }
 
 std::uint64_t lapNanoseconds(std::chrono::steady_clock::time_point& mark) {
@@ -4134,7 +4167,7 @@ RecordedMaterialization MaterializeRecordedSpecialization(const RecompileRequest
     } else {
         const auto& classes = recorded.module->classes;
         if (classes.size() != ShaderVertexStageInfo::MaxResources || std::ranges::any_of(classes, [](std::uint32_t value) { return value != 0u; })) return refuse(RecordedRefusal::Classes);
-        const auto constants = currentRecordedConstants(variant, recorded.module->constants, materialized.filledHalfBorderIds);
+        const auto constants = currentRecordedConstants(variant, recorded.module->constants, materialized.filledHalfBorderIds, materialized.filledCubeFaceLimitIds);
         if (!declaresRecordedIds(artifact.spirv.Words(), constants)) return refuse(RecordedRefusal::SpecializationIds);
         auto specialized = specializeModule(artifact, recorded.module->classes, constants, request.target, &planCountersFor(ShaderStage::Compute, artifact.spirv.size()));
         const auto& module = specialized.module;

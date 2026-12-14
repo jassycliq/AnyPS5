@@ -110,6 +110,7 @@ struct RecordedMaterialization {
     RecordedRefusal refusal = RecordedRefusal::None;
     // Half-border sampler ids a record made before that mode carried no value for, given 0.
     std::uint32_t filledHalfBorderIds = 0;
+    std::uint32_t filledCubeFaceLimitIds = 0;
 };
 [[nodiscard]] std::vector<RecordedBinding> RecordedBindingsOf(const RecompileResult& result);
 [[nodiscard]] RecordedMaterialization MaterializeRecordedSpecialization(const RecompileRequest& request, const SourceHandle& handle, const RecordedSpecialization& recorded);

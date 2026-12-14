@@ -821,7 +821,7 @@ std::vector<std::byte> EncodeCompactRequest(const ShaderRecompiler::RecompileReq
         if (graphics.mesh) {
             fields.Field(Field::Mesh, [&](Writer& writer) {
                 const auto& mesh = *graphics.mesh;
-                for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize}) writer.Value(value);
+                for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize, mesh.verticesPerPrimitive}) writer.Value(value);
             });
         }
         if (graphics.tessellation) {
@@ -945,6 +945,7 @@ std::unique_ptr<CompactRequest> DecodeCompactRequest(std::span<const std::byte> 
                 if (!request.graphics) request.graphics.emplace();
                 ShaderRecompiler::MeshConfiguration mesh{};
                 for (auto* value : {&mesh.inputPrimitive, &mesh.primitivesPerGroup, &mesh.verticesPerGroup, &mesh.maxVertices, &mesh.maxPrimitives, &mesh.threadsPerGroup, &mesh.ldsSizeDwords, &mesh.provokingVertex, &mesh.esgsItemSize, &mesh.outputPrimitiveSize}) *value = reader.Value<std::uint32_t>();
+                if (codecVersion >= 2u) mesh.verticesPerPrimitive = reader.Value<std::uint32_t>();
                 request.graphics->mesh = mesh;
                 break;
             }

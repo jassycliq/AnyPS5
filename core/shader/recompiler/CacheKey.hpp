@@ -50,7 +50,7 @@ public:
     // set of requests to it. Requests are rebuilt from keys (ParseRequest) only under the layout they
     // were written with, so a raise ends the import of every older version folder; do it only once
     // the translation request store holds their requests.
-    static constexpr std::uint32_t LayoutVersion = 1;
+    static constexpr std::uint32_t LayoutVersion = 2;
 
     static constexpr std::uint64_t NanMarker = 0x6e616e73757070ull;
     static constexpr std::uint64_t LoopGuardMarker = 0x6c6f6f7067756172ull;
@@ -463,6 +463,7 @@ private:
         if (stage == ShaderStage::Mesh && flag(take())) {
             MeshConfiguration mesh{};
             for (auto* value : {&mesh.inputPrimitive, &mesh.primitivesPerGroup, &mesh.verticesPerGroup, &mesh.maxVertices, &mesh.maxPrimitives, &mesh.threadsPerGroup, &mesh.ldsSizeDwords, &mesh.provokingVertex, &mesh.esgsItemSize, &mesh.outputPrimitiveSize}) *value = narrow(take());
+            if (keyFormat > 104u) mesh.verticesPerPrimitive = narrow(take());
             request.graphics->mesh = mesh;
             if (peek() == CapturedInputMarker) {
                 ++position;

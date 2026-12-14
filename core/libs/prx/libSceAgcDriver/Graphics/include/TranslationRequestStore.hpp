@@ -28,7 +28,7 @@ namespace AgcDriver::Graphics::TranslationStore {
 
 inline constexpr std::string_view FileName = "translation-requests.store";
 inline constexpr std::uint32_t FormatVersion = 1;
-inline constexpr std::uint32_t CompactCodecVersion = 1;
+inline constexpr std::uint32_t CompactCodecVersion = 2;
 
 [[nodiscard]] std::filesystem::path DefaultPath();
 

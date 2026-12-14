@@ -4616,11 +4616,18 @@ void verifyRequestRebuild() {
     ExportRequest mesh;
     mesh.request.shader.stage = ShaderStage::Mesh;
     mesh.request.context.pixel.reset();
-    mesh.request.graphics->mesh = MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
-    requireRebuilt(mesh.request, targets, "a mesh request");
+    mesh.request.graphics->mesh = MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u, 3u, 5u};
+    requireRebuilt(mesh.request, targets, "a mesh request with an output vertex count per primitive");
     mesh.request.graphics->meshBarycentrics = MeshBarycentricLayout{{true, true, false}, {FragmentParameter{0, 2, false, true}, FragmentParameter{3, 3, false, false}}};
     requireRebuilt(mesh.request, targets, "a mesh request with emulated barycentrics");
-    requireRefused(mesh.request, targets, "a mesh request with per-vertex emulated parameters of format 102", "a mesh barycentric offset the key did not hold", 102u);
+    std::vector<std::uint64_t> format102;
+    RecompileCacheKey::Build(mesh.request, format102);
+    const auto& shape = *mesh.request.graphics->mesh;
+    const std::array<std::uint64_t, 11> shapeWords{shape.inputPrimitive, shape.primitivesPerGroup, shape.verticesPerGroup, shape.maxVertices, shape.maxPrimitives, shape.threadsPerGroup, shape.ldsSizeDwords, shape.provokingVertex, shape.esgsItemSize, shape.outputPrimitiveSize, shape.verticesPerPrimitive};
+    const auto shapeAt = std::ranges::search(format102, shapeWords);
+    require(shapeAt.size() == shapeWords.size(), "the mesh key does not hold the mesh configuration words");
+    format102.erase(shapeAt.end() - 1);
+    requireRefused(mesh.request, targets, "a mesh request with per-vertex emulated parameters of format 102", "a mesh barycentric offset the key did not hold", 102u, format102);
     std::vector<std::uint64_t> withoutOffset;
     RecompileCacheKey::Build(mesh.request, withoutOffset);
     mesh.request.graphics->meshBarycentrics->emulation.smoothOffset = true;
@@ -4660,14 +4667,14 @@ void verifyRequestRebuild() {
 
     // The key layout is pinned: a change to what the keys hold fails here until LayoutVersion is
     // raised and these hashes are updated, which ends the import of every older version folder.
-    require(RecompileCacheKey::LayoutVersion == 1u, "RecompileCacheKey::LayoutVersion changed: update the pinned key hashes below with it");
+    require(RecompileCacheKey::LayoutVersion == 2u, "RecompileCacheKey::LayoutVersion changed: update the pinned key hashes below with it");
     std::vector<std::uint64_t> pinned;
     for (const auto* request : {&compute.request, &shaped.request, &fragment.request, &merged.request, &vertex.request, &mesh.request}) {
         std::vector<std::uint64_t> requestWords;
         RecompileCacheKey::Build(*request, requestWords);
         pinned.push_back(layoutHash(requestWords));
     }
-    const std::array<std::uint64_t, 6> expected{0x9e4315e4341be3c9ull, 0xf14ea038588de77cull, 0xd550dbd2de4665d2ull, 0x9a1513570b252495ull, 0x0d207dfc933fa96eull, 0x0d89e71a653cac59ull};
+    const std::array<std::uint64_t, 6> expected{0xd278f21804447529ull, 0xe41799e9cc2ba1fcull, 0xa58b5f7469d41c92ull, 0x238d95d023ac7a75ull, 0xdd1b92e8a5282aaeull, 0x90a55eaf12c0ad2cull};
     if (!std::ranges::equal(pinned, expected)) {
         std::string hashes;
         for (const auto hash : pinned) {

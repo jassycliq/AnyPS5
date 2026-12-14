@@ -112,7 +112,7 @@ struct Fixture {
             vertex.pointSize = 3.0f;
             request.context.vertex = vertex;
         } else if (stage == ShaderStage::Mesh) {
-            request.graphics->mesh = ShaderRecompiler::MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
+            request.graphics->mesh = ShaderRecompiler::MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u, 3u, 5u};
             request.graphics->tessellation = ShaderRecompiler::TessellationConfiguration{3u, 3u, 1u, 2u, 2u};
             request.graphics->meshBarycentrics = ShaderRecompiler::MeshBarycentricLayout{{true, true, false, true}, {ShaderRecompiler::FragmentParameter{0, 2, true, true, true}, ShaderRecompiler::FragmentParameter{3, 3, false, false}}};
         }
@@ -148,7 +148,7 @@ void verifyCodec() {
             require(pixel.targetExportMapping == fixture.request.context.pixel->targetExportMapping && pixel.targetMerges.size() == 1u && pixel.targetMerges[0].descriptor == fixture.request.context.pixel->targetMerges[0].descriptor && pixel.targetMerges[0].blend == fixture.request.context.pixel->targetMerges[0].blend, what + ": pixel fields were lost");
         }
         if (stage == ShaderStage::Vertex) require(request.context.vertex->resources[1].fields == fixture.request.context.vertex->resources[1].fields && request.context.vertex->pointSize == 3.0f, what + ": the V# words were lost");
-        if (stage == ShaderStage::Mesh) require(request.graphics->meshBarycentrics == fixture.request.graphics->meshBarycentrics && request.graphics->tessellation->outputTopology == 2u, what + ": the mesh barycentrics or tessellation were lost");
+        if (stage == ShaderStage::Mesh) require(request.graphics->meshBarycentrics == fixture.request.graphics->meshBarycentrics && request.graphics->tessellation->outputTopology == 2u && request.graphics->mesh->verticesPerPrimitive == 5u, what + ": the mesh barycentrics, tessellation or output vertex count were lost");
         require(Store::DecodeCompactRequest(compact, Store::CompactCodecVersion + 1u, fixture.code, 0x31000u, fixture.request.target) == nullptr, what + " of a newer codec decodes");
         auto unknown = compact;
         const std::array<std::byte, 6> field{std::byte{0xff}, std::byte{0x7f}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};

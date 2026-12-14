@@ -680,7 +680,6 @@ std::uint64_t resourcePlanBytes(const IrResourcePlan& plan) {
     for (const auto& block : plan.controlFlow) total += bytes(block.successors) + bytes(block.sources) + bytes(block.images) + bytes(block.flatSlots);
     const auto& info = plan.info;
     total += bytes(info.buffers) + bytes(info.images) + bytes(info.runtimeImageModes) + bytes(info.samplers) + bytes(info.sampledPairs) + bytes(info.inputs) + bytes(info.outputs);
-    for (const auto& modes : info.runtimeImageModes) total += bytes(modes);
     const auto text = [](const std::string& value) { return value.capacity() > std::string().capacity() ? static_cast<std::uint64_t>(value.capacity()) + 1u : std::uint64_t{0}; };
     for (const auto& input : info.inputs) total += text(input.debugName);
     for (const auto& output : info.outputs) total += text(output.debugName);

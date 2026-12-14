@@ -301,11 +301,6 @@ public:
     static void NoteColdIndirectAhead(AheadState why);
     static void NoteColdIndirectBuild(double queueMs, double budgetMs, double buildMs, bool built);
     static void SetComputeCreateHookForTest(void (*hook)(bool background));
-    struct ColdIndirectCheck {
-        std::uint64_t checked, emptySkipped, nonEmpty, unreadable;
-        double checkMs;
-    };
-    static ColdIndirectCheck ColdIndirectCounts();
     struct DispatchMoveCount {
         std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
     };

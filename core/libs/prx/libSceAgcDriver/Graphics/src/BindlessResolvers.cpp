@@ -40,6 +40,7 @@ struct Prepared {
     std::uint32_t mode = 0;
     std::uint32_t samplerClass = 0;
     bool integerImage = false;
+    bool integerBorder = false;
     bool opaqueWhite = false;
     std::array<std::uint32_t, Abi::SamplerWords> sampler{};
 };
@@ -181,6 +182,13 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     state->samplerClass = key[Abi::SamplerClassWord];
     const auto integer = [](const ShaderRecompiler::ImageResource& candidate) { return candidate.numericClass == ShaderRecompiler::IrTextureNumericClass::Uint || candidate.numericClass == ShaderRecompiler::IrTextureNumericClass::Sint; };
     state->integerImage = integer(mode);
+    bool integerModes = false;
+    bool floatModes = false;
+    for (const auto& candidate : found->modes) {
+        if (Materializer::RequiresPointSampler(candidate) != Materializer::RequiresPointSampler(mode)) continue;
+        (integer(candidate) ? integerModes : floatModes) = true;
+    }
+    state->integerBorder = integerModes && !floatModes;
     std::copy_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, state->sampler.begin());
     if (state->samplerClass != Heap::NoSamplerClass) {
         if (Materializer::RequiresPointSampler(mode)) state->sampler[2] = ShaderRecompiler::PointFilteredSamplerWord(state->sampler[0], state->sampler[2]);

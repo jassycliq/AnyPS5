@@ -76,7 +76,6 @@ struct ImageTableReuseCounts {
     std::uint64_t layoutShared = 0;
     std::uint64_t layoutVouched = 0;
     std::uint64_t resolutionCalls = 0;
-    std::uint64_t layoutShared = 0;
 };
 
 struct BindlessFactsCounts {

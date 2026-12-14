@@ -3637,13 +3637,6 @@ bool VulkanDevice::HasReadyComputePipeline(const ShaderRecompiler::RecompileResu
     return !key.identity.Empty() && (state->computePipelines.contains(key) || state->computePipelinesPrewarmed.contains(key));
 }
 
-bool VulkanDevice::HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const {
-    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
-    const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
-    std::lock_guard pipelines(state->computePipelinesMutex);
-    return !key.identity.Empty() && state->computePipelines.contains(key);
-}
-
 bool VulkanDevice::ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const {
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
@@ -4513,19 +4506,6 @@ ColdIndirectStats& ColdIndirect() {
 std::atomic<std::uint64_t> computePipelinesBackgroundFallbacks{0};
 std::atomic<std::uint64_t> computePipelinesJoined{0};
 std::atomic<void (*)(bool)> computeCreateHookForTest{nullptr};
-
-struct ColdIndirectStats {
-    std::atomic<std::uint64_t> checked{0};
-    std::atomic<std::uint64_t> emptySkipped{0};
-    std::atomic<std::uint64_t> nonEmpty{0};
-    std::atomic<std::uint64_t> unreadable{0};
-    std::atomic<std::uint64_t> checkNanoseconds{0};
-};
-
-ColdIndirectStats& ColdIndirect() {
-    static ColdIndirectStats stats;
-    return stats;
-}
 std::atomic<std::uint64_t> windowSelectDispatches{0};
 std::atomic<std::uint64_t> splitWaveDispatches{0};
 }

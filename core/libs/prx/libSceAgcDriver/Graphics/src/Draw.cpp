@@ -2849,7 +2849,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                 inputs.result = DrawResult::RecorderLost;
                 return inputs;
             }
-            requireCompatibleSampleCounting();
+            if (const auto* recorder = Recorder::Active(); recorder != nullptr && recorder->CountingSamples()) requireCountedSamples(context, state, draw, shaders, *recorder);
         }
         const auto* import = behindWriter != nullptr ? behindWriter : InPlaceDrawInput(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, nullptr, static_cast<std::size_t>(indexBytes), reads);
         DrawInputCopy copy;

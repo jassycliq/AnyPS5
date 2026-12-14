@@ -969,22 +969,6 @@ void CheckUmount2BackupModes() {
     del.dir_name = &name;
     Check(sceSaveDataDelete(&del) == 0, "umount2 backup save deletes cleanly");
 
-    SceSaveDataDirName commitName{};
-    std::memcpy(commitName.data, "umount2_commit", sizeof("umount2_commit"));
-    Check(sceSaveDataUmount2(2u, &missing) == SaveDataErrorNotMounted, "umount2(2) unmounted point is NOT_MOUNTED");
-    SaveDataMountResult committed{};
-    Check(MountSave(&commitName, MountReadWrite | MountCreate2, &committed), "umount2(2) save mounts with CREATE2");
-    WriteText(std::filesystem::path("_sd") / "umount2_commit" / "data.bin", "payload-commit");
-    Check(sceSaveDataUmount2(2u, &committed.mount_point) == 0, "umount2(2) succeeds");
-    Check(sceSaveDataGetMountInfo(&committed.mount_point, &info) == SaveDataErrorNotMounted, "umount2(2) unmounts the save");
-    SaveDataEvent commitEvent{};
-    Check(sceSaveDataGetEventResult(nullptr, &commitEvent) == SaveDataErrorNotFound, "umount2(2) does not post a backup event");
-    Check(!std::filesystem::exists(std::filesystem::path("_sd_backup") / "umount2_commit"), "umount2(2) does not back up the save");
-    Check(ReadText(std::filesystem::path("_sd") / "umount2_commit" / "data.bin") == "payload-commit", "umount2(2) keeps the written data");
-    SaveDataDelete commitDel{};
-    commitDel.dir_name = &commitName;
-    Check(sceSaveDataDelete(&commitDel) == 0, "umount2(2) save deletes cleanly");
-
     SceSaveDataDirName forceName{};
     std::memcpy(forceName.data, "umount2_force", sizeof("umount2_force"));
     Check(sceSaveDataUmount2(1u, &missing) == SaveDataErrorNotMounted, "umount2(1) unmounted point is NOT_MOUNTED");

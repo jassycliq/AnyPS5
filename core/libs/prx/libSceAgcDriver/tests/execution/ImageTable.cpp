@@ -1288,12 +1288,6 @@ void RunBorderClassTests(AgcDriver::VulkanDevice& device) {
                 RequireRed(directInside, 0, Lanes, entry.red, name + " direct S# in-range texels");
                 RequireRed(directOutside, 0, Lanes, [&](std::uint32_t) { return type == 0u ? 0u : entry.one; }, name + " direct S# out-of-range red");
             }
-            if (type == 2u && BindlessHeap() && !entry.fourComponents) {
-                Keys[0] = 1u;
-                const auto refused = Run(device, TableCode, 1, Lanes, 64);
-                Require(Faulted(refused) && refused.log.find("opaque white border needs texture-format-aware border conversion") != std::string::npos && Zeros(refused), name + ": the opaque white S# was not refused with its reason:\n" + refused.log);
-                continue;
-            }
             Keys[0] = 0u;
             Keys[1] = 1u;
             const auto inside = Run(device, TableCode, 2, Lanes, 64);

@@ -40,8 +40,6 @@ struct Prepared {
     std::uint32_t mode = 0;
     std::uint32_t samplerClass = 0;
     bool integerImage = false;
-    bool integerBorder = false;
-    bool opaqueWhite = false;
     std::array<std::uint32_t, Abi::SamplerWords> sampler{};
 };
 
@@ -50,28 +48,6 @@ std::string Hex(std::uint64_t value) {
     std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(value));
     return text;
 }
-
-bool FourComponentFormat(VkFormat format) {
-    switch (format) {
-        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_USCALED: case VK_FORMAT_R8G8B8A8_SSCALED: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_SRGB:
-        case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
-        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_SNORM_PACK32: case VK_FORMAT_A2B10G10R10_USCALED_PACK32: case VK_FORMAT_A2B10G10R10_SSCALED_PACK32: case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
-        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_USCALED: case VK_FORMAT_R16G16B16A16_SSCALED: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT:
-        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT:
-        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_R5G5B5A1_UNORM_PACK16: case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
-        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK:
-            return true;
-        default: return false;
-    }
-}
-
-bool KeepsOpaqueWhite(const ShaderRecompiler::ImageResource& mode, const GuestTextureResource& resource) {
-    const auto component = [](std::uint8_t dstSel) { return dstSel >= 4u && dstSel <= 7u; };
-    const bool native = mode.conversionFormat == ShaderRecompiler::IrBufferFormat::Invalid && mode.packedFormat == ShaderRecompiler::IrBufferFormat::Invalid && !mode.depthBits;
-    return native && FourComponentFormat(ResolveTextureFormat(resource.format)) && component(resource.dstSelX) && component(resource.dstSelY) && component(resource.dstSelZ) && component(resource.dstSelW);
-}
-
-constexpr const char* OpaqueWhiteRefusal = "a sampler table entry with an opaque white border needs texture-format-aware border conversion, which is not implemented";
 
 ShaderRecompiler::DescriptorImageShape ShapeOf(ShaderRecompiler::RdnaImageDimension dimension) {
     using Dimension = ShaderRecompiler::RdnaImageDimension;
@@ -182,13 +158,6 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     state->samplerClass = key[Abi::SamplerClassWord];
     const auto integer = [](const ShaderRecompiler::ImageResource& candidate) { return candidate.numericClass == ShaderRecompiler::IrTextureNumericClass::Uint || candidate.numericClass == ShaderRecompiler::IrTextureNumericClass::Sint; };
     state->integerImage = integer(mode);
-    bool integerModes = false;
-    bool floatModes = false;
-    for (const auto& candidate : found->modes) {
-        if (Materializer::RequiresPointSampler(candidate) != Materializer::RequiresPointSampler(mode)) continue;
-        (integer(candidate) ? integerModes : floatModes) = true;
-    }
-    state->integerBorder = integerModes && !floatModes;
     std::copy_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, state->sampler.begin());
     if (state->samplerClass != Heap::NoSamplerClass) {
         if (Materializer::RequiresPointSampler(mode)) state->sampler[2] = ShaderRecompiler::PointFilteredSamplerWord(state->sampler[0], state->sampler[2]);
@@ -205,8 +174,6 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
             const std::array<std::uint32_t, 3> clamps{state->sampler[0] & 7u, (state->sampler[0] >> 3u) & 7u, (state->sampler[0] >> 6u) & 7u};
             const bool border = std::any_of(clamps.begin(), clamps.end(), [](std::uint32_t clamp) { return clamp == 4u || clamp == 6u; });
             if (border && std::any_of(clamps.begin(), clamps.end(), [](std::uint32_t clamp) { return clamp == 4u || clamp == 5u || clamp == 7u; })) throw BindlessKeyRefusal("AGC graphics: a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented");
-            state->opaqueWhite = border && (state->sampler[3] >> 30u) == 2u;
-            if (state->opaqueWhite && !KeepsOpaqueWhite(mode, state->resource)) throw BindlessKeyRefusal(std::string("AGC graphics: ") + OpaqueWhiteRefusal);
         } else if (state->samplerClass != Heap::DirectSamplerClass) {
             throw BindlessKeyRefusal("AGC graphics: a bindless key names the unknown sampler class " + Hex(state->samplerClass));
         }
@@ -239,14 +206,13 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         const bool table = state->samplerClass == Heap::TableSamplerClass;
         auto descriptor = DecodeSamplerResource(state->sampler, false, !table, false);
         const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        const bool integerBorder = border && (table ? state->integerImage : state->integerBorder);
-        if (integerBorder) descriptor = DecodeSamplerResource(state->sampler, false, !table, true);
+        const bool integerBorder = border && IntegerFormat(texture->ViewFormat());
+        if (integerBorder) descriptor.borderColor = DecodeSamplerResource(state->sampler, false, !table, true).borderColor;
         descriptor.compareEnable = state->depthCompare;
         if (table) {
             Sampler::Validate(context, descriptor);
             Require(!Sampler::ShaderAppliesLodBias(descriptor), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
             Require(!Sampler::ReadsOpaqueBlackBorder(descriptor), "a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
-            Require(!state->opaqueWhite || FourComponentFormat(texture->ViewFormat()), OpaqueWhiteRefusal);
         }
         Require(!border || integerBorder == state->integerImage, "a bindless entry's host view and its runtime mode disagree on whether its texels are integers, so the numeric class of its sampler's border color is unknown, which is not implemented");
         Require(!SingleLevelSamplerWords(state->sampler, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");

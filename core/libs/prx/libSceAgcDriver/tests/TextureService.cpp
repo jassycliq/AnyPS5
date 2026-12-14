@@ -42,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1525,10 +1526,9 @@ void driverTests(const Device& device) {
         const auto floatWhite = samplerSlot(float4Descriptor, whiteSampler, "an opaque-white table S# with a 32_32_32_32_FLOAT T#");
         const auto uintWhite = samplerSlot(uint4Descriptor, whiteSampler, "an opaque-white table S# with a 32_32_32_32_UINT T#");
         Require(floatWhite != uintWhite && floatWhite != floatBlack && uintWhite != uintBlack, "an opaque-white table S# did not take one sampler slot for float and another for integer T#s");
-        constexpr std::string_view whiteReason = "a sampler table entry with an opaque white border needs texture-format-aware border conversion, which is not implemented";
-        for (const auto& [descriptor, name] : {std::pair{floatDescriptor, "32_FLOAT"}, std::pair{uintDescriptor, "32_UINT"}, std::pair{packedDescriptor, "11_11_10_UINT"}, std::pair{constantAlphaDescriptor, "32_32_32_32_FLOAT with a constant DST_SEL_W"}}) {
+        for (const auto& [descriptor, name, slot] : {std::tuple{floatDescriptor, "32_FLOAT", floatWhite}, std::tuple{uintDescriptor, "32_UINT", uintWhite}, std::tuple{packedDescriptor, "11_11_10_UINT", uintWhite}, std::tuple{constantAlphaDescriptor, "32_32_32_32_FLOAT with a constant DST_SEL_W", floatWhite}}) {
             const auto what = std::string("an opaque-white table S# with a ") + name + " T#";
-            Require(rejection(descriptor, whiteSampler, what).find(whiteReason) != std::string::npos, what + " was not refused with the per-draw table's reason");
+            Require(samplerSlot(descriptor, whiteSampler, what) == slot, what + " did not take the opaque-white sampler of its numeric class, as the per-draw table samples it");
         }
         const auto halfBorder = rejection(floatDescriptor, halfBorderSampler, "a half-border table S#");
         char keyed[96];
@@ -1540,7 +1540,7 @@ void driverTests(const Device& device) {
         const auto colorTable = rejection(floatDescriptor, colorTableHalfBorderSampler, "a border-color-table half-border table S#");
         Require(colorTable.find("guest sampler descriptor reads border color table entry 0, which was not read from the table") != std::string::npos, "a border-color-table half-border table S# was not refused with the per-draw table's first reason: " + colorTable);
         const auto borderTotals = borderService.Totals();
-        Require(borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)] == 22u, "table S# border refusals were not counted as 22 sampler refusals: " + std::to_string(borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)]));
+        Require(borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)] == 18u, "table S# border refusals were not counted as 18 sampler refusals: " + std::to_string(borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)]));
         recorder.Sync();
         std::cout << "driver table S# borders: clamp-to-edge shares 1 sampler slot across numeric classes, transparent black and opaque white take a float and an integer slot each, " << borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)] << " sampler refusals\n";
     }

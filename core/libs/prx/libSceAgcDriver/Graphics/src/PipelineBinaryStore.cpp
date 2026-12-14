@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -95,16 +96,60 @@ std::uint64_t MaxBytes() {
     return value << 20u;
 }
 
+namespace {
+
+void adoptVersionPack(const std::filesystem::path& root, const std::filesystem::path& active, const std::filesystem::path& shared) {
+    std::error_code error;
+    const auto own = active / FileName;
+    if (std::filesystem::exists(own, error)) {
+        std::filesystem::rename(own, shared, error);
+        if (!error) std::fprintf(stderr, "[pipeline-binaries] moved the pack of the active cache version %s to the cache root\n", active.filename().string().c_str());
+        return;
+    }
+    std::filesystem::path newest;
+    std::filesystem::file_time_type newestTime{};
+    const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+    for (std::filesystem::directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, error), end; !error && it != end; it.increment(error)) {
+        const auto name = it->path().filename().native();
+        if (name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos) continue;
+        std::error_code entryError;
+        const auto pack = it->path() / FileName;
+        const auto written = std::filesystem::last_write_time(pack, entryError);
+        if (entryError || !std::filesystem::is_regular_file(pack, entryError)) continue;
+        if (newest.empty() || written > newestTime) {
+            newest = pack;
+            newestTime = written;
+        }
+    }
+    if (newest.empty()) return;
+    auto staged = shared;
+    staged += ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    std::error_code copyError;
+    std::filesystem::copy_file(newest, staged, std::filesystem::copy_options::overwrite_existing, copyError);
+    if (!copyError) std::filesystem::rename(staged, shared, copyError);
+    if (copyError) {
+        std::error_code removeError;
+        std::filesystem::remove(staged, removeError);
+        return;
+    }
+    std::fprintf(stderr, "[pipeline-binaries] copied the pack of cache version %s to the cache root as the shared pack\n", newest.parent_path().filename().string().c_str());
+}
+
+}
+
 std::filesystem::path DefaultPath() {
     if (!ShaderRecompiler::ShaderDiskCache::Enabled()) return {};
     auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
     if (directory.empty()) return {};
-#ifdef _WIN32
     std::error_code error;
+#ifdef _WIN32
     directory = ShaderRecompiler::NativeCachePath_nid_no_patch(directory, error);
     if (error) return {};
 #endif
-    return directory / FileName;
+    const auto root = directory.parent_path();
+    auto shared = root / FileName;
+    if (!std::filesystem::exists(shared, error)) adoptVersionPack(root, directory, shared);
+    return shared;
 }
 
 std::string Describe(const Totals& totals) {

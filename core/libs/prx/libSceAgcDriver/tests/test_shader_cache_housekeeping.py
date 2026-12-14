@@ -61,10 +61,17 @@ def main():
                 folder = parent / name
                 folder.mkdir()
                 (folder / 'sentinel').write_bytes(b'preserve outside the cache root')
+                (folder / 'captured').write_bytes(b'')
                 if index != 1:
                     (folder / 'last-used').write_bytes(b'')
                     os.utime(folder / 'last-used', (old if index == 0 else time.time() - 60 * index,) * 2)
                 os.utime(folder, (old, old))
+        uncaptured = root / (('e' if version[0] != 'e' else 'f') + version[1:])
+        uncaptured.mkdir()
+        (uncaptured / 'sentinel').write_bytes(b'not captured, so never pruned')
+        (uncaptured / 'last-used').write_bytes(b'')
+        os.utime(uncaptured / 'last-used', (old, old))
+        (root / siblings[0] / 'pipeline-binaries.pack').write_bytes(b'pack of a removed version')
         (outside / 'outside.tmp.1').write_bytes(b'not a cache temporary')
         os.utime(outside / 'outside.tmp.1', (old, old))
         if os.name == 'nt':
@@ -104,6 +111,9 @@ def main():
             else:
                 assert not (root / name).exists(), 'stale cache directory was not removed'
         assert (root / siblings[2] / 'sentinel').read_bytes() == b'preserve outside the cache root'
+        assert (uncaptured / 'sentinel').read_bytes() == b'not captured, so never pruned', 'a version folder without the captured marker was removed'
+        if not no_prune:
+            assert (root / 'pipeline-binaries.pack').read_bytes() == b'pack of a removed version', 'the pipeline binary pack of a removed version was not kept at the cache root'
         assert not (current / 'old.tmp.1').exists(), 'old temporary file was not removed'
         assert (current / 'fresh.tmp.1').read_bytes() == b'cached bytes'
         assert (current / 'shader.bin').read_bytes() == b'cached bytes'
@@ -116,6 +126,8 @@ def main():
             for name in siblings[:2] + siblings[3:]:
                 assert not (root / name).exists(), 'a stale cache directory was kept with the switch set to 0'
             assert (root / siblings[2] / 'sentinel').read_bytes() == b'preserve outside the cache root'
+            assert (uncaptured / 'sentinel').read_bytes() == b'not captured, so never pruned', 'a version folder without the captured marker was removed'
+            assert (root / 'pipeline-binaries.pack').read_bytes() == b'pack of a removed version', 'the pipeline binary pack of a removed version was not kept at the cache root'
     finally:
         assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
         shutil.rmtree(native(sandbox))
@@ -143,10 +155,12 @@ def cap_scenario(executable):
         current = root / version
         now = time.time()
 
-        def version_folder(name, hours_ago, kib):
+        def version_folder(name, hours_ago, kib, captured=True):
             folder = root / name
             folder.mkdir(parents=True, exist_ok=True)
             (folder / 'shader.bin').write_bytes(b'x' * (kib * 1024))
+            if captured:
+                (folder / 'captured').write_bytes(b'')
             (folder / 'last-used').write_bytes(b'')
             os.utime(folder / 'last-used', (now - hours_ago * 3600,) * 2)
             return folder
@@ -180,7 +194,15 @@ def cap_scenario(executable):
         (leftover / 'last-used').unlink()
         run()
         assert stamped.exists() and not leftover.exists(), 'a version without a stamp outranked a stamped one'
-        print('plain-cap: one other version kept, size cap removes other versions only')
+
+        shutil.rmtree(stamped)
+        environment['APS5_SHADER_CACHE_MAX_MB'] = '2'
+        held = version_folder(others[1], 30 * 24, 900, captured=False)
+        recent = version_folder(others[0], 1, 100)
+        run()
+        assert held.exists(), 'a version folder without the captured marker was removed'
+        assert not recent.exists(), 'an uncaptured version folder did not count toward the size cap'
+        print('plain-cap: one other version kept, size cap removes captured other versions only, uncaptured ones count toward it')
     finally:
         assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
         shutil.rmtree(native(sandbox))

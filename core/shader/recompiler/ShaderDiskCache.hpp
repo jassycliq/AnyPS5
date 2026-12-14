@@ -124,6 +124,7 @@ enum class EntryKind { Variant, Plan };
 
 inline constexpr std::string_view CapturedMarker = "captured";
 inline constexpr std::string_view ImportLock = "import.lock";
+inline constexpr std::string_view PipelineBinaryPack = "pipeline-binaries.pack";
 
 struct ForeignEntry {
     std::uint32_t format = 0;

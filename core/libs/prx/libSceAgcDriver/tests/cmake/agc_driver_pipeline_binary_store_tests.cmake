@@ -1,6 +1,6 @@
 if(BUILD_TESTING AND TARGET agc_driver_pipeline_binary_store_tests)
     set_tests_properties(agc_driver_pipeline_binary_store PROPERTIES TIMEOUT 120 FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
-    foreach(mode same-process journal-replay off full)
+    foreach(mode same-process journal-replay off full shared-pack)
         string(REPLACE "-" "_" name ${mode})
         add_test(NAME agc_driver_pipeline_binary_store_${name} COMMAND agc_driver_pipeline_binary_store_tests --${mode})
         set_tests_properties(agc_driver_pipeline_binary_store_${name} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

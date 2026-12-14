@@ -2372,17 +2372,26 @@ private:
                 std::error_code entryError;
                 return std::filesystem::exists(folder / std::string(CapturedMarker), entryError) && !importLockHeld(folder / std::string(ImportLock));
             };
+            const auto rootPack = cacheRoot / std::string(PipelineBinaryPack);
+            const auto remove = [&](const std::filesystem::path& folder) {
+                std::error_code entryError;
+                const auto pack = folder / std::string(PipelineBinaryPack);
+                if (std::filesystem::exists(pack, entryError) && !std::filesystem::exists(rootPack, entryError)) {
+                    std::filesystem::rename(pack, rootPack, entryError);
+                    if (!entryError) std::fprintf(stderr, "[shader-cache] kept the pipeline binary pack of removed version %s at the cache root\n", folder.filename().string().c_str());
+                }
+                RemoveTree(folder, entryError);
+            };
             std::vector<OtherVersion> kept;
             std::uint64_t heldBytes = 0;
             const auto cap = CacheCapBytes();
             for (const auto& version : others) {
-                std::error_code entryError;
                 if (!removable(version.path)) {
                     if (cap != 0) heldBytes += TreeBytes(version.path);
                 } else if (kept.size() < KeptOtherVersions && now - version.used <= std::chrono::hours(24 * 14)) {
                     kept.push_back(version);
                 } else {
-                    RemoveTree(version.path, entryError);
+                    remove(version.path);
                 }
             }
             if (cap != 0 && !kept.empty()) {
@@ -2390,8 +2399,7 @@ private:
                 auto total = TreeBytes(active) + heldBytes;
                 for (const auto& version : kept) total += sizes.emplace_back(TreeBytes(version.path));
                 for (std::size_t index = kept.size(); index-- > 0 && total > cap;) {
-                    std::error_code entryError;
-                    RemoveTree(kept[index].path, entryError);
+                    remove(kept[index].path);
                     total -= sizes[index];
                 }
             }

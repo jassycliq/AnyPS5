@@ -9,6 +9,7 @@
 #include "tests/CommandLineArgument.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "Recompiler.hpp"
+#include "ShaderDiskCache.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -173,7 +174,7 @@ std::uint64_t StoreFirstRun(Block& block, const std::filesystem::path& output) {
     Require(device->ComputePipelinesCreated() == after.misses, "the store built another number of pipelines than the device: " + std::to_string(device->ComputePipelinesCreated()));
     const auto path = AgcDriver::Graphics::PipelineBinaries::DefaultPath();
     std::error_code error;
-    Require(std::filesystem::file_size(path, error) == after.packBytes && !error && after.packBytes > AgcDriver::Graphics::PipelineBinaries::FileHeaderBytes, "the pack in the version folder does not hold the stored pipeline");
+    Require(std::filesystem::file_size(path, error) == after.packBytes && !error && after.packBytes > AgcDriver::Graphics::PipelineBinaries::FileHeaderBytes, "the pack at the cache root does not hold the stored pipeline");
     return after.appended;
 }
 
@@ -274,6 +275,34 @@ void FullTest() {
     std::puts("pipeline binary store full: a compute pipeline the pack has no room for is built through the pipeline cache, not without one");
 }
 
+std::string ReadText(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+void SharedPackTest(const std::filesystem::path& directory) {
+    namespace Binaries = AgcDriver::Graphics::PipelineBinaries;
+    const auto active = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
+    const auto version = active.filename().string();
+    Require(version.size() == 16, "the shader cache entry directory has no version folder name: " + active.string());
+    const auto older = directory / ((version[0] == '0' ? "1" : "0") + version.substr(1));
+    std::filesystem::create_directories(older);
+    std::ofstream(older / Binaries::FileName, std::ios::binary) << "pack of an older version";
+    const auto path = Binaries::DefaultPath();
+    std::error_code error;
+    Require(std::filesystem::equivalent(path.parent_path(), directory, error) && !error && path.filename() == Binaries::FileName, "the pipeline binary pack is not at the cache root: " + path.string());
+    Require(ReadText(path) == "pack of an older version", "the pack of the newest other version was not copied to the cache root");
+    Require(ReadText(older / Binaries::FileName) == "pack of an older version", "taking an older version's pack removed it from its folder");
+    std::filesystem::remove(path);
+    std::filesystem::create_directories(active);
+    std::ofstream(active / Binaries::FileName, std::ios::binary) << "pack of the active version";
+    Require(Binaries::DefaultPath() == path && ReadText(path) == "pack of the active version", "the active version's pack was not preferred");
+    Require(!std::filesystem::exists(active / Binaries::FileName, error), "the active version's pack was copied instead of moved");
+    std::ofstream(active / Binaries::FileName, std::ios::binary) << "a second pack";
+    Require(Binaries::DefaultPath() == path && ReadText(path) == "pack of the active version", "a shared pack at the cache root was replaced");
+    std::puts("pipeline binary store shared pack: the pack lives at the cache root, taken from the active version or copied from the newest other one");
+}
+
 void SetEnvironment(const char* name, const std::string& value) {
 #ifdef _WIN32
     _putenv_s(name, value.c_str());
@@ -304,6 +333,10 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "1");
         SetEnvironment("APS5_PIPELINE_BINARY_STORE", mode == "--off" ? "0" : "1");
         if (mode == "--full") SetEnvironment("APS5_PIPELINE_BINARY_STORE_MAX_MIB", "0");
+        if (mode == "--shared-pack") {
+            SharedPackTest(directory);
+            return 0;
+        }
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;

@@ -104,20 +104,6 @@ alignas(256) constexpr auto UnsignedShortCode = [] {
     return code;
 }();
 
-alignas(256) constexpr std::array<std::uint32_t, 16> ScalarCode{
-    Vop2(0x1au, 1u, 0x82u, 0u),
-    0xf4080100u, 0xfa000000u,
-    0xbf8cc07fu,
-    0xf4200202u, 0xfa000000u,
-    0xbf8cc07fu,
-    0x7e040208u,
-    0xf4080100u, 0xfa000010u,
-    0xbf8cc07fu,
-    Vop2(0x25u, 2u, 0xffu, 2u), Constant,
-    0xe0701000u, BufferOperands,
-    0xbf810000u,
-};
-
 class GuestBlock {
 public:
     GuestBlock() {

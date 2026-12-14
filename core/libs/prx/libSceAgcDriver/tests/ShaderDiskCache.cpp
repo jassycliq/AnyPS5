@@ -2776,7 +2776,7 @@ NullSlotPlans nullSlotPlans() {
     auto uintMode = image;
     uintMode.numericClass = IrTextureNumericClass::Uint;
     plans.info.images.push_back(image);
-    plans.info.runtimeImageModes.push_back({image, uintMode});
+    plans.info.runtimeImageModes.push_back(std::vector<ImageResource>{image, uintMode});
     require(DescriptorBindingForImage(image) != DescriptorBindingForImage(uintMode), "the float and uint modes of one image share a heap");
     plans.compiled.layout.descriptors = {{DescriptorBindingForImage(image), {0u}}, {DescriptorBindingForImage(uintMode), {0u}}};
     plans.compiled.layout.sampledImageStateCount = 1u;
@@ -4122,7 +4122,7 @@ void verifyPlanMemory() {
         require(plan->info.runtimeImageModes.size() == plan->info.images.size(), name + ": the decoded plan has no runtime modes for each image");
         for (std::size_t image = 0; image < plan->info.images.size(); ++image) {
             const auto& imageModes = plan->info.runtimeImageModes[image];
-            require(imageModes.capacity() == imageModes.size(), name + ": an image's runtime modes hold " + std::to_string(imageModes.capacity() - imageModes.size()) + " unused entries");
+            require(imageModes.Modes().capacity() == imageModes.size(), name + ": an image's runtime modes hold " + std::to_string(imageModes.Modes().capacity() - imageModes.size()) + " unused entries");
             require(imageModes == ResourceMaterializer::RuntimeImageModes(plan->info.images[image]), name + ": an image's runtime modes differ from the modes of its resource");
             modes += imageModes.size();
         }

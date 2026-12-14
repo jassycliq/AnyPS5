@@ -436,7 +436,7 @@ int main() {
                     // once and builds its pipeline at use.
                     const auto beforeNonEmptyPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
                     const auto beforeNonEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
-                    RunSubmitted(*slot, Shape{"cold non-empty GPU indirect", {2u, 1u, 1u}, {2u, 1u, 1u}}, true, initiator, {0u, 0u, 0u});
+                    RunSubmitted(*slot, Shape{"cold non-empty GPU indirect", {6u, 1u, 1u}, {6u, 1u, 1u}}, true, initiator, {0u, 0u, 0u});
                     const auto nonEmptyCreated = AgcDriver::VulkanDevice::ComputePipelineCounts().created - beforeNonEmptyPipelines;
                     const auto afterNonEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
                     Require(nonEmptyCreated == 1u, "cold non-empty GPU indirect (" + mode + ") created " + std::to_string(nonEmptyCreated) + " compute pipelines, expected 1");

@@ -237,9 +237,10 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.follows = texture->ViewsStorageImage() && !resolution.perUse ? static_cast<const void*>(texture->StorageSource()) : nullptr;
     if (state->samplerClass != Heap::NoSamplerClass) {
         const bool table = state->samplerClass == Heap::TableSamplerClass;
-        const bool integerBorder = table ? state->integerImage : state->integerBorder;
-        auto descriptor = DecodeSamplerResource(state->sampler, false, !table, integerBorder);
+        auto descriptor = DecodeSamplerResource(state->sampler, false, !table, false);
         const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        const bool integerBorder = border && (table ? state->integerImage : state->integerBorder);
+        if (integerBorder) descriptor = DecodeSamplerResource(state->sampler, false, !table, true);
         descriptor.compareEnable = state->depthCompare;
         if (table) {
             Sampler::Validate(context, descriptor);

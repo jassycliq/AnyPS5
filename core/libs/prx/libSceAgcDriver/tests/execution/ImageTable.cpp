@@ -1288,7 +1288,7 @@ void RunBorderClassTests(AgcDriver::VulkanDevice& device) {
                 RequireRed(directInside, 0, Lanes, entry.red, name + " direct S# in-range texels");
                 RequireRed(directOutside, 0, Lanes, [&](std::uint32_t) { return type == 0u ? 0u : entry.one; }, name + " direct S# out-of-range red");
             }
-            if (type == 2u && !(BindlessHeap() && entry.fourComponents)) {
+            if (type == 2u && BindlessHeap() && !entry.fourComponents) {
                 Keys[0] = 1u;
                 const auto refused = Run(device, TableCode, 1, Lanes, 64);
                 Require(Faulted(refused) && refused.log.find("opaque white border needs texture-format-aware border conversion") != std::string::npos && Zeros(refused), name + ": the opaque white S# was not refused with its reason:\n" + refused.log);
@@ -4671,7 +4671,6 @@ std::string DescribeBorderRecordPixels() {
     return " (pixel 0,0 is " + text(PixelAt(0u, 0u)) + ", pixel " + std::to_string(TargetWidth - 1u) + ",0 is " + text(PixelAt(TargetWidth - 1u, 0u)) + ")";
 }
 
-constexpr std::string_view OpaqueWhiteTableRefusal = "a sampler table entry with an opaque white border needs texture-format-aware border conversion";
 
 std::string CapturedDraw(const std::function<void()>& draw) {
     StderrCapture capture;
@@ -4711,9 +4710,7 @@ void RunPixelBorderRecordTests(AgcDriver::VulkanDevice& device) {
             PixelDraw old{};
             const auto oldLog = CapturedDraw([&] { old = DrawPixelTable(device, program.code, BorderRecords, 1u, SamplePointSampler, scale, scale, false); });
             std::vector<std::byte> reference;
-            if (program.tableSampler && type == 2u) {
-                Require(oldLog.find(OpaqueWhiteTableRefusal) != std::string::npos, what + ": the per-draw table draw did not refuse its opaque white table S#" + DescribeBorderRecordPixels() + ":\n" + oldLog);
-            } else {
+            {
                 Require(!DrawFaulted(oldLog) && !old.pixelHeap && old.pixelTableBinding, what + ": the per-draw table draw faulted or did not use its table binding:\n" + oldLog);
                 RequireBorderRecordPixels(type, what + " (per-draw tables)");
                 reference.assign(Pixels.begin(), Pixels.end());
@@ -4934,9 +4931,7 @@ void RunMeshBorderRecordTests(AgcDriver::VulkanDevice& device) {
             MeshPixelDraw old{};
             const auto oldLog = CapturedDraw([&] { old = DrawMeshPixelTable(device, false, program.code, BorderRecords, 1u, SamplePointSampler, scale, scale); });
             std::vector<std::byte> reference;
-            if (program.tableSampler && type == 2u) {
-                Require(oldLog.find(OpaqueWhiteTableRefusal) != std::string::npos, what + ": the per-draw table draw did not refuse its opaque white table S#" + DescribeBorderRecordPixels() + ":\n" + oldLog);
-            } else {
+            {
                 Require(!DrawFaulted(oldLog), what + ": the per-draw table draw faulted:\n" + oldLog);
                 RequireMeshPixelPath(old, false, what + " (per-draw tables)");
                 RequireBorderRecordPixels(type, what + " (per-draw tables)");

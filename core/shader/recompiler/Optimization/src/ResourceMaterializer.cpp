@@ -4375,7 +4375,9 @@ ImageModeList ResourceMaterializer::SharedRuntimeImageModes(const ImageResource&
             if (auto modes = found->second.lock()) return ImageModeList(std::move(modes));
         }
     }
-    auto built = std::make_unique<const ImageModes>(runtimeImageModes(image, key.gcn));
+    auto fitted = runtimeImageModes(image, key.gcn);
+    fitted.shrink_to_fit();
+    auto built = std::make_unique<const ImageModes>(std::move(fitted));
     std::shared_ptr<const ImageModes> modes(built.release(), [key](const ImageModes* released) {
         {
             auto& owner = imageModeCache();

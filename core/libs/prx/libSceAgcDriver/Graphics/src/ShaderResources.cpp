@@ -5063,7 +5063,7 @@ bool AnyPendingCpuWrites(const Context& context) {
     return (context.copiedWriters != nullptr && !context.copiedWriters->empty()) || !DrawCopiedWriters()->empty() || Recorder::PendingCompletionLabels() != 0;
 }
 
-bool PendingCpuWritesOverlap(const Context& context, std::uint64_t address, std::size_t bytes) {
+bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (bytes == 0 || Recorder::InCompletion()) return false;
     auto* recorder = Recorder::Active();
     if (recorder == nullptr) return false;
@@ -5074,12 +5074,7 @@ bool PendingCpuWritesOverlap(const Context& context, std::uint64_t address, std:
     const auto overlaps = [&](const auto& writers) {
         return std::any_of(writers.begin(), writers.end(), [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); });
     };
-    return (context.copiedWriters != nullptr && overlaps(*context.copiedWriters)) || overlaps(*drawWriters) || (labels && recorder->CompletionLabelIn(address, bytes));
-}
-
-bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes) {
-    auto* recorder = Recorder::Active();
-    if (PendingCpuWritesOverlap(context, address, bytes)) {
+    if ((context.copiedWriters != nullptr && overlaps(*context.copiedWriters)) || overlaps(*drawWriters) || (labels && recorder->CompletionLabelIn(address, bytes))) {
         Recorder::CountSync(4);
         // APS5_NO_UNLOCKED_RESOURCE_SYNC off: the wait without the GpuMutex when this thread's acquisition
         // is the outermost one and no pass or dispatch run of the open batch is open; the recorder

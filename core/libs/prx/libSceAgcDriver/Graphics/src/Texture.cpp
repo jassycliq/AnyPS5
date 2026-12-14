@@ -3125,14 +3125,13 @@ std::atomic<std::uint64_t> orderedFlushSkips{0};
 // to an earlier writer, their time, how many ran nested under another hold of the GPU mutex (a draw's
 // or a dispatch's: those cannot drop the mutex for the wait), and why the GPU-ordered store did not
 // apply instead.
-enum class FlushOrderedMiss : std::uint8_t { Off, NoRecorder, InCompletion, OtherDevice, NoHostImport, LiveShadowed, PendingLease, PendingCpuWrite, Count };
-constexpr const char* FlushOrderedMissNames[] = {"ordered flush off", "no recorder", "in completion", "other device", "no host import", "live shadowed ranges", "pending lease writer", "pending CPU write-back"};
+enum class FlushOrderedMiss : std::uint8_t { Off, NoRecorder, InCompletion, OtherDevice, NoHostImport, LiveShadowed, PendingLease, Count };
+constexpr const char* FlushOrderedMissNames[] = {"ordered flush off", "no recorder", "in completion", "other device", "no host import", "live shadowed ranges", "pending lease writer"};
 struct FlushSyncReason {
     const char* reason = nullptr;
     std::uint64_t syncs = 0;
     std::uint64_t finishes = 0;
     std::uint64_t nested = 0;
-    std::uint64_t ordered = 0;
     double ms = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(FlushOrderedMiss::Count)> missed{};
 };
@@ -3149,26 +3148,19 @@ bool flushSyncsProfiled() {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     return profile;
 }
-FlushSyncReason& flushSyncEntry(FlushSyncStats& stats, const char* reason) {
+void noteFlushSync(const char* reason, bool sync, bool nested, double ms, FlushOrderedMiss miss) {
+    auto& stats = FlushSyncs();
+    std::lock_guard lock(stats.mutex);
+    auto* entry = &stats.other;
     // By text: the same reason can come from literals in different translation units.
     const std::string_view name = reason != nullptr ? reason : "unnamed";
     for (auto& slot : stats.reasons) {
         if (slot.reason == nullptr || std::string_view(slot.reason) == name) {
             if (slot.reason == nullptr) slot.reason = reason != nullptr ? reason : "unnamed";
-            return slot;
+            entry = &slot;
+            break;
         }
     }
-    return stats.other;
-}
-void noteFlushOrdered(const char* reason) {
-    auto& stats = FlushSyncs();
-    std::lock_guard lock(stats.mutex);
-    ++flushSyncEntry(stats, reason).ordered;
-}
-void noteFlushSync(const char* reason, bool sync, bool nested, double ms, FlushOrderedMiss miss) {
-    auto& stats = FlushSyncs();
-    std::lock_guard lock(stats.mutex);
-    auto* entry = &flushSyncEntry(stats, reason);
     ++(sync ? entry->syncs : entry->finishes);
     if (nested) ++entry->nested;
     entry->ms += ms;
@@ -6226,11 +6218,6 @@ bool& GpuOrderedSkipped() {
     return flag;
 }
 
-bool& GpuOrderedChecksCpuWrites() {
-    thread_local bool flag = false;
-    return flag;
-}
-
 }
 
 bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device) {
@@ -6362,18 +6349,14 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         const auto last = end > top - block ? end : (end + block - 1) / block * block;
         return active.PendingLeaseSerial(first, static_cast<std::size_t>(last - first)) == 0;
     };
-    const auto cpuWritesClear = [&] {
-        return !GpuOrderedChecksCpuWrites() || std::none_of(flush.begin(), flush.end(), [](const std::shared_ptr<StorageTexture>& texture) { return PendingCpuWritesOverlap(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); });
-    };
-    const bool orderedSkip = GpuOrderedFlush() && orderedRecorder != nullptr && !Recorder::InCompletion() && !flush.empty() && std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device() && HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr; }) && publishesNothing(*orderedRecorder) && cpuWritesClear();
+    const bool orderedSkip = GpuOrderedFlush() && orderedRecorder != nullptr && !Recorder::InCompletion() && !flush.empty() && std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device() && HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr; }) && publishesNothing(*orderedRecorder);
     if (trace) {
-        const char* why = orderedSkip ? "skipped" : !GpuOrderedFlush() ? "ordered flush off" : orderedRecorder == nullptr ? "no recorder" : Recorder::InCompletion() ? "in completion" : flush.empty() ? "nothing to flush" : !std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device(); }) ? "other device" : !std::all_of(flush.begin(), flush.end(), [](const std::shared_ptr<StorageTexture>& texture) { return HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr; }) ? "no host import" : scope != PublishScope::None && !LiveShadowedRanges(address, bytes, scope).empty() ? "live shadowed ranges" : !cpuWritesClear() ? "pending CPU write-back" : "pending lease writer";
+        const char* why = orderedSkip ? "skipped" : !GpuOrderedFlush() ? "ordered flush off" : orderedRecorder == nullptr ? "no recorder" : Recorder::InCompletion() ? "in completion" : flush.empty() ? "nothing to flush" : !std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device(); }) ? "other device" : !std::all_of(flush.begin(), flush.end(), [](const std::shared_ptr<StorageTexture>& texture) { return HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr; }) ? "no host import" : scope != PublishScope::None && !LiveShadowedRanges(address, bytes, scope).empty() ? "live shadowed ranges" : "pending lease writer";
         std::fprintf(stderr, "[flush-skip] %s: %s\n", reason, why);
     }
     if (orderedSkip) {
         GpuOrderedSkipped() = true;
         orderedFlushSkips.fetch_add(1, std::memory_order_relaxed);
-        if (flushSyncsProfiled()) noteFlushOrdered(reason);
     }
     if (flushFailureForTest.exchange(false, std::memory_order_acq_rel)) {
         for (const auto& texture : flush) texture->reconcilePending();
@@ -6433,7 +6416,6 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
                     else if (!std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device(); })) miss = FlushOrderedMiss::OtherDevice;
                     else if (!std::all_of(flush.begin(), flush.end(), [](const std::shared_ptr<StorageTexture>& texture) { return HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr; })) miss = FlushOrderedMiss::NoHostImport;
                     else if (scope != PublishScope::None && !LiveShadowedRanges(address, bytes, scope).empty()) miss = FlushOrderedMiss::LiveShadowed;
-                    else if (!cpuWritesClear()) miss = FlushOrderedMiss::PendingCpuWrite;
                 }
                 const auto waitStart = profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const auto noteWait = [&](bool sync) {
@@ -6508,27 +6490,6 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         }
     }
     return true;
-}
-
-bool StorageTexture::FlushPendingGpuOrdered(std::uint64_t address, std::size_t bytes, const char* reason) {
-    if (RuntimeSwitches::Set(RuntimeSwitch::NoCopiedFlushGpuOrdered)) return FlushPending(address, bytes, nullptr, reason);
-    struct OrderedScope {
-        bool ordered = GpuOrderedFlush();
-        bool skipped = GpuOrderedSkipped();
-        bool checks = GpuOrderedChecksCpuWrites();
-        OrderedScope() {
-            GpuOrderedFlush() = true;
-            GpuOrderedChecksCpuWrites() = true;
-        }
-        ~OrderedScope() {
-            GpuOrderedFlush() = ordered;
-            GpuOrderedSkipped() = skipped;
-            GpuOrderedChecksCpuWrites() = checks;
-        }
-        OrderedScope(const OrderedScope&) = delete;
-        OrderedScope& operator=(const OrderedScope&) = delete;
-    } scope;
-    return FlushPending(address, bytes, nullptr, reason);
 }
 
 bool StorageTexture::WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except) {
@@ -7970,13 +7931,13 @@ void StorageTexture::ReportFlushSyncs() {
     auto& stats = FlushSyncs();
     std::lock_guard lock(stats.mutex);
     char line[2048];
-    int n = std::snprintf(line, sizeof(line), "[flush] FlushPending GPU waits (cumulative; reason: open-batch syncs + finishes, ms, nested under a draw or dispatch hold, flushes ordered on the GPU instead; why not GPU-ordered):");
+    int n = std::snprintf(line, sizeof(line), "[flush] FlushPending GPU waits (cumulative; reason: open-batch syncs + finishes, ms, nested under a draw or dispatch hold; why not GPU-ordered):");
     const auto room = [&] { return n > 0 && static_cast<std::size_t>(n) < sizeof(line) - 160; };
     bool any = false;
     const auto print = [&](const FlushSyncReason& entry, const char* name) {
-        if (entry.syncs + entry.finishes + entry.ordered == 0 || !room()) return;
+        if (entry.syncs + entry.finishes == 0 || !room()) return;
         any = true;
-        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s: %llu+%llu %.0fms nested %llu ordered %llu [", name, static_cast<unsigned long long>(entry.syncs), static_cast<unsigned long long>(entry.finishes), entry.ms, static_cast<unsigned long long>(entry.nested), static_cast<unsigned long long>(entry.ordered));
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s: %llu+%llu %.0fms nested %llu [", name, static_cast<unsigned long long>(entry.syncs), static_cast<unsigned long long>(entry.finishes), entry.ms, static_cast<unsigned long long>(entry.nested));
         bool first = true;
         for (std::size_t i = 0; i < entry.missed.size() && room(); ++i) {
             if (entry.missed[i] == 0) continue;
@@ -7986,7 +7947,7 @@ void StorageTexture::ReportFlushSyncs() {
         if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "];");
     };
     for (const auto& entry : stats.reasons) {
-        if (entry.reason == nullptr && entry.syncs + entry.finishes + entry.ordered == 0) continue;
+        if (entry.reason == nullptr && entry.syncs + entry.finishes == 0) continue;
         print(entry, entry.reason != nullptr ? entry.reason : "unnamed");
     }
     print(stats.other, "other reasons");

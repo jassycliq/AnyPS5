@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -41,6 +42,7 @@ public:
     static constexpr std::chrono::milliseconds SettlePoll{250};
 
     static FrameRecorder* Active();
+    static void ReportCaptureFailure(std::exception_ptr error) noexcept;
 
     void RegisterShader(const Shader* shader);
     void ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegister> context, std::span<const ShaderRegister> primitive);
@@ -85,7 +87,10 @@ private:
 
     FrameCall make(FrameCallKind kind);
     void record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders = {}, const std::function<void()>& accept = {});
-    void recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders);
+    void recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept = {});
+    template <typename Body> void guarded(Body&& body);
+    void stopAfterFailure(std::exception_ptr error) noexcept;
+    static void finishAfterFailure(std::exception_ptr error) noexcept;
     void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt, std::span<const Shader* const> shaders = {});
     bool settle(std::optional<std::uint32_t> releasing);
     void writeRange(Range& range);

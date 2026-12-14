@@ -370,7 +370,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         }
         dumpIr("fold");
 
-        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize);
+        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize, HostSubgroupSize(request));
         if (readLaneStats.rewrittenReads != 0u) {
             constantFolder.Fold(program);
             deadCodeEliminator.RemoveIdentities(program);
@@ -594,7 +594,9 @@ struct ResourceProgram {
         clearRegisterState(program->Blocks());
         clearRegisterState(program->Resources().blockStorage);
         if (reclaim) program->ReclaimUnusedValues();
-        plan = std::make_shared<const IrResourcePlan>(ResourceMaterializer{}.ExtractPlan(*program));
+        auto extracted = ResourceMaterializer{}.ExtractPlan(*program);
+        if (std::getenv("APS5_VERIFY_SRT_COMPACT") == nullptr) ResourceMaterializer::DropIrStorage(extracted);
+        plan = std::make_shared<const IrResourcePlan>(std::move(extracted));
     }
 
     std::unique_ptr<IrProgram> program;
@@ -682,7 +684,7 @@ std::uint64_t resourcePlanBytes(const IrResourcePlan& plan) {
     const auto text = [](const std::string& value) { return value.capacity() > std::string().capacity() ? static_cast<std::uint64_t>(value.capacity()) + 1u : std::uint64_t{0}; };
     for (const auto& input : info.inputs) total += text(input.debugName);
     for (const auto& output : info.outputs) total += text(output.debugName);
-    total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
+    total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.phiBlockIds) + bytes(plan.compact.phiBlocks) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
     if (plan.tapeSlot != nullptr) total += sizeof(SrtTapeSlot);
     return total;
 }
@@ -1029,6 +1031,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.bindlessImages = BindlessLowering(request);
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
     targetOptions.loopGuardLimit = LoopGuardLimit(request.shader.codeAddress);
+    targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;
@@ -3678,6 +3681,10 @@ std::shared_ptr<const RecompileResult> materializeMemoized(SourceEntry& source, 
 
 // The capture already resolved the source entry (stage input validation included) and materialized
 // the request over exactly the words the driver captured, so neither is repeated here.
+void requireCaptureLowering(const RecompileRequest& request, const ResourceCapture& capture) {
+    if (capture.snapshot.tables.layoutOnly && !BindlessLowering(request)) throw std::runtime_error("ShaderRecompiler: resource capture keeps only the layout of a bindless image table, but the request does not lower images to the bindless heap");
+}
+
 std::shared_ptr<const RecompileResult> RecompileImpl(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
     if (!request.useCache || capture.source == nullptr) {
         auto program = PrepareResourceProgram(request);
@@ -3995,6 +4002,7 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot));
     result->cacheHit = true;
@@ -4003,6 +4011,7 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(con
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::MaterializeIfMemoized(const ResourceCapture& capture, bool* contended) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    requireCaptureLowering(request, capture);
     if (!request.useCache || !ResultMemo()) return nullptr;
     return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr, true, contended);
 }
@@ -4037,12 +4046,14 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
     snapshot.samplers.assign(info.samplers.size(), {{}, 4u});
     snapshot.userData.assign(RuntimeAbi::UserDataCapacity, 0u);
     snapshot.flattenedSrt.assign(1u, 0u);
+    snapshot.tables.tables.resize(ResourceMaterializer::ImageTableCount(info));
     return std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, snapshot, true));
 }
 
 std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle) {
     if (!MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (capture.source != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle.source, handle.artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, capture.snapshot));
     result->cacheHit = true;
@@ -4181,6 +4192,7 @@ RecompileResult Recompile(const RecompileRequest& request) {
 
 std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
     if (memoHit != nullptr) *memoHit = false;
+    requireCaptureLowering(request, capture);
     return recompileReporting(request, [&] {
         return withNanSpeculationFallback(
             request, [&] { return RecompileImpl(request, capture, memoHit); },

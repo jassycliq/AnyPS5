@@ -61,6 +61,7 @@ struct SpirvTargetOptions {
     bool twoLaneSpanReadInline = false;
     std::uint32_t loopGuardLimit = 0;
     bool narrowReadFirstLaneExchange = true;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct SpirvEmitInfo {

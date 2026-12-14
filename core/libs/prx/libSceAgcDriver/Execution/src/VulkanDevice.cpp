@@ -107,6 +107,7 @@ extern char** environ;
 #include <condition_variable>
 #include <future>
 #include <fstream>
+#include <iterator>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -144,6 +145,90 @@ extern char** environ;
 #endif
 
 namespace AgcDriver {
+
+namespace {
+
+std::uint64_t InstalledHostMemory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) != 0 ? static_cast<std::uint64_t>(status.ullTotalPhys) : 0u;
+#else
+    const auto pages = ::sysconf(_SC_PHYS_PAGES);
+    const auto pageSize = ::sysconf(_SC_PAGESIZE);
+    return pages > 0 && pageSize > 0 ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(pageSize) : 0u;
+#endif
+}
+
+#ifndef _WIN32
+std::optional<std::uint64_t> ReadNumberAfter(const std::string& path, std::string_view label) {
+    std::ifstream file(path);
+    std::string line;
+    while (std::getline(file, line)) {
+        if (!line.starts_with(label)) continue;
+        const auto value = line.find_first_of("0123456789", label.size());
+        if (value == std::string::npos) return std::nullopt;
+        return std::strtoull(line.c_str() + value, nullptr, 10);
+    }
+    return std::nullopt;
+}
+
+struct CgroupRoom {
+    bool hidden = false;
+    std::optional<std::uint64_t> room;
+};
+
+CgroupRoom CgroupHeadroom() {
+    const auto cgroup = [] {
+        std::ifstream file("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(file, line)) if (line.starts_with("0::")) return std::optional<std::string>{line.substr(3)};
+        return std::optional<std::string>{};
+    }();
+    if (!cgroup.has_value()) return {};
+    auto mounts = [] {
+        std::ifstream file("/proc/self/mountinfo");
+        const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        return Cgroup2MountsIn(text);
+    }();
+    if (mounts.empty()) mounts.push_back(CgroupMount{"/sys/fs/cgroup", "/"});
+    const auto mount = Cgroup2MountFor(mounts, *cgroup);
+    if (!mount.has_value()) return {true, std::nullopt};
+    return {false, CgroupHeadroomUnder(mount->mountPoint, *CgroupPathUnderMount(*cgroup, mount->root), [](const std::string& path) -> std::optional<std::string> {
+        std::ifstream file(path);
+        std::string text;
+        if (!(file >> text)) return std::nullopt;
+        return text;
+    })};
+}
+#endif
+
+std::optional<std::uint64_t> BackgroundCompileHeadroom() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) == 0) return std::nullopt;
+    return std::min(static_cast<std::uint64_t>(status.ullAvailPageFile), static_cast<std::uint64_t>(status.ullAvailPhys));
+#else
+    auto headroom = ReadNumberAfter("/proc/meminfo", "MemAvailable:");
+    if (headroom.has_value()) *headroom *= 1024u;
+    const auto cgroup = CgroupHeadroom();
+    if (cgroup.hidden) return std::nullopt;
+    if (cgroup.room.has_value()) headroom = headroom.has_value() ? std::min(*headroom, *cgroup.room) : *cgroup.room;
+    return headroom;
+#endif
+}
+
+}
+
+CompileBudget& BackgroundCompileBudget(VkDriverId driver) {
+    static BackgroundCompileBudgets budgets(std::getenv("APS5_BACKGROUND_COMPILE_KIB"), [] {
+        auto memory = BackgroundCompileMemoryFor(std::thread::hardware_concurrency(), InstalledHostMemory());
+        memory.headroom = BackgroundCompileHeadroom;
+        return memory;
+    }());
+    return budgets.For(driver);
+}
 
 std::string SoftwareFallbackWarning(VkPhysicalDeviceType selectedType, std::string_view selectedName, std::string_view hardwareName, PresentationRejection rejection, bool requested) {
     if (requested || selectedType != VK_PHYSICAL_DEVICE_TYPE_CPU || hardwareName.empty() || rejection == PresentationRejection::None) return {};
@@ -290,6 +375,40 @@ void NoteCrossProgramReuse(const Graphics::ShaderResources& resources, std::uint
     const std::lock_guard lock(mutex);
     if (!seen.emplace(resources.BuiltProgram(), programAddress).second) return;
     std::fprintf(stderr, "[reuse] resources built for program 0x%llx serve program 0x%llx (%s)\n", static_cast<unsigned long long>(resources.BuiltProgram()), static_cast<unsigned long long>(programAddress), path);
+}
+
+#ifdef _WIN32
+constexpr const char* VulkanLoaderName = "vulkan-1.dll";
+#elif defined(__APPLE__)
+constexpr const char* VulkanLoaderName = "libvulkan.1.dylib";
+#else
+constexpr const char* VulkanLoaderName = "libvulkan.so.1";
+#endif
+
+void HoldVulkanDriversResident() {
+    static VkInstance resident = VK_NULL_HANDLE;
+    if (resident != VK_NULL_HANDLE) return;
+    void* const library = SDL_LoadObject(VulkanLoaderName);
+    if (library == nullptr) return;
+    const auto instanceProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_LoadFunction(library, "vkGetInstanceProcAddr"));
+    const auto createInstance = instanceProc == nullptr ? nullptr : reinterpret_cast<PFN_vkCreateInstance>(instanceProc(VK_NULL_HANDLE, "vkCreateInstance"));
+    VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    application.pApplicationName = "AnyPS5 libSceAgcDriver";
+    application.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo create{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    create.pApplicationInfo = &application;
+#ifdef __APPLE__
+    const char* const portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    create.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    create.enabledExtensionCount = 1;
+    create.ppEnabledExtensionNames = &portability;
+#endif
+    if (createInstance == nullptr || createInstance(&create, nullptr, &resident) != VK_SUCCESS) {
+        resident = VK_NULL_HANDLE;
+        SDL_UnloadObject(library);
+        return;
+    }
+    APS5_LOG_OUT("Vulkan drivers held resident instance=%p", reinterpret_cast<void*>(resident));
 }
 
 class LostDeviceCheckedDispatchArguments {
@@ -1426,7 +1545,7 @@ struct VulkanDevice::State {
         }
         contextReady = false;
         if (deviceLostHook && Graphics::DeviceLostOwner() == this) {
-            Graphics::DeviceLostHook() = nullptr;
+            Graphics::SetDeviceLostHook({});
             Graphics::DeviceLostOwner() = nullptr;
             hookRetired.store(true, std::memory_order_release);
             while (hookActive.load(std::memory_order_acquire) != 0) std::this_thread::yield();
@@ -1441,6 +1560,7 @@ struct VulkanDevice::State {
             device = VK_NULL_HANDLE;
         }
         if (device != VK_NULL_HANDLE) {
+            GuestMemory::RetireFlushHook();
             const auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
             // Resident images kept for unfinished presentations go before the caches they came from.
@@ -1496,7 +1616,7 @@ struct VulkanDevice::State {
             Graphics::ClearSnapshotCopies(device);
             Graphics::ClearUploadCopies(device);
             Graphics::ClearImageMirrors(device);
-            Graphics::ClearHostImports(device);
+            Graphics::ClearHostImports(device, true);
             patternBuffers.clear();
             repeatedFills.clear();
             workgroupMemory.reset();
@@ -1743,13 +1863,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, b
     state->precompile = precompile;
     const bool hostReport = !compileOnly && ParseHostReportSetting(std::getenv("ANYPS5_HOST_REPORT"));
     APS5_LOG_OUT("VulkanDevice constructor window=%p", static_cast<const void*>(window));
-#ifdef _WIN32
-    state->library = SDL_LoadObject("vulkan-1.dll");
-#elif defined(__APPLE__)
-    state->library = SDL_LoadObject("libvulkan.1.dylib");
-#else
-    state->library = SDL_LoadObject("libvulkan.so.1");
-#endif
+    state->library = SDL_LoadObject(VulkanLoaderName);
     if (state->library == nullptr) {
         throw VulkanUnavailable(std::string("Vulkan loader: ") + SDL_GetError());
     }
@@ -1762,6 +1876,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, b
     struct LoaderUnlock {
         ~LoaderUnlock() { AgcDriverUnlockVulkanLoader_nid_postfix(); }
     } loaderUnlock;
+    HoldVulkanDriversResident();
     VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     application.pApplicationName = "AnyPS5 libSceAgcDriver";
     application.apiVersion = VK_API_VERSION_1_1;
@@ -3472,7 +3587,7 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
         std::lock_guard pipelines(state->computePipelinesMutex);
         if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
     }
-    const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
+    const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t));
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
@@ -3520,6 +3635,13 @@ bool VulkanDevice::HasReadyComputePipeline(const ShaderRecompiler::RecompileResu
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
     std::lock_guard pipelines(state->computePipelinesMutex);
     return !key.identity.Empty() && (state->computePipelines.contains(key) || state->computePipelinesPrewarmed.contains(key));
+}
+
+bool VulkanDevice::HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const {
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    return !key.identity.Empty() && state->computePipelines.contains(key);
 }
 
 bool VulkanDevice::ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const {
@@ -3576,7 +3698,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             return;
         }
         const auto budgetFrom = std::chrono::steady_clock::now();
-        const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
+        const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t));
         if (budgetWaitMs != nullptr) *budgetWaitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - budgetFrom).count();
         if (HasComputePipeline(shader)) {
             settle(false);
@@ -3754,7 +3876,7 @@ bool LabelMappingSettled(const GuestAllocations::Range& range) {
     const auto flip = Graphics::StorageTexture::FlipSerial();
     std::lock_guard lock(mutex);
     if (labelled.size() >= 4096) labelled.clear();
-    const auto [entry, inserted] = labelled.try_emplace(range.allocationAddress, FirstLabel{range.backingSerial, flip});
+    const auto [entry, inserted] = labelled.try_emplace(range.address, FirstLabel{range.backingSerial, flip});
     if (inserted || entry->second.serial != range.backingSerial) {
         entry->second = FirstLabel{range.backingSerial, flip};
         return false;
@@ -4391,6 +4513,19 @@ ColdIndirectStats& ColdIndirect() {
 std::atomic<std::uint64_t> computePipelinesBackgroundFallbacks{0};
 std::atomic<std::uint64_t> computePipelinesJoined{0};
 std::atomic<void (*)(bool)> computeCreateHookForTest{nullptr};
+
+struct ColdIndirectStats {
+    std::atomic<std::uint64_t> checked{0};
+    std::atomic<std::uint64_t> emptySkipped{0};
+    std::atomic<std::uint64_t> nonEmpty{0};
+    std::atomic<std::uint64_t> unreadable{0};
+    std::atomic<std::uint64_t> checkNanoseconds{0};
+};
+
+ColdIndirectStats& ColdIndirect() {
+    static ColdIndirectStats stats;
+    return stats;
+}
 std::atomic<std::uint64_t> windowSelectDispatches{0};
 std::atomic<std::uint64_t> splitWaveDispatches{0};
 }
@@ -5895,6 +6030,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedUnreachableStays = std::getenv("APS5_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.spannedUnreachableVerify = std::getenv("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.twoLaneSpanReadInline = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_TWO_LANE_SPAN_READ_INLINE") == nullptr;
+    target.allowBdaLookupUnroll = state->driverId == VK_DRIVER_ID_MESA_LLVMPIPE;
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
     target.maxImageArrayLayers = limits.maxImageArrayLayers;
@@ -6245,7 +6381,7 @@ Graphics::PreparedDrawPtr VulkanDevice::PrepareDraw(const Graphics::State& graph
     return Graphics::PrepareDraw(state->context, graphics, draw, shaders, plan);
 }
 
-Graphics::DrawResult VulkanDevice::Draw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipe, const DrawTraceContext* trace, std::uint64_t shape, const Graphics::PreparedDraw* prepared, std::optional<std::uint64_t> borderColorTable) {
+Graphics::DrawResult VulkanDevice::Draw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipe, const DrawTraceContext* trace, std::uint64_t shape, const Graphics::PreparedDraw* prepared, std::optional<std::uint64_t> borderColorTable, const std::function<bool()>& deviceCurrent) {
     startJournalReplay();
     for (const auto& shader : shaders) {
         require(shader.program != nullptr, "missing compiled shader");
@@ -6256,7 +6392,7 @@ Graphics::DrawResult VulkanDevice::Draw(const Graphics::State& graphics, const P
     static const bool traceDraws = std::getenv("APS5_TRACE_DRAWS") != nullptr;
     if (traceDraws) APS5_LOG_OUT("VulkanDevice::Draw indices=%u instances=%u indexSize=%u address=0x%llx shaders=%zu colorTarget=%u", draw.indexCount, draw.instanceCount, draw.indexSize, static_cast<unsigned long long>(draw.indexAddress), shaders.size(), static_cast<unsigned>(graphics.hasColorTarget));
     const auto context = Graphics::WithBorderColorTable(graphicsContext(), borderColorTable);
-    const auto result = Graphics::Draw(context, graphics, draw, shaders, snapshots, recipe, trace, shape, prepared);
+    const auto result = Graphics::Draw(context, graphics, draw, shaders, snapshots, recipe, trace, shape, prepared, deviceCurrent);
     if (traceDraws) APS5_LOG_CHARS_OUT("VulkanDevice::Draw complete");
     return result;
 }
@@ -6839,7 +6975,7 @@ std::uint64_t VulkanDevice::DrawRecipeHits() {
     return Recipes().kinds[static_cast<std::size_t>(RecipeKind::Draw)].hits.load(std::memory_order_relaxed);
 }
 
-RecipeOutcome VulkanDevice::DrawFromRecipe(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const DrawTraceContext* trace) {
+RecipeOutcome VulkanDevice::DrawFromRecipe(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const DrawTraceContext* trace, const std::function<bool()>& deviceCurrent) {
     PerformanceTimer timing("Vulkan.DrawFromRecipe");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto& counters = Recipes().kinds[static_cast<std::size_t>(RecipeKind::Draw)];
@@ -6850,7 +6986,8 @@ RecipeOutcome VulkanDevice::DrawFromRecipe(const Graphics::State& graphics, cons
         return RecipeOutcome::Rebuild;
     }
     const auto context = graphicsContext();
-    const auto outcome = Graphics::DrawWithRecipe(context, graphics, draw, shaders, snapshots, *recipe, trace);
+    const auto outcome = Graphics::DrawWithRecipe(context, graphics, draw, shaders, snapshots, *recipe, trace, deviceCurrent);
+    if (outcome.miss == Graphics::DrawRecipeMiss::RecorderLost) return RecipeOutcome::RecorderLost;
     if (!outcome.recorded) {
         switch (outcome.miss) {
             case Graphics::DrawRecipeMiss::NotRecordable: counters.precheckMisses[MissNotRecordable].fetch_add(1, std::memory_order_relaxed); break;

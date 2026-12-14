@@ -1153,46 +1153,59 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         const auto packedFloat = RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage);
         Require(!Faulted(packedFloat), name + ": an 11_11_10 float table T#, sampled through a float view, was classed as an integer image:\n" + packedFloat.log);
         Require(Group(packedFloat, 0) == Group(packedDirect, 0), name + ": the 11_11_10 float table T# disagrees with its direct control");
+        const auto uintImage = Image(UintTexels.data(), Format32UInt);
+        const auto sintImage = Image(SintTexels.data(), Format32SInt);
+        const auto directUint = RunDirect(device, PointClamp, uintImage);
+        Require(!Faulted(directUint), name + ": the direct uint control faulted");
+        RequireRed(directUint, 0, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, name + " direct uint texels");
+        auto borderTableCode = TableCode;
+        borderTableCode[18] = 0x40000000u;
+        auto borderTableSamplerCode = TableSamplerCode;
+        borderTableSamplerCode[20] = 0x40000000u;
+        const std::uint32_t expectedFloatBorder = border == 2u ? 0x3f800000u : 0u;
+        const std::uint32_t expectedIntBorder = border == 2u ? 1u : 0u;
         SetRecord(0, PointClamp, floatImage);
         SetRecord(1, sampler, floatImage);
+        SetRecord(2, sampler, uintImage);
+        SetRecord(3, sampler, sintImage);
         for (const bool tableImage : {false, true}) {
             const auto pair = name + (tableImage ? " table T#/table S#" : " direct T#/table S#");
             Keys[0] = 0;
             Keys[1] = 1;
             const auto inactiveSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            Require(inactiveSampler.bindlessHeap || Holds(inactiveSampler.samplerTable, sampler), pair + ": the inactive border S# was not included in the snapshot");
-            Require(!Faulted(inactiveSampler) && Group(inactiveSampler, 0) == Group(direct, 0), pair + ": an inactive rejected S# poisoned the active pair:\n" + inactiveSampler.log);
+            Require(inactiveSampler.bindlessHeap || Holds(inactiveSampler.samplerTable, sampler), pair + ": the border S# was not included in the snapshot");
+            Require(!Faulted(inactiveSampler) && Group(inactiveSampler, 0) == Group(direct, 0), pair + ": an inactive border S# changed the active pair:\n" + inactiveSampler.log);
             Keys[0] = 1;
             Keys[1] = 0;
-            const auto activeSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            if (border == 0u) {
-                Require(!Faulted(activeSampler) && Group(activeSampler, 0) == Group(direct, 0), pair + " selected float sampler returned different texels");
-            } else {
-                requireFault(activeSampler, "opaque white border", pair);
-            }
+            const auto activeFloatSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
+            Require(!Faulted(activeFloatSampler) && Group(activeFloatSampler, 0) == Group(direct, 0), pair + " float: active border S# faulted or returned wrong texels:\n" + activeFloatSampler.log);
+            const auto borderFloat = tableImage ? RunDirectCode(device, borderTableCode, PointClamp, floatImage) : RunDirectCode(device, borderTableSamplerCode, PointClamp, floatImage);
+            Require(!Faulted(borderFloat), pair + " float border: faulted:\n" + borderFloat.log);
+            RequireRed(borderFloat, 0, Lanes, [&](std::uint32_t) { return expectedFloatBorder; }, pair + " float border value");
+            Keys[0] = 2;
+            Keys[1] = 0;
+            const auto activeUintSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, uintImage) : RunDirectCode(device, TableSamplerCode, PointClamp, uintImage);
+            Require(!Faulted(activeUintSampler) && Group(activeUintSampler, 0) == Group(directUint, 0), pair + " uint: active border S# faulted or returned wrong texels:\n" + activeUintSampler.log);
+            const auto borderUint = tableImage ? RunDirectCode(device, borderTableCode, PointClamp, uintImage) : RunDirectCode(device, borderTableSamplerCode, PointClamp, uintImage);
+            Require(!Faulted(borderUint), pair + " uint border: faulted:\n" + borderUint.log);
+            RequireRed(borderUint, 0, Lanes, [&](std::uint32_t) { return expectedIntBorder; }, pair + " uint border value");
+            Keys[0] = 3;
+            Keys[1] = 0;
+            const auto borderSint = tableImage ? RunDirectCode(device, borderTableCode, PointClamp, sintImage) : RunDirectCode(device, borderTableSamplerCode, PointClamp, sintImage);
+            Require(!Faulted(borderSint), pair + " sint border: faulted:\n" + borderSint.log);
+            RequireRed(borderSint, 0, Lanes, [&](std::uint32_t) { return expectedIntBorder; }, pair + " sint border value");
         }
-        if (border == 0u) {
-            SetRecord(1, sampler, Image(UintTexels.data(), Format32UInt));
-            const auto integerSampler = RunDirectCode(device, TableCode, PointClamp, floatImage);
-            Require(!Faulted(integerSampler), name + " selected integer sampler faulted: " + integerSampler.log);
-            RequireRed(integerSampler, 0, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, name + " selected integer sampler texels");
-            SetRecord(0, sampler, floatImage);
-            const auto borderTexels = Run(device, OutsideTableCode, 2, Lanes, 64);
-            alignas(256) static constexpr auto directOutside = [] {
-                auto code = DirectCode;
-                code[12] = std::bit_cast<std::uint32_t>(2.0f);
-                return code;
-            }();
-            const auto floatBorder = RunDirectCode(device, directOutside, sampler, floatImage);
-            const auto integerBorder = RunDirectCode(device, directOutside, sampler, Image(UintTexels.data(), Format32UInt));
-            Require(!Faulted(borderTexels) && !Faulted(floatBorder) && !Faulted(integerBorder), name + " transparent-black border sampling faulted");
-            RequireRed(floatBorder, 0, Lanes, [](std::uint32_t) { return 0u; }, name + " out-of-range float texels");
-            RequireRed(integerBorder, 0, Lanes, [](std::uint32_t) { return 0u; }, name + " out-of-range integer texels");
-            Require(Group(borderTexels, 0) == Group(integerBorder, 0) && Group(borderTexels, 1) == Group(floatBorder, 0), name + " table and direct transparent-black border texels differ");
-        } else {
-            SetRecord(1, sampler, Image(UintTexels.data(), Format11_11_10UInt));
-            requireFault(RunDirectCode(device, TableCode, PointClamp, floatImage), "opaque white border", name + " packed integer image");
-        }
+        Keys[0] = 1;
+        Keys[1] = 2;
+        Keys[2] = 3;
+        const auto mixedBorder = Run(device, borderTableCode, 3, Lanes, 64);
+        Require(!Faulted(mixedBorder), name + " mixed-class table border: faulted:\n" + mixedBorder.log);
+        RequireRed(mixedBorder, 0, Lanes, [&](std::uint32_t) { return expectedFloatBorder; }, name + " mixed-class float border value");
+        RequireRed(mixedBorder, 1, Lanes, [&](std::uint32_t) { return expectedIntBorder; }, name + " mixed-class uint border value");
+        RequireRed(mixedBorder, 2, Lanes, [&](std::uint32_t) { return expectedIntBorder; }, name + " mixed-class sint border value");
+        Keys[2] = 0;
+        SetRecord(0, PointClamp, floatImage);
+        SetRecord(1, sampler, floatImage);
         const auto inactiveExec = Run(device, TableCutCode, 1, Lanes, 64);
         Require(inactiveExec.bindlessHeap || Holds(inactiveExec.samplerTable, sampler), name + ": the EXEC-clear border S# was not included in the snapshot");
         Require(!Faulted(inactiveExec) && std::all_of(inactiveExec.words.begin(), inactiveExec.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; }), name + ": the EXEC-clear border S# faulted or wrote output:\n" + inactiveExec.log);
@@ -2134,6 +2147,7 @@ void RunLayoutOnlyTests(AgcDriver::VulkanDevice& device) {
     const char* scan = std::getenv("APS5_IMAGE_TABLE_KEY_SCAN");
     Require(BindlessHeap() && scan != nullptr && std::string_view(scan) == "0", "layout-only table: needs APS5_BINDLESS_IMAGES=1 and APS5_IMAGE_TABLE_KEY_SCAN=0");
     const bool layoutOnly = std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") == nullptr;
+    Fill();
     std::fill(Root.begin(), Root.end(), 0u);
     SetEntry(0, Image(FloatTexels.data(), Format32Float));
     SetEntry(1, Image(UintTexels.data(), Format32UInt));

@@ -341,8 +341,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
-    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor)) {
-        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling; loads, stores and dimension queries through it stop at its last slice");
+    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
+        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling, mip-0 loads and dimension queries; stores, atomics and loads at a mip level through it are not implemented");
     }
     decoded.fmask = IsFmaskTextureFormat(format);
     if (decoded.fmask && !base.fmaskCompatible) return rejectImage(PoisonReason::Fmask, "FMASK requires a direct 32-bit image load");
@@ -539,6 +539,7 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> layoutShared{0};
     std::atomic<std::uint64_t> layoutVouched{0};
     std::atomic<std::uint64_t> resolutionCalls{0};
+    std::atomic<std::uint64_t> layoutShared{0};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -1647,6 +1648,7 @@ private:
 
     void ReadLayout(const TableColumn& column, ColumnRecords& records) {
         tableCounters().layoutOnly.fetch_add(1, std::memory_order_relaxed);
+        tables.layoutOnly = true;
         records.states.assign(records.keys, RecordState::Read);
         records.words.assign(records.keys, 0u);
         const bool memoized = TableSnapshotReuse() && records.keys != 0u;
@@ -2262,7 +2264,8 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
             snapshot.buffers.at(i).dwords[3] = 0u;
         }
         const auto decoded = decodeBufferDescriptor(snapshot.buffers.at(i));
-        if (decoded.Type() != 0u) {
+        if (decoded.Type() == 3u && (((snapshot.buffers.at(i).dwords[1] >> 31u) & 1u) != 0u || decoded.OutOfBounds() < 2u)) throw std::runtime_error("indexed shader buffer addressing is not implemented for this descriptor");
+        if (decoded.Type() != 0u && decoded.Type() != 3u) {
             const auto& words = snapshot.buffers.at(i).dwords;
             char detail[96];
             std::snprintf(detail, sizeof(detail), " (buffer %u V# %08x %08x %08x %08x) first used at pc 0x%x", i, words[0], words[1], words[2], words[3], buffer.firstUsePc);
@@ -2597,7 +2600,7 @@ void mixResolutionView(Mix& mix, const ImageResource& image) {
     mix(static_cast<std::uint64_t>(image.emulatedCompare) | static_cast<std::uint64_t>(image.table) << 32u);
     std::uint64_t flags = static_cast<std::uint64_t>(image.tableOperation);
     std::uint32_t bit = 8u;
-    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge}) flags |= static_cast<std::uint64_t>(value) << bit++;
+    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.cubeTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge}) flags |= static_cast<std::uint64_t>(value) << bit++;
     mix(flags);
 }
 
@@ -2820,7 +2823,7 @@ std::optional<StructuralFallback> resolveStructurally(const ShaderInfo& info, co
         if (info.samplers[resource].table == NoTable) continue;
         if (const auto fallback = visit(resource, info.samplers[resource].table, true)) return fallback;
     }
-    mapBound += std::min<std::size_t>(elementBound, Abi::ImageElementBudget) + std::min<std::size_t>(samplerBound, Abi::SamplerElementBudget / Abi::SamplerEntryElements);
+    mapBound += std::min<std::size_t>(elementBound, Abi::ImageElementBudget) + std::min<std::size_t>(samplerBound * Abi::SamplerBorderEntryElements, Abi::SamplerElementBudget);
     if (mapBound > Abi::MaxMapWords) return Fallback::Budget;
     const DescriptorValue none{};
     if (unmappedResource.has_value()) out.poison.push_back({none.dwords, none.dwordCount, *unmappedResource, PoisonReason::Unmapped});
@@ -3021,11 +3024,13 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
         } else if (const auto reduction = (words.dwords[0] >> 29u) & 3u; reduction == 1u || reduction == 2u) {
             record[Abi::SamplerRecordFlags] = poison(resource, PoisonReason::Reduction, &words);
         } else {
+            const bool hasBorder = Abi::SamplerClampsToBorder(words.dwords[0]);
+            const std::uint32_t entryElements = hasBorder ? Abi::SamplerBorderEntryElements : Abi::SamplerEntryElements;
             const auto hash = hashWords(std::span(words.dwords.data(), 4u), 0);
             auto index = samplerIndex.Find(hash, [&](std::uint32_t known) {
                 return std::equal(words.dwords.begin(), words.dwords.begin() + 4u, samplers[known].words.begin());
             });
-            if (!index.has_value() && samplers.size() + Abi::SamplerEntryElements > Abi::SamplerElementBudget) {
+            if (!index.has_value() && samplers.size() + entryElements > Abi::SamplerElementBudget) {
                 record[Abi::SamplerRecordFlags] = poison(resource, PoisonReason::Budget, &words);
             } else {
                 if (!index.has_value()) {
@@ -3040,8 +3045,17 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                             samplers.push_back(element);
                         }
                     }
+                    if (hasBorder) {
+                        ImageTableSamplerElement integerElement;
+                        std::copy_n(words.dwords.begin(), 4u, integerElement.words.begin());
+                        integerElement.compare = false;
+                        integerElement.point = true;
+                        integerElement.integerBorder = true;
+                        samplers.push_back(integerElement);
+                    }
                     samplerIndex.Insert(hash, *index);
                 }
+                record[Abi::SamplerRecordFlags] = hasBorder ? Abi::SamplerHasIntegerBorderFlag : 0u;
                 record[Abi::SamplerRecordElement] = *index;
             }
         }
@@ -3154,7 +3168,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
     out.map[Abi::HeaderElementFaults] = static_cast<std::uint32_t>(mapEnd);
     extendMap(elements.size());
     out.map[Abi::HeaderSamplerFaults] = static_cast<std::uint32_t>(mapEnd);
-    extendMap(samplers.size() / Abi::SamplerEntryElements);
+    extendMap(samplers.size());
     out.faults = static_cast<std::uint32_t>(expectedCount + static_cast<std::size_t>(std::count(outside.begin(), outside.end(), true)));
     if (decodes != 0u || decodesShared != 0u || columnHits != 0u || !assemble) {
         auto& totals = tableReuseTotals();
@@ -3247,6 +3261,10 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
     return std::move(*unassembled);
 }
 
+std::uint32_t ResourceMaterializer::ImageTableCount(const ShaderInfo& info) {
+    return imageTableCount(info);
+}
+
 std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool* shared, bool assemble) {
     const auto count = imageTableCount(info);
     if (count == 0u) {
@@ -3330,7 +3348,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 55, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 57, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -3360,9 +3378,10 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u));
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
-    mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
+    mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u) | (image.cubeTexelOffsetsOnly ? 256u : 0u));
     mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
     mix(image.narrowAtomicCompatible ? 1u : 0u);
+    mix(image.shortCubeCompatible ? 1u : 0u);
     mix(image.srgbDecodeFormats);
     mix(image.maxArrayLayers);
     mix(image.byElements);
@@ -3798,7 +3817,9 @@ BindlessFactsCounts ResourceMaterializer::BindlessFacts() {
     return {cache.identityHits.load(std::memory_order_relaxed), cache.contentHits.load(std::memory_order_relaxed), cache.built.load(std::memory_order_relaxed), cache.mismatches.load(std::memory_order_relaxed)};
 }
 
-std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageResource& image) {
+namespace {
+
+std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gcn) {
     if (image.targetMerge) return {image};
     const bool table = image.table != NoTable;
     if (table && image.tableOperation == TableOperation::Unsupported) return {};
@@ -3816,7 +3837,7 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         mode.shaderSwizzle = ShaderImageIdentitySwizzle;
         if (conversion == IrBufferFormat::Format11_11_10UNorm || conversion == IrBufferFormat::Format10_11_11UNorm || conversion == IrBufferFormat::Format11_11_10Float || conversion == IrBufferFormat::Format10_11_11Float) mode.shaderSwizzle = 0x2acu;
         modes.push_back(mode);
-        if (GcnGuestShaders()) {
+        if (gcn) {
             if (depth || conversion == FmaskExpansion || packed != IrBufferFormat::Invalid || image.byElements != 0u) return;
             const bool declaredArray = image.dimension == RdnaImageDimension::Dim2DArray;
             const auto offer = [&](RdnaImageDimension dimension) {
@@ -3878,6 +3899,12 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         }
         const bool cubeFaceStorage = image.written && !image.read && !image.atomic && image.mipMode != ImageMipMode::DynamicStorage;
         if (image.dimension == RdnaImageDimension::Dim2D && image.cubeFaceCompatible && !image.adjustedSample && (!storage || cubeFaceStorage) && !depth && (conversion == IrBufferFormat::Invalid || (storage && cubeFaceStorage)) && packed == IrBufferFormat::Invalid) {
+            auto face = mode;
+            face.dimension = RdnaImageDimension::Dim2DArray;
+            face.cube = true;
+            modes.push_back(face);
+        }
+        if (image.dimension == RdnaImageDimension::Dim2D && image.dimensionQueryOnly && !image.sampledOnly && image.shortCubeCompatible && !table && !storage) {
             auto face = mode;
             face.dimension = RdnaImageDimension::Dim2DArray;
             face.cube = true;
@@ -4053,10 +4080,20 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         modes = std::move(split);
     }
     if (modes.empty() && !table) throw std::runtime_error("image instruction has no supported runtime modes");
-    if (image.foldTexelOffsetsOnly && std::ranges::any_of(modes, [](const ImageResource& mode) { return UnnormalizedSampleMismatch(mode) == nullptr; })) {
-        std::erase_if(modes, [](const ImageResource& mode) { return UnnormalizedSampleMismatch(mode) != nullptr; });
+    const auto unnormalized = [](const ImageResource& mode) { return ResourceMaterializer::UnnormalizedSampleMismatch(mode) == nullptr; };
+    const auto takesOffsets = [&](const ImageResource& mode) { return mode.cube || (!image.cubeTexelOffsetsOnly && unnormalized(mode)); };
+    if (image.foldTexelOffsetsOnly && std::ranges::any_of(modes, takesOffsets)) {
+        std::erase_if(modes, [&](const ImageResource& mode) { return !takesOffsets(mode); });
+    } else if (image.foldTexelOffsetsOnly && std::ranges::any_of(modes, unnormalized)) {
+        std::erase_if(modes, [&](const ImageResource& mode) { return !unnormalized(mode); });
     }
     return modes;
+}
+
+}
+
+std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageResource& image) {
+    return runtimeImageModes(image, GcnGuestShaders());
 }
 
 bool ResourceMaterializer::NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor) {
@@ -4112,7 +4149,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (decoded.mipCount > (image.mipMode == ImageMipMode::DynamicStorage ? RuntimeAbi::StorageMipSlots : 1u)) return reject(PoisonReason::InvalidFormat, "runtime storage image mip capacity exceeded");
     if ((descriptorImageSwizzle(descriptor) & 06666u) == 0u && !decoded.fmask && !decoded.depthBits && decoded.conversionFormat == IrBufferFormat::Invalid && !decoded.srgbDecode) {
         for (std::uint32_t index = 0u; index < modes.size(); ++index) {
-            if (modes[index].constantSwizzle && modes[index].numericClass == decoded.numericClass) {
+            if (modes[index].constantSwizzle && modes[index].numericClass == decoded.numericClass && !image.cubeTexelOffsetsOnly) {
                 result.mode = index;
                 return result;
             }
@@ -4123,7 +4160,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     }
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
         const auto& mode = modes[index];
-        if (mode.constantSwizzle) continue;
+        if (mode.constantSwizzle || (image.cubeTexelOffsetsOnly && !mode.cube)) continue;
         if (((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) != emulated) continue;
         if (mode.numericClass == decoded.numericClass && mode.dimension == decoded.dimension && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows && mode.byTexelBytes == decoded.byTexelBytes) {
             result.mode = index;
@@ -4131,7 +4168,8 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         }
     }
     if (image.dimension == RdnaImageDimension::Dim1D && decoded.dimension != RdnaImageDimension::Dim1D) return reject(PoisonReason::Dimension, "image address has too few coordinate components");
-    if (image.foldTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample with a texel offset that is not a constant takes only images an unnormalized S# can sample without VK_KHR_maintenance8 and shaderImageGatherExtended");
+    if (image.cubeTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample or gather with a texel offset that is not a constant takes only cube images, whose texel offsets RDNA2 ignores, without VK_KHR_maintenance8 and shaderImageGatherExtended");
+    if (image.foldTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample with a texel offset that is not a constant takes only images an unnormalized S# can sample or cube images without VK_KHR_maintenance8 and shaderImageGatherExtended");
     const auto describe = [](IrTextureNumericClass numeric, RdnaImageDimension dimension, IrBufferFormat conversion, IrBufferFormat packed, bool cube, bool depthBits, bool depthUnorm16, bool srgb) {
         return "{class " + std::to_string(static_cast<int>(numeric)) + ", dim " + std::to_string(static_cast<int>(dimension)) + ", conversion " + std::to_string(static_cast<int>(conversion)) + ", packed " + std::to_string(static_cast<int>(packed)) + ", cube " + std::to_string(cube) + ", depthBits " + std::to_string(depthBits) + ", unorm16 " + std::to_string(depthUnorm16) + ", srgb " + std::to_string(srgb) + "}";
     };
@@ -4212,6 +4250,11 @@ std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info,
     return emulatedCompareState(info, snapshot, index);
 }
 
+std::uint32_t ResourceMaterializer::ShortCubeFaceLimit(const DescriptorValue& descriptor) {
+    if (!descriptorIsShortCube(descriptor)) return 0u;
+    return (descriptor.dwords[4] & 0x1fffu) - ((descriptor.dwords[4] >> 16u) & 0x1fffu) + 1u;
+}
+
 void ResourceMaterializer::MarkNarrowImageAtomics(IrProgram& program, bool enabled) {
     auto& resources = program.Resources();
     auto& images = resources.info.images;
@@ -4278,13 +4321,81 @@ void ResourceMaterializer::ApplyStaticInterface(IrProgram& program, bool nativeS
     PrepareImageModes(resources.info);
 }
 
+namespace {
+
+struct ImageModeKey {
+    ImageResource image;
+    bool gcn = false;
+    bool operator==(const ImageModeKey& other) const = default;
+};
+
+struct ImageModeKeyHash {
+    std::size_t operator()(const ImageModeKey& key) const {
+        const auto& image = key.image;
+        std::uint64_t hash = key.gcn ? 0x9e3779b97f4a7c15ull : 0xcbf29ce484222325ull;
+        const auto mix = [&hash](std::uint64_t value) { hash = (hash ^ value) * 0x100000001b3ull; };
+        for (const std::uint64_t value : {std::uint64_t{image.source}, std::uint64_t{image.firstUsePc}, static_cast<std::uint64_t>(image.resourceClass), static_cast<std::uint64_t>(image.numericClass), static_cast<std::uint64_t>(image.dimension), static_cast<std::uint64_t>(image.mipMode), std::uint64_t{image.mipCount}, static_cast<std::uint64_t>(image.conversionFormat), std::uint64_t{image.shaderSwizzle}, static_cast<std::uint64_t>(image.packedFormat), std::uint64_t{image.srgbDecodeFormats}, std::uint64_t{image.table}, static_cast<std::uint64_t>(image.tableOperation), std::uint64_t{image.maxArrayLayers}, std::uint64_t{image.byElements}, std::uint64_t{image.byComponents}, std::uint64_t{image.emulatedCompare}}) {
+            mix(value);
+        }
+        std::uint64_t flags = 0;
+        for (const bool flag : {image.read, image.written, image.atomic, image.atomic64, image.narrowAtomicCompatible, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.nestedTable, image.targetMerge, image.overwrite.proved}) {
+            flags = flags << 1u | (flag ? 1u : 0u);
+        }
+        mix(flags);
+        mix(image.overwrite.fullGroups);
+        for (const auto& axis : image.overwrite.axes) {
+            for (const std::uint64_t value : {std::uint64_t{axis.groupAxis}, std::uint64_t{axis.tile}, std::uint64_t{axis.offsetRegister}, std::uint64_t{axis.boundRegister}, std::uint64_t{axis.boundImmediate}, std::uint64_t{axis.maxLane}}) mix(value);
+        }
+        for (const auto& range : image.overwrite.ranges) {
+            for (const std::uint64_t value : {std::uint64_t{range.groupAxis}, std::uint64_t{range.scale}, static_cast<std::uint64_t>(static_cast<std::uint32_t>(range.minLane)), static_cast<std::uint64_t>(static_cast<std::uint32_t>(range.maxLane)), std::uint64_t{range.bits}}) mix(value);
+        }
+        return static_cast<std::size_t>(hash ^ (hash >> 32u));
+    }
+};
+
+using ImageModes = std::vector<ImageResource>;
+
+struct ImageModeCache {
+    std::mutex mutex;
+    std::unordered_map<ImageModeKey, std::weak_ptr<const ImageModes>, ImageModeKeyHash> interned;
+};
+
+ImageModeCache& imageModeCache() {
+    static auto* const cache = new ImageModeCache;
+    return *cache;
+}
+
+}
+
+ImageModeList ResourceMaterializer::SharedRuntimeImageModes(const ImageResource& image) {
+    auto& cache = imageModeCache();
+    const ImageModeKey key{image, GcnGuestShaders()};
+    {
+        std::lock_guard lock(cache.mutex);
+        if (const auto found = cache.interned.find(key); found != cache.interned.end()) {
+            if (auto modes = found->second.lock()) return ImageModeList(std::move(modes));
+        }
+    }
+    auto built = std::make_unique<const ImageModes>(runtimeImageModes(image, key.gcn));
+    std::shared_ptr<const ImageModes> modes(built.release(), [key](const ImageModes* released) {
+        {
+            auto& owner = imageModeCache();
+            std::lock_guard lock(owner.mutex);
+            if (const auto found = owner.interned.find(key); found != owner.interned.end() && found->second.expired()) owner.interned.erase(found);
+        }
+        delete released;
+    });
+    std::lock_guard lock(cache.mutex);
+    auto& slot = cache.interned[key];
+    if (auto existing = slot.lock()) return ImageModeList(std::move(existing));
+    slot = modes;
+    return ImageModeList(std::move(modes));
+}
+
 void ResourceMaterializer::PrepareImageModes(ShaderInfo& info) {
     info.runtimeImageModes.clear();
     info.runtimeImageModes.reserve(info.images.size());
-    for (const auto& image : info.images) {
-        info.runtimeImageModes.push_back(RuntimeImageModes(image));
-        info.runtimeImageModes.back().shrink_to_fit();
-    }
+    for (const auto& image : info.images) info.runtimeImageModes.push_back(SharedRuntimeImageModes(image));
 }
 
 namespace {
@@ -4432,17 +4543,28 @@ void buildCompactPlan(IrResourcePlan& plan) {
     const auto idOf = [&](const IrValue* value, std::uint32_t& id) {
         if (value == nullptr) return false;
         const auto* resolved = value->Resolve();
+        if (resolved != value) return false;
         id = resolved->Id();
         return id < plan.valueStorage.Size() && &plan.valueStorage[id] == resolved;
     };
     try {
+        std::unordered_map<const IrBlock*, std::uint32_t> blockIndices;
+        blockIndices.reserve(plan.blockStorage.size());
+        compact.phiBlockIds.reserve(plan.blockStorage.size());
+        for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) {
+            if (plan.blockStorage[index] == nullptr) return;
+            blockIndices.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
+            compact.phiBlockIds.push_back(plan.blockStorage[index]->Id());
+        }
         compact.values.reserve(plan.valueStorage.Size());
         std::size_t argumentCount = 0;
         for (const auto& stored : plan.valueStorage) argumentCount += stored.ArgumentCount();
         compact.arguments.reserve(argumentCount);
-        for (const auto& stored : plan.valueStorage) {
-            const auto* value = &stored;
-            if (value->ArgumentCount() > 0xffu) return;
+        for (std::size_t valueIndex = 0; valueIndex < plan.valueStorage.Size(); ++valueIndex) {
+            const auto* value = &plan.valueStorage[valueIndex];
+            if (value->Id() != valueIndex || value->IsIdentity() || value->ArgumentCount() > 0xffu) return;
+            const auto bank = static_cast<std::uint32_t>(value->Register().bank);
+            if (bank > 0xfu) return;
             CompactPlanValue entry;
             entry.immediate = value->ImmediateU64();
             entry.flags = value->Flags<std::uint64_t>();
@@ -4451,11 +4573,21 @@ void buildCompactPlan(IrResourcePlan& plan) {
             entry.type = value->Type();
             entry.opcode = value->Opcode();
             entry.argumentCount = static_cast<std::uint8_t>(value->ArgumentCount());
+            entry.registerBank = static_cast<std::uint8_t>(bank);
             entry.hasImmediate = value->HasImmediate();
             for (std::size_t index = 0; index < value->ArgumentCount(); index++) {
                 std::uint32_t id = 0;
                 if (!idOf(value->Argument(index), id)) return;
                 compact.arguments.push_back(id);
+            }
+            if (value->IsPhi()) {
+                if (value->PhiBlockCount() != value->ArgumentCount()) return;
+                entry.firstPhiBlock = static_cast<std::uint32_t>(compact.phiBlocks.size());
+                for (std::size_t index = 0; index < value->ArgumentCount(); ++index) {
+                    const auto found = blockIndices.find(value->PhiBlock(index));
+                    if (found == blockIndices.end()) return;
+                    compact.phiBlocks.push_back(found->second);
+                }
             }
             compact.values.push_back(entry);
         }
@@ -4474,6 +4606,10 @@ void buildCompactPlan(IrResourcePlan& plan) {
         compact.conditions.assign(plan.controlFlow.size(), CompactResourcePlan::NoValue);
         for (std::size_t block = 0; block < plan.controlFlow.size(); block++) {
             if (plan.controlFlow[block].condition != nullptr && !idOf(plan.controlFlow[block].condition, compact.conditions[block])) return;
+        }
+        compact.uniformFillValues.fill(CompactResourcePlan::NoValue);
+        for (std::size_t index = 0; index < plan.uniformFill.values.size(); ++index) {
+            if (plan.uniformFill.values[index] != nullptr && !idOf(plan.uniformFill.values[index], compact.uniformFillValues[index])) return;
         }
     } catch (const std::exception&) {
         return;
@@ -4544,6 +4680,17 @@ IrResourcePlan ResourceMaterializer::ExtractPlan(const IrProgram& program) const
 void ResourceMaterializer::CompactPlan(IrResourcePlan& plan) {
     plan.compact = {};
     buildCompactPlan(plan);
+}
+
+void ResourceMaterializer::DropIrStorage(IrResourcePlan& plan) {
+    if (plan.compact.values.empty()) return;
+    for (auto& source : plan.descriptorSources) source.dwords.fill(nullptr);
+    for (auto& block : plan.controlFlow) block.condition = nullptr;
+    for (auto& read : plan.srtReads) read.value = nullptr;
+    plan.uniformFill.values.fill(nullptr);
+    plan.valueStorage = {};
+    plan.blockStorage.clear();
+    plan.blockStorage.shrink_to_fit();
 }
 
 void ResourceMaterializer::Materialize(const IrResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot) const {

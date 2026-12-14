@@ -20,13 +20,13 @@ struct NanSpeculationConfig;
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 122;
+inline constexpr std::uint32_t FormatVersion = 125;
 inline constexpr std::uint32_t OldestForeignFormatVersion = 100;
-// Formats 105 to 121 were written by builds whose layouts this reader does not know.
 inline constexpr std::uint32_t LastEarlierLayoutFormatVersion = 104;
+inline constexpr std::uint32_t PreviousFormatVersion = 122;
 
 [[nodiscard]] constexpr bool ReadableForeignFormat(std::uint32_t format) {
-    return (format >= OldestForeignFormatVersion && format <= LastEarlierLayoutFormatVersion) || format == FormatVersion;
+    return (format >= OldestForeignFormatVersion && format <= LastEarlierLayoutFormatVersion) || format == PreviousFormatVersion || format == FormatVersion;
 }
 
 enum class LoadStatus {
@@ -122,9 +122,6 @@ enum class EntryKind { Variant, Plan };
 // every source version whose key layout is the same.
 [[nodiscard]] std::vector<std::byte> VersionlessKey(std::span<const std::byte> key);
 
-// The file in a version folder that says its translation requests are in the translation request
-// store, and the lock an import holds while it reads the folder. Housekeeping deletes an old folder
-// by count (APS5_SHADER_CACHE_KEEP_VERSIONS) only with the first and without the second.
 inline constexpr std::string_view CapturedMarker = "captured";
 inline constexpr std::string_view ImportLock = "import.lock";
 

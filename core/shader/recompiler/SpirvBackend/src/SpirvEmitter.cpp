@@ -369,9 +369,12 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     }() : 0u;
     const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
     state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane && !faults &&
-        program.Resources().stage == IrShaderStage::Compute && program.WaveSize() == 32u &&
+        program.Resources().stage == IrShaderStage::Compute && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
         target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
+    state.narrowWave = program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !state.requirements.computeDerivatives && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
+    if (state.narrowWave) state.requirements.subgroupLocalInvocationId = true;
     state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
+    state.allowBdaLookupUnroll = target.allowBdaLookupUnroll;
     if (state.spannedWave) {
         state.requirements.subgroupLocalInvocationId = true;
         state.requirements.subgroupBallot = true;

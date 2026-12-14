@@ -229,14 +229,14 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.follows = texture->ViewsStorageImage() && !resolution.perUse ? static_cast<const void*>(texture->StorageSource()) : nullptr;
     if (state->samplerClass != Heap::NoSamplerClass) {
         const bool table = state->samplerClass == Heap::TableSamplerClass;
-        auto descriptor = DecodeSamplerResource(state->sampler, false, !table, false);
+        const bool integerBorder = table ? state->integerImage : state->integerBorder;
+        auto descriptor = DecodeSamplerResource(state->sampler, false, !table, integerBorder);
         const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        const bool integerBorder = border && IntegerFormat(texture->ViewFormat());
-        if (integerBorder) descriptor.borderColor = DecodeSamplerResource(state->sampler, false, !table, true).borderColor;
         descriptor.compareEnable = state->depthCompare;
         if (table) {
             Sampler::Validate(context, descriptor);
             Require(!Sampler::ShaderAppliesLodBias(descriptor), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
+            Require(!Sampler::ReadsOpaqueBlackBorder(descriptor), "a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
             Require(!state->opaqueWhite || FourComponentFormat(texture->ViewFormat()), OpaqueWhiteRefusal);
         }
         Require(!border || integerBorder == state->integerImage, "a bindless entry's host view and its runtime mode disagree on whether its texels are integers, so the numeric class of its sampler's border color is unknown, which is not implemented");

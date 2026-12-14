@@ -290,7 +290,9 @@ void SharedPackTest(const std::filesystem::path& directory) {
     std::ofstream(older / Binaries::FileName, std::ios::binary) << "pack of an older version";
     const auto path = Binaries::DefaultPath();
     std::error_code error;
-    Require(std::filesystem::equivalent(path.parent_path(), directory, error) && !error && path.filename() == Binaries::FileName, "the pipeline binary pack is not at the cache root: " + path.string());
+    auto plain = path.string();
+    if (plain.starts_with(R"(\\?\)")) plain.erase(0, 4);
+    Require(path.filename() == Binaries::FileName && std::filesystem::equivalent(std::filesystem::path(plain), directory / Binaries::FileName, error) && !error, "the pipeline binary pack is not at the cache root: " + path.string() + (error ? " (" + error.message() + ")" : std::string()));
     Require(ReadText(path) == "pack of an older version", "the pack of the newest other version was not copied to the cache root");
     Require(ReadText(older / Binaries::FileName) == "pack of an older version", "taking an older version's pack removed it from its folder");
     std::filesystem::remove(path);

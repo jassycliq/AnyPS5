@@ -1,0 +1,186 @@
+#include "MemoryCensus.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
+#include <algorithm>
+#include <cstring>
+#include <iterator>
+
+namespace AgcDriverTools {
+
+using AgcDriver::FrameCall;
+using AgcDriver::FrameCallKind;
+using AgcDriver::FrameCaptureReader;
+using AgcDriver::FrameMemoryChunk;
+using AgcDriver::FrameMemoryKind;
+
+namespace {
+
+constexpr std::uint32_t EopReleaseWords = 8;
+constexpr std::uint32_t EopReleaseOpcode = 0x49;
+
+bool submitsFlip(const FrameCall& call, const std::set<std::uint32_t>& tokens, CapturedPages& memory) {
+    if (call.queue != 0) return false;
+    for (std::uint64_t at = 0; at < call.size;) {
+        const auto address = call.address + at * sizeof(std::uint32_t);
+        const auto header = memory.Word(address);
+        if (!header) return false;
+        if (*header == AgcDriver::FlipPacketHeader) return true;
+        const auto words = AgcDriver::Pm4::PacketWords(*header);
+        if (words == EopReleaseWords && (*header >> 30u) == 3u && ((*header >> 8u) & 0xffu) == EopReleaseOpcode) {
+            const auto token = memory.Word(address + 7 * sizeof(std::uint32_t));
+            if (token && tokens.contains(*token)) return true;
+        }
+        at += words;
+    }
+    return false;
+}
+
+std::vector<CensusRange> censusRanges(const FrameCaptureReader& reader) {
+    std::vector<CensusRange> ranges;
+    bool deltas = false;
+    for (const auto& chunk : reader.Chunks()) {
+        deltas = deltas || chunk.kind == FrameMemoryKind::Delta;
+        if (chunk.kind == FrameMemoryKind::Range) ranges.push_back({chunk.address, chunk.bytes, 0, chunk.rangeKind, chunk.protection, chunk.access, deltas});
+    }
+    std::ranges::sort(ranges, {}, &CensusRange::address);
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Snapshot) continue;
+        const auto end = chunk.address + chunk.bytes;
+        auto range = std::ranges::upper_bound(ranges, chunk.address, {}, &CensusRange::address);
+        if (range != ranges.begin()) --range;
+        for (; range != ranges.end() && range->address < end; ++range) {
+            const auto first = std::max(chunk.address, range->address);
+            const auto last = std::min(end, range->address + range->bytes);
+            if (first < last) range->storedBytes += last - first;
+        }
+    }
+    return ranges;
+}
+
+}
+
+CapturedPages::CapturedPages(const FrameCaptureReader& reader) : reader(reader) {
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Snapshot) snapshots.push_back(&chunk);
+    }
+    std::ranges::sort(snapshots, {}, &FrameMemoryChunk::address);
+}
+
+const std::vector<std::byte>& CapturedPages::load(const FrameMemoryChunk& chunk) {
+    if (cached != &chunk) {
+        data = reader.Read(chunk);
+        cached = &chunk;
+    }
+    return data;
+}
+
+CapturedPages::Content& CapturedPages::page(std::uint64_t address, bool& known) {
+    const auto [found, inserted] = pages.try_emplace(address);
+    known = !inserted;
+    if (!inserted) return found->second;
+    found->second.fill(std::byte{0});
+    const auto end = address + CensusPageBytes;
+    auto snapshot = std::ranges::upper_bound(snapshots, address, {}, &FrameMemoryChunk::address);
+    if (snapshot != snapshots.begin()) --snapshot;
+    for (; snapshot != snapshots.end() && (*snapshot)->address < end; ++snapshot) {
+        const auto& chunk = **snapshot;
+        const auto first = std::max(address, chunk.address);
+        const auto last = std::min(end, chunk.address + chunk.bytes);
+        if (first >= last) continue;
+        std::memcpy(found->second.data() + (first - address), load(chunk).data() + (first - chunk.address), static_cast<std::size_t>(last - first));
+        known = true;
+    }
+    return found->second;
+}
+
+CensusPage CapturedPages::Store(std::uint64_t address, std::span<const std::byte> bytes, bool late) {
+    bool known = false;
+    const auto offset = static_cast<std::size_t>(address % CensusPageBytes);
+    auto& content = page(address - offset, known);
+    CensusPage result;
+    result.bytes = static_cast<std::uint32_t>(bytes.size());
+    result.fresh = late && !known;
+    for (std::size_t at = 0; at < bytes.size();) {
+        const auto line = std::min(CensusLineBytes - (offset + at) % CensusLineBytes, bytes.size() - at);
+        const auto* const before = content.data() + offset + at;
+        const auto* const after = bytes.data() + at;
+        if (std::memcmp(before, after, line) != 0) {
+            std::uint32_t changed = 0;
+            for (std::size_t index = 0; index < line; ++index) changed += before[index] != after[index] ? 1u : 0u;
+            result.changedBytes += changed;
+            ++result.changedLines;
+        }
+        at += line;
+    }
+    std::memcpy(content.data() + offset, bytes.data(), bytes.size());
+    return result;
+}
+
+std::optional<std::uint32_t> CapturedPages::Word(std::uint64_t address) {
+    const auto offset = static_cast<std::size_t>(address % CensusPageBytes);
+    if (offset > CensusPageBytes - sizeof(std::uint32_t)) return std::nullopt;
+    if (const auto found = pages.find(address - offset); found != pages.end()) {
+        std::uint32_t value = 0;
+        std::memcpy(&value, found->second.data() + offset, sizeof(value));
+        return value;
+    }
+    auto snapshot = std::ranges::upper_bound(snapshots, address, {}, &FrameMemoryChunk::address);
+    if (snapshot == snapshots.begin()) return std::nullopt;
+    const auto& chunk = **std::prev(snapshot);
+    if (address - chunk.address > chunk.bytes || chunk.bytes - (address - chunk.address) < sizeof(std::uint32_t)) return std::nullopt;
+    std::uint32_t value = 0;
+    std::memcpy(&value, load(chunk).data() + (address - chunk.address), sizeof(value));
+    return value;
+}
+
+MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader) {
+    MemoryCensus census;
+    census.ranges = censusRanges(reader);
+    CapturedPages memory(reader);
+    std::map<std::uint64_t, std::vector<const FrameMemoryChunk*>> groups;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Delta) groups[chunk.group].push_back(&chunk);
+    }
+    const auto late = [&](std::uint64_t address) {
+        const auto next = std::ranges::upper_bound(census.ranges, address, {}, &CensusRange::address);
+        if (next == census.ranges.begin()) return false;
+        const auto& range = *std::prev(next);
+        return range.late && address - range.address < range.bytes;
+    };
+    std::set<std::uint32_t> tokens;
+    bool window = false;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind == FrameCallKind::ReserveEopFlip) tokens.insert(static_cast<std::uint32_t>(call.values.at(4)));
+        if (call.kind == FrameCallKind::FrameStart) window = true;
+        if (!window) continue;
+        if (call.kind == FrameCallKind::Memory) {
+            CensusWrites writes{call.values.at(0), call.ordinal, census.frames, call.accepted, call.completed, call.timeNs, call.values.size() < 2 ? 0 : call.values[1], {}};
+            if (const auto found = groups.find(writes.group); found != groups.end()) {
+                for (const auto* chunk : found->second) {
+                    const auto bytes = reader.Read(*chunk);
+                    for (std::size_t at = 0; at < bytes.size();) {
+                        const auto address = chunk->address + at;
+                        const auto offset = static_cast<std::size_t>(address % CensusPageBytes);
+                        const auto count = std::min(CensusPageBytes - offset, bytes.size() - at);
+                        const auto stored = memory.Store(address, std::span(bytes).subspan(at, count), late(address));
+                        auto& page = writes.pages[address - offset];
+                        page.bytes += stored.bytes;
+                        page.changedBytes += stored.changedBytes;
+                        page.changedLines += stored.changedLines;
+                        page.fresh = page.fresh || stored.fresh;
+                        at += count;
+                    }
+                }
+            }
+            census.writes.push_back(std::move(writes));
+            continue;
+        }
+        if (call.kind != FrameCallKind::Submit && call.kind != FrameCallKind::Flip) continue;
+        const bool flip = call.kind == FrameCallKind::Flip || submitsFlip(call, tokens, memory);
+        census.submits.push_back({call.ordinal, census.frames, call.address, call.size, call.accepted, call.completed, call.timeNs, call.queue, flip});
+        census.frames += flip ? 1 : 0;
+    }
+    return census;
+}
+
+}

@@ -1196,6 +1196,16 @@ if(MINGW)
 endif()
 configure_windows_unwind(agc_pm4_replay)
 
+add_executable(agc_memory_census EXCLUDE_FROM_ALL
+        tools/MemoryCensus.cpp
+        tools/MemoryCensusMain.cpp
+        Execution/src/FrameCapture.cpp
+)
+target_include_directories(agc_memory_census PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(agc_memory_census PRIVATE libc libzstd_static)
+set_target_properties(agc_memory_census PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_memory_census)
+
 if(MINGW)
     get_filename_component(replayCompilerDirectory "${CMAKE_CXX_COMPILER}" DIRECTORY)
     foreach(replayTool IN ITEMS agc_shader_replay agc_pm4_replay)

@@ -1,0 +1,11 @@
+add_test_executable(agc_memory_census_tests tests/MemoryCensus.cpp tools/MemoryCensus.cpp Execution/src/FrameCapture.cpp)
+target_include_directories(agc_memory_census_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(agc_memory_census_tests PRIVATE libc libzstd_static)
+set_target_properties(agc_memory_census_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_memory_census_tests)
+add_test(NAME agc_memory_census COMMAND agc_memory_census_tests)
+set_tests_properties(agc_memory_census PROPERTIES TIMEOUT 30)
+if(WIN32)
+    set_tests_properties(agc_memory_census PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()

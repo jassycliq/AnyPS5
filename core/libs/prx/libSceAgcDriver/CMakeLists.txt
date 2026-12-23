@@ -1184,6 +1184,15 @@ endif()
 set_target_properties(agc_frame_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_frame_replay)
 
+add_executable(agc_shader_census EXCLUDE_FROM_ALL
+        tools/ShaderCensus.cpp
+        Execution/src/FrameCapture.cpp
+)
+target_include_directories(agc_shader_census PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_shader_census PRIVATE shader_reference libc libzstd_static)
+set_target_properties(agc_shader_census PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_shader_census)
+
 add_executable(agc_pm4_replay EXCLUDE_FROM_ALL
         tools/Pm4Replay.cpp
         tools/Pm4Analysis.cpp

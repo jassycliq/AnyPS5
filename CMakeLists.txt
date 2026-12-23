@@ -458,6 +458,9 @@ if(BUILD_TESTING)
         add_test(NAME shader_stutter COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_stutter.py)
         set_tests_properties(shader_stutter PROPERTIES TIMEOUT 30)
+        add_test(NAME shader_census COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_census.py)
+        set_tests_properties(shader_census PROPERTIES TIMEOUT 30)
         add_test(NAME sync_dependencies COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_sync_dependencies.py)
         set_tests_properties(sync_dependencies PROPERTIES TIMEOUT 30)
@@ -1483,6 +1486,7 @@ if(WIN32 OR APPLE OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANYPS5_ENABLE_A
 endif()
 
 add_subdirectory(core/shader/recompiler)
+add_subdirectory(core/shader/reference)
 add_subdirectory(core/Decoder/Jpeg)
 add_subdirectory(core/Decoder/Png)
 add_subdirectory(core/libs)

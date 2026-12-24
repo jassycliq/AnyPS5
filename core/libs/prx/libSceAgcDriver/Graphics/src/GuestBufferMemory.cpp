@@ -12317,10 +12317,23 @@ std::shared_ptr<Buffer> changedCopySnapshot(const Context& context, std::size_t 
 
 std::shared_ptr<Buffer> hostCopySnapshot(const Context& context, std::size_t bytes, bool addressed) {
     static std::atomic<std::uint64_t> made{0};
+    static std::atomic<std::uint64_t> uncached{0};
+    static std::atomic<std::uint64_t> live{0};
+    static std::atomic<std::uint64_t> peak{0};
     try {
-        auto snapshot = std::make_shared<Buffer>(context, bytes, gpuCopyUsage(context, addressed), copyBufferProperties(false));
-        if (const auto count = made.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(count)) std::fprintf(stderr, "[buffers] copy-back snapshot of %zu bytes made in host memory, the device-local heap had no room for it (%llu so far)\n", bytes, static_cast<unsigned long long>(count));
-        return snapshot;
+        auto buffer = std::make_shared<Buffer>(context, bytes, gpuCopyUsage(context, addressed), copyBufferProperties(false));
+        const bool cached = buffer->MemoryType() < context.memory.memoryTypeCount && (context.memory.memoryTypes[buffer->MemoryType()].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        const auto now = live.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        for (auto seen = peak.load(std::memory_order_relaxed); now > seen && !peak.compare_exchange_weak(seen, now, std::memory_order_relaxed);) {}
+        const auto count = made.fetch_add(1, std::memory_order_relaxed) + 1;
+        const auto notCached = cached ? uncached.load(std::memory_order_relaxed) : uncached.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (std::has_single_bit(count)) std::fprintf(stderr, "[buffers] copy-back snapshot of %zu bytes made in host memory, the device-local heap had no room for it (%llu so far)\n", bytes, static_cast<unsigned long long>(count));
+        if (std::has_single_bit(count) || (!cached && (notCached <= 64 || std::has_single_bit(notCached)))) std::fprintf(stderr, "[host-heap] snapshot %llu of %zu bytes in memory type %u (%s); %llu of %llu not cached; live %llu MiB, peak %llu MiB\n", static_cast<unsigned long long>(count), bytes, buffer->MemoryType(), cached ? "cached" : "not cached", static_cast<unsigned long long>(notCached), static_cast<unsigned long long>(count), static_cast<unsigned long long>(now >> 20u), static_cast<unsigned long long>(peak.load(std::memory_order_relaxed) >> 20u));
+        auto* snapshot = buffer.get();
+        return std::shared_ptr<Buffer>(snapshot, [owner = std::move(buffer), bytes](Buffer*) mutable {
+            owner.reset();
+            live.fetch_sub(bytes, std::memory_order_relaxed);
+        });
     } catch (const std::exception& error) {
         static std::atomic<int> reported{0};
         if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[buffers] copy-back snapshot of %zu bytes refused in host memory too: %s\n", bytes, error.what());

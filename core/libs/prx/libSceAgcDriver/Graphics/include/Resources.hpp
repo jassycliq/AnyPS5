@@ -26,6 +26,7 @@ public:
     std::span<std::byte> Bytes();
     std::size_t Size() const { return size; }
     bool Mapped() const { return mapping != nullptr; }
+    std::uint32_t MemoryType() const { return memoryType; }
     void Invalidate();
 
 private:

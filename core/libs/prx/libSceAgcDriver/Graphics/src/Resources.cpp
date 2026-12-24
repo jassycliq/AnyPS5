@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <exception>
 #ifdef __APPLE__
@@ -60,7 +61,37 @@ VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsage
 
 }
 
-Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) : Buffer(context, size, usage, properties, false) {}
+namespace {
+
+void noteNonCachedHostBuffer(const Context& context, std::uint32_t type, VkMemoryPropertyFlags properties, std::size_t bytes, VkBufferUsageFlags usage, const void* caller) {
+    constexpr VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (properties != coherent || type >= context.memory.memoryTypeCount || (context.memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0) return;
+    std::optional<std::uint32_t> cachedHeap;
+    for (std::uint32_t index = 0; index < context.memory.memoryTypeCount && !cachedHeap; ++index) {
+        if ((context.memory.memoryTypes[index].propertyFlags & (coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) == (coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) cachedHeap = context.memory.memoryTypes[index].heapIndex;
+    }
+    if (!cachedHeap) return;
+    static std::atomic<std::uint64_t> count{0};
+    static std::atomic<std::uint64_t> total{0};
+    const auto made = count.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto sum = total.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    if (made > 16 && !std::has_single_bit(made)) return;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    if (context.memoryProperties2 != nullptr && context.physical != VK_NULL_HANDLE) reported = context.ReportedBudget();
+    std::fprintf(stderr, "[host-heap] a host buffer of %zu bytes (usage 0x%x, caller %p, CopyBuffer at %p) is in non-cached memory type %u (heap %u): the CPU reads it uncached; cached heap %u at %llu of %llu MiB (%llu such buffers, %llu MiB)\n", bytes, static_cast<unsigned>(usage), caller, reinterpret_cast<const void*>(&CopyBuffer), type,
+        context.memory.memoryTypes[type].heapIndex, *cachedHeap, static_cast<unsigned long long>(reported.heapUsage[*cachedHeap] >> 20u), static_cast<unsigned long long>(reported.heapBudget[*cachedHeap] >> 20u), static_cast<unsigned long long>(made), static_cast<unsigned long long>(sum >> 20u));
+}
+
+}
+
+Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) : Buffer(context, size, usage, properties, false) {
+#if defined(__GNUC__) || defined(__clang__)
+    const void* caller = __builtin_return_address(0);
+#else
+    const void* caller = nullptr;
+#endif
+    noteNonCachedHostBuffer(this->context, memoryType, this->properties, size, this->usage, caller);
+}
 
 std::shared_ptr<Buffer> Buffer::WithinDeviceLocalHeadroom(const Context& context, std::size_t size, VkBufferUsageFlags usage) {
     std::shared_ptr<Buffer> buffer(new Buffer(context, size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true));

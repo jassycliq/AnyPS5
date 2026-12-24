@@ -9,6 +9,8 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <span>
 #include <string_view>
@@ -181,6 +183,12 @@ void BindlessTable::Publish(Recorder& recorder) {
                     rings->free.pop_back();
                 } else {
                     ring = std::make_shared<Buffer>(context, RingWords(ringCapacity) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+                    static std::atomic<std::uint64_t> ringsMade{0};
+                    static std::atomic<std::uint64_t> ringBytes{0};
+                    const auto ringSize = RingWords(ringCapacity) * sizeof(std::uint32_t);
+                    const auto madeRings = ringsMade.fetch_add(1, std::memory_order_relaxed) + 1;
+                    const auto madeBytes = ringBytes.fetch_add(ringSize, std::memory_order_relaxed) + ringSize;
+                    std::fprintf(stderr, "[host-heap] bindless miss ring %llu made: %zu bytes for %u records; %llu rings, %llu MiB, kept for reuse and never freed\n", static_cast<unsigned long long>(madeRings), static_cast<std::size_t>(ringSize), static_cast<unsigned>(ringCapacity), static_cast<unsigned long long>(madeRings), static_cast<unsigned long long>(madeBytes >> 20u));
                 }
             }
             std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));

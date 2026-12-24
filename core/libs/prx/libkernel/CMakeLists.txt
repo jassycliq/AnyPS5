@@ -1523,7 +1523,9 @@ if(BUILD_TESTING)
         set_tests_properties(guest_semaphore_trace PROPERTIES TIMEOUT 20)
         add_test_executable(semaphore_trace_ring_tests
             ${LIBS_INCLUDE_DIR}/tests/SemaphoreTraceRing.cpp
+            ${LIBS_INCLUDE_DIR}/tests/WaitNotesStandalone.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Semaphore/src/Semaphore.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Pthread/src/WaitNotes.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Time/TimedWait.cpp)
         target_include_directories(semaphore_trace_ring_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(semaphore_trace_ring_tests PRIVATE Threads::Threads libc)

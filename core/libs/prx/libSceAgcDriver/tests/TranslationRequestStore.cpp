@@ -270,7 +270,10 @@ int runRecord(const std::filesystem::path& store, bool second) {
 }
 
 int RunSelf(const char* self, const char* mode, const std::filesystem::path& store) {
-    const std::string command = "\"\"" + std::string(self) + "\" " + mode + " \"" + store.string() + "\"\"";
+    auto command = "\"" + std::string(self) + "\" " + mode + " \"" + store.string() + "\"";
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
     return std::system(command.c_str());
 }
 

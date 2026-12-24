@@ -1729,13 +1729,14 @@ IndirectRecordReads& RecordReads() {
     return *reads;
 }
 
-void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu, bool gpuPath) {
+void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu, bool leaseFree) {
     if (variant == 0) return;
     auto& reads = RecordReads();
     std::lock_guard lock(reads.mutex);
     reads.onCpu[variant] = onCpu;
-    // Only the GPU-side path reads no records on the CPU, so it alone ends the early finish.
-    if (gpuPath) reads.leaseWait.erase(variant);
+    // A draw whose records are settled takes the GPU-side path while a writing lease is pending, so an
+    // early finish would only make it wait: both paths end it.
+    if (leaseFree) reads.leaseWait.erase(variant);
 }
 
 void NoteIndirectLeaseWait(std::uint64_t variant, bool waited, double ms) {
@@ -5661,7 +5662,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
         if (!shaders.empty() && shaders.front().program != nullptr) {
             const bool writerPending = indirect.path == IndirectDrawPath::PendingImage || indirect.path == IndirectDrawPath::PendingLabelOrCopy;
-            NoteIndirectRecordsRead(shaders.front().program->variantId, indirect.path != IndirectDrawPath::Gpu && indirect.path != IndirectDrawPath::QuadList && !writerPending, indirect.path == IndirectDrawPath::Gpu);
+            NoteIndirectRecordsRead(shaders.front().program->variantId, indirect.path != IndirectDrawPath::Gpu && indirect.path != IndirectDrawPath::QuadList && !writerPending, indirect.path == IndirectDrawPath::Gpu || indirect.path == IndirectDrawPath::Settled);
         }
         if (indirect.path != IndirectDrawPath::Gpu) {
             // The reads wait for the producing batch through the flush hook, as the driver's
@@ -5669,7 +5670,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // Under the draw's hold (see IndirectLeaseWaitLikely: the driver finishes them unlocked
             // before taking it for a variant that waited here last time).
-            const bool leasesPending = LeaseWritesMayBePending();
+            const bool leasesPending = LeaseWritesPending();
             const auto leaseStart = leasesPending ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             FinishLeaseWrites();
             NoteIndirectLeaseWait(!shaders.empty() && shaders.front().program != nullptr ? shaders.front().program->variantId : 0, leasesPending, leasesPending ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - leaseStart).count() : 0.0);

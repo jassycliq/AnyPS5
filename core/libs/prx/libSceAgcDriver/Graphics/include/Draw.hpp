@@ -189,11 +189,12 @@ void CountIndirectDraw(IndirectDrawPath path, double readMs, bool rewritten = fa
 std::array<std::uint64_t, static_cast<std::size_t>(IndirectDrawPath::Count)> IndirectDrawCounts();
 void CountEmptyIndirectDraw(double readMs);
 std::uint64_t EmptyIndirectDrawCount();
-void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu, bool gpuPath = false);
+void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu, bool leaseFree = false);
 bool IndirectRecordsReadOnCpu(std::uint64_t variant);
 // An indirect draw's CPU record read found writing leases pending and finished them under the draw's
 // hold (`waited`, taking `ms`); whether any such read of the variant did since its draws last took
-// the GPU-side path (`gpuPath` above), so the driver can finish them without the hold first
+// a path that waits for none (`leaseFree` above: the GPU reads the records, or they were settled
+// with no writing lease pending), so the driver can finish them without the hold first
 // (APS5_NO_INDIRECT_LEASE_PREWAIT unset); and the count of those early finishes.
 void NoteIndirectLeaseWait(std::uint64_t variant, bool waited, double ms);
 bool IndirectLeaseWaitLikely(std::uint64_t variant);

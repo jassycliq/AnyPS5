@@ -84,6 +84,9 @@ void PassRecord::read(std::string_view line, std::span<const std::uint64_t> page
     if (const auto* const targets = entry.Find("targets")) {
         for (const auto& target : targets->Items()) pass.targets.emplace_back(static_cast<std::uint32_t>(target.Items().at(0).Number()), static_cast<std::uint32_t>(target.Items().at(1).Number()));
     }
+    if (const auto* const stores = entry.Find("stores")) {
+        for (const auto& store : stores->Items()) pass.stores.emplace_back(store.Items().at(0).Number(), store.Items().at(1).Number());
+    }
     if (const auto* const groups = entry.Find("groups")) {
         auto& counts = pass.groups.emplace();
         for (std::size_t axis = 0; axis < counts.size(); ++axis) counts[axis] = static_cast<std::uint32_t>(groups->Items().at(axis).Number());

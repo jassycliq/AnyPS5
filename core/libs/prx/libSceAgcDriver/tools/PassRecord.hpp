@@ -34,6 +34,7 @@ struct RecordedPass {
     bool indirect = false;
     std::vector<std::string> programs;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> targets;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stores;
     std::optional<std::array<std::uint32_t, 3>> groups;
     std::optional<std::uint64_t> contentBefore;
     std::optional<std::uint64_t> contentAfter;

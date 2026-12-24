@@ -709,6 +709,32 @@ An `empty` line gives an input of at least `--least` bytes (256) whose bytes wer
 
 Many empty inputs are as the title means them, such as a one-value default texture or a buffer that nothing uses in this scene. Start with the ones that a pass of the wrong picture reads and that `written_by` says nobody wrote. An image cleared through its DCC or HTILE keys alone holds its old memory and is listed by that. A pass counts as a writer when bytes of the input changed, not when only its neighbour in the same 4 KiB page did. The output holds the title's memory layout, so keep it private.
 
+### Results no pass reads
+
+`agc_unread_results <record> --capture <dir> [--frame <n>] [--all]` lists what the passes of a record computed and no later pass of the record reads. Such a result is either wasted or meant for the title itself: a list of what is visible, a request for data to load, a count. When a title leaves something out of its commands, no comparison of pictures finds the cause, because the wrong value was read by the CPU; it is one of these. The tool reads a record made with `--pass-content all` and needs no GPU.
+
+```sh
+agc_frame_replay <capture> --passes stepped --pass-content all --pass-frames 2
+agc_unread_results stepped --capture <capture>
+```
+
+A `result` line gives one output of a pass: a buffer or image a shader writes, a colour or depth target, at least 64 bytes stored by a packet, or changed pages that belong to none of them (`other pages`). `read` says what the rest of the record does with it:
+
+| `read` | Meaning |
+| --- | --- |
+| `never` | no pass reads it |
+| `only_before` | only passes before its first writer read it: usually the input of the next frame |
+| `only_updated` | only passes that write it as well read it, as atomics do |
+| `only_in_large_view` | it lies in a buffer view of 16 MiB or more that a later pass reads, which says little |
+| `only_copied` | a DMA packet copies from it; look at the copy as well |
+| `read` | a later pass reads it; listed with `--all` |
+
+`hand_over` says how the driver gives it to the title when the GPU reaches a label. Buffers are written `in_place`. Linear images, and tiled ones of at most 64 KiB, are stored `at_label`. Tiled ones of at most 1 MiB are `at_label_if_seldom_written`. Larger ones and depth targets are never stored for a label (`stays_on_card`): a title that reads one of those with the CPU gets old memory. `zeros` is the share of zero words, or texels, after the last writer. `atomic` marks results that shaders build up with atomics, as feedback buffers are.
+
+The last lines are for results that the title asks for by packet. `packets` counts the packets of the capture by name. A `level_report` line is a buffer named by `GET_LOD_STATS`, with the pass that wrote it last; the driver does not collect these statistics, so `written_by` is null unless something else stores there. `sample_counts` gives the occlusion counts: how many places, how many pairs of start and end, how many of the pairs hold samples at the end of the record, and how many the GPU itself tests.
+
+A record of one frame lists what the next frame would read, so record two and compare with a scene that is right: a program whose result is varied there and all zeros here is worth checking. Reads through raw pointers are not in a record; `reading_through_pointers` counts the passes that make them. The output holds the title's memory layout, so keep it private.
+
 ### Work and memory of a frame
 
 `agc_pass_census <record> --capture <dir>` counts, for each frame of a record, the draws and dispatches and the memory they reach. It is for someone who looks for what a frame costs: how many small dispatches it has, how often it changes targets, how much of the title's memory it needs near the GPU. It reads a record made with `--pass-content all`, needs no GPU, and exits with 0, or with 2 on an error.

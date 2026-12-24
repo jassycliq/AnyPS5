@@ -1317,6 +1317,26 @@ target_include_directories(agc_pass_census PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_
 target_link_libraries(agc_pass_census PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
 set_target_properties(agc_pass_census PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pass_census)
+add_executable(agc_unread_results EXCLUDE_FROM_ALL
+        tools/UnreadResults.cpp
+        tools/CaptureSide.cpp
+        tools/CaptureSlots.cpp
+        tools/ComparisonReport.cpp
+        tools/PassInputs.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        tools/SurfaceSummary.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_unread_results PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_unread_results PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_unread_results PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_unread_results)
 
 add_executable(agc_pm4_replay EXCLUDE_FROM_ALL
         tools/Pm4Replay.cpp

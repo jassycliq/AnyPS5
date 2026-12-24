@@ -6139,7 +6139,7 @@ bool wholeCopyBackTests(const Device& device, Recorder& recorder) {
     off.bufferDeviceAddress = false;
     stage({"changed copy-backs off", 0x10000, 0x10000, 0x10000, 0x10000, "copy-back: whole range (no snapshot: changed copy-backs off)", 1}, off, recorder, false);
     stage({"changed copy-backs off, again", 0x10000, 0x10000, 0x10000, 0x10000, "copy-back: whole range (no snapshot: changed copy-backs off)", 1}, off, recorder, false);
-    stage({"snapshot refused", 0x40000, 0x11000, 0x40000, 0x11000, "copy-back: whole range (no snapshot: shadow refused)", 1}, context, recorder, true);
+    stage({"snapshot refused", 0x40000, 0x11000, 0x40000, 0x11000, "copy-back: changed bytes", 0}, context, recorder, true);
     stage({"element at an unaligned address", 0x80002, 0x12000, 0x80002, 0x12000, "copy-back: changed bytes", 0}, context, recorder, false);
     stage({"written range under a dword", 0xc0000, 0x10000, 0xc0001, 2, "copy-back: whole range (no whole dword)", 1}, context, recorder, false);
     {
@@ -6378,6 +6378,41 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     Require(buildInPlace(1024, true, 0, 32), "a dispatch touching 32 KiB of a read and written 12 MiB raw element staged all of it");
     Require(buildInPlace((12u << 20u) / 32u, true, 0, 0), "a raw element without an access extent was staged");
     Require(std::all_of(static_cast<const std::byte*>(block), static_cast<const std::byte*>(block) + bytes, [](std::byte value) { return value == std::byte{0x11}; }), "a staged copy-back changed the guest bytes");
+    {
+        const auto element = address + 4096;
+        constexpr std::size_t elementBytes = 1u << 20u;
+        const auto word = [&](std::size_t index) { return std::atomic_ref<std::uint32_t>(reinterpret_cast<std::uint32_t*>(element)[index]); };
+        GuestBufferMemory memory(context);
+        memory.AllowDeviceStaging();
+        memory.AddWritable(element, elementBytes, false, false);
+        memory.UploadPrepare(false);
+        const auto refusedBefore = StagingShadowsRefused();
+        SetDeviceLocalFullForTests(true);
+        try {
+            memory.UploadFinish(false);
+        } catch (...) {
+            SetDeviceLocalFullForTests(false);
+            throw;
+        }
+        SetDeviceLocalFullForTests(false);
+        Require(memory.InPlaceReads().empty(), "a written 1 MiB element was bound in place when device-local memory filled after its staging shadow was made");
+        Require(StagingShadowsRefused() > refusedBefore, "full device-local memory did not refuse the copy-back snapshot of a staged 1 MiB element");
+        std::uint32_t adjustment = 0;
+        const auto view = memory.Descriptor(element, elementBytes, adjustment);
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, view.buffer, view.offset + adjustment + 0x4000u, 0x1000u, 0x22222222u);
+        recorder.Sync();
+        word(1).store(0x33333333u, std::memory_order_release);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        memory.RecordCopyBacks(recorder);
+        recorder.Sync();
+        memory.MarkDirectWrites();
+        memory.WriteBack();
+        Require(word(0x1000).load(std::memory_order_acquire) == 0x22222222u && word(0x13ff).load(std::memory_order_acquire) == 0x22222222u, "a staged element without room in device-local memory for its copy-back snapshot lost what the GPU stored");
+        Require(word(1).load(std::memory_order_acquire) == 0x33333333u, "a staged element without room in device-local memory for its copy-back snapshot rolled back a CPU store made between its copy-in and its copy-back");
+        Require(word(0).load(std::memory_order_acquire) == 0x11111111u && word(0x1400).load(std::memory_order_acquire) == 0x11111111u, "a staged element without room in device-local memory for its copy-back snapshot changed bytes nobody stored");
+    }
     {
         GuestAllocations::Mutation mutation;
         mutation.Remove(block);

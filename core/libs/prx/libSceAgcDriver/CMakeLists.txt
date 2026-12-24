@@ -1307,7 +1307,7 @@ target_include_directories(agc_oracle_support PUBLIC
 target_link_libraries(agc_oracle_support PUBLIC libSceAgcDriver libc)
 set_target_properties(agc_oracle_support PROPERTIES CXX_EXTENSIONS OFF)
 
-add_executable(agc_oracle_runner EXCLUDE_FROM_ALL tools/OracleRunner.cpp)
+add_executable(agc_oracle_runner EXCLUDE_FROM_ALL tools/OracleRunner.cpp tools/OracleCommand.cpp)
 target_link_libraries(agc_oracle_runner PRIVATE agc_oracle_support)
 set_target_properties(agc_oracle_runner PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_oracle_runner)

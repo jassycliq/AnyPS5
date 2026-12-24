@@ -79,6 +79,42 @@ class ShaderCensusTests(unittest.TestCase):
         self.assertIn("| unknown encoding | 1 |", text)
         self.assertNotIn("a1b2", text)
 
+    def test_wave_size_comes_from_the_register_of_the_stage(self):
+        self.assertEqual(census.wave_size(program("a", {}, dispatch_modifier=0x8001)), 32)
+        self.assertEqual(census.wave_size(program("a", {}, dispatch_modifier=1)), 64)
+        self.assertEqual(census.wave_size(program("a", {}, type=1, cx={str(0x1B6): 0x8000}, stages_en=0)), 32)
+        self.assertEqual(census.wave_size(program("a", {}, type=1, cx={str(0x1B6): 0})), 64)
+        self.assertEqual(census.wave_size(program("a", {}, type=2, stages_en=0x00400000)), 32)
+        self.assertEqual(census.wave_size(program("a", {}, type=2, stages_en=0x00200000)), 64)
+        self.assertIsNone(census.wave_size(program("a", {}, type=1, stages_en=0)))
+
+    def test_cross_lane_operations_count_in_64_lane_programs_only(self):
+        forms = {"VOP1:2:plain": 3, "VOP2:3:quad_perm+dpp228": 2, "VOP2:3:row_mirror": 1}
+        self.assertEqual(self.names[("VOP1", 2)], "V_READFIRSTLANE_B32")
+        self.assertEqual(census.program_tags(program("a", forms, dispatch_modifier=0), self.names)["program:wave64_cross_lane"], 4)
+        self.assertNotIn("program:wave64_cross_lane", census.program_tags(program("a", forms, dispatch_modifier=0x8000), self.names))
+        quads = census.program_tags(program("a", {"VOP2:3:quad_perm+dpp228": 2}, dispatch_modifier=0), self.names)
+        self.assertEqual(quads["program:wave64"], 1)
+        self.assertNotIn("program:wave64_cross_lane", quads)
+
+    def test_a_record_weighs_features_by_work_and_time(self):
+        entries = [{"kind": "start"}, {"pass": "cpu.0", "kind": "cpu"},
+                   {"pass": "0.0.4", "kind": "dispatch", "work": 1, "programs": [{"stage": "compute", "hash": "a", "uses": 1}]},
+                   {"pass": "0.0.9", "kind": "draw", "work": 3, "programs": [{"stage": "pixel", "hash": "b", "uses": 2}, {"stage": "vertex", "hash": "v", "uses": 3}, {"stage": "pixel", "uses": 1}]}]
+        times = [{"pass": "0.0.4", "idle_ms": 6.0}, {"pass": "0.0.9", "idle_ms": 3.0}]
+        with tempfile.TemporaryDirectory() as directory:
+            records = self.write(directory, "programs.jsonl", [COMPUTE, PIXEL])
+            self.write(directory, "passes.jsonl", entries)
+            self.write(directory, "timings.jsonl", times)
+            passes = census.read_record(directory)
+            result = subprocess.run([sys.executable, str(Path(census.__file__)), str(records), "--record", directory], capture_output=True, text=True, check=False)
+        self.assertEqual(census.record_shares(passes, {"a"}), ("25.0%", "66.7%"))
+        self.assertEqual(census.record_shares(passes, {"b"}), ("50.0%", "22.2%"))
+        self.assertEqual(census.record_shares(passes, {"a", "b", "v"}), ("100.0%", "100.0%"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("4 draws and dispatches in 2 passes, and the GPU needed 9.0 ms to finish them one by one. 1 passes ran a program that is not in the census.", result.stdout)
+        self.assertIn("| sub-dword selects (SDWA) | 1 | 50.0% | 2 | 50.0% | 22.2% |", result.stdout)
+
     def test_command_writes_the_summary_and_the_table(self):
         with tempfile.TemporaryDirectory() as directory:
             records = self.write(directory, "programs.jsonl", [COMPUTE, PIXEL])

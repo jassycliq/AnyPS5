@@ -4,6 +4,8 @@ agc_shader_census <capture> --out programs.jsonl writes one JSON line per distin
 instructions over any number of those files and prints Markdown. Programs that appear in several files count once.
 The summary holds counts only: no hashes, addresses, constants or code. --csv writes the count of every opcode and form.
 --uses reads JSON lines of {"hash":"<program>","uses":<n>} and adds the share of uses that each feature covers.
+--record reads a pass record that agc_frame_replay --passes wrote and adds, for each feature, the share of the record's draws
+and dispatches that run a program with it and the share of the time the GPU needed for them.
 """
 
 import argparse
@@ -21,6 +23,7 @@ MODE_REGISTERS = {0: (0x212, 26), 1: (0x00A, 29), 2: (0x08A, 31), 4: (0x08A, 31)
 DENORMALS = ("flush in+out", "keep in, flush out", "flush in, keep out", "keep")
 ROUNDS = ("nearest", "+inf", "-inf", "zero")
 COVERAGE = (50, 80, 90, 95, 99, 100)
+CROSS_LANE = re.compile(r"V_(READFIRSTLANE|READLANE|WRITELANE)_B32|V_MBCNT_\w+|V_PERMLANE\w+|form:(dpp8|row_\w+)")
 
 FEATURES = (
     ("Arithmetic", (
@@ -50,6 +53,8 @@ FEATURES = (
         ("lane counting (mbcnt)", r"V_MBCNT_\w+"),
         ("DPP quad permutes", r"form:quad_perm"),
         ("other DPP or permlane", r"form:(dpp8|row_\w+)|V_PERMLANE\w+"),
+        ("64-lane program", r"program:wave64"),
+        ("cross-lane operation (all but quad permutes) in a 64-lane program", r"program:wave64_cross_lane"),
         ("whole quad mode", r"S_WQM_\w+"),
         ("compare and write exec (cmpx)", r"V_CMPX_\w+"),
         ("exec save and combine", r"S_\w+SAVEEXEC\w*|S_\w+WREXEC\w*"),
@@ -146,10 +151,44 @@ def read_uses(path):
     return uses
 
 
+def read_record(directory):
+    times = {}
+    with (Path(directory) / "timings.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                timing = json.loads(line)
+                times[timing["pass"]] = float(timing["idle_ms"])
+    passes = []
+    with (Path(directory) / "passes.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            entry = json.loads(line) if line.strip() else {}
+            if entry.get("work"):
+                uses = Counter()
+                for program in entry.get("programs", ()):
+                    uses[program.get("hash", "unregistered")] += int(program["uses"])
+                passes.append((int(entry["work"]), times.get(entry["pass"], 0.0), uses))
+    if not passes:
+        raise ValueError(f"{directory}: the record holds no draw or dispatch")
+    return passes
+
+
 def split_form(form, names):
     encoding, number, flags = form.split(":", 2)
     name = names.get((encoding, int(number)), f"{encoding}_{number}") if encoding != "EXP" else "EXP"
     return encoding, name, () if flags == "plain" else tuple(flags.split("+"))
+
+
+def wave_size(program):
+    stage = program.get("type")
+    if stage == 0:
+        value, bit = program.get("dispatch_modifier"), 15
+    elif stage == 1:
+        value, bit = program.get("cx", {}).get(str(0x1B6)), 15
+    else:
+        value, bit = program.get("stages_en"), 22
+    if value is None:
+        return None
+    return 32 if (value >> bit) & 1 else 64
 
 
 def program_tags(program, names):
@@ -163,6 +202,11 @@ def program_tags(program, names):
     for field in ("backward_branches", "indirect_jumps", "ends_in_call"):
         if program.get(field):
             tags[f"program:{field}"] += program[field]
+    if wave_size(program) == 64:
+        tags["program:wave64"] += 1
+        crossing = sum(count for tag, count in tags.items() if CROSS_LANE.fullmatch(tag))
+        if crossing:
+            tags["program:wave64_cross_lane"] += crossing
     return tags
 
 
@@ -206,7 +250,16 @@ def table(headers, rows):
     return lines
 
 
-def render(programs, names, uses=None, top=40):
+def record_shares(passes, users):
+    work = time = 0.0
+    for count, milliseconds, uses in passes:
+        share = min(1.0, max((uses[key] for key in uses if key in users), default=0) / count)
+        work += count * share
+        time += milliseconds * share
+    return percent(work, sum(count for count, _, _ in passes)), percent(time, sum(milliseconds for _, milliseconds, _ in passes))
+
+
+def render(programs, names, uses=None, top=40, passes=None):
     decoded = {key: program for key, program in programs.items() if program.get("failure", "none") == "none"}
     lines = ["# Shader census", ""]
     total = len(programs)
@@ -216,6 +269,10 @@ def render(programs, names, uses=None, top=40):
         known = sum(count for key, count in uses.items() if key in programs)
         lines.append(f"Uses counted for {sum(1 for key in uses if key in programs)} programs: {known} draws and dispatches "
                      f"({sum(uses.values()) - known} more name a program that is not in the census).")
+    if passes is not None:
+        missing = sum(1 for _, _, ran in passes if any(key not in programs for key in ran))
+        lines.append(f"The record holds {sum(count for count, _, _ in passes)} draws and dispatches in {len(passes)} passes, and the GPU needed "
+                     f"{sum(milliseconds for _, milliseconds, _ in passes):.1f} ms to finish them one by one. {missing} passes ran a program that is not in the census.")
     lines += ["", "## Stages", ""]
     stages = defaultdict(list)
     for program in programs.values():
@@ -254,9 +311,11 @@ def render(programs, names, uses=None, top=40):
             row = [label, len(users), percent(len(users), total), sum(hits.values())]
             if uses is not None:
                 row.append(percent(sum(uses.get(key, 0) for key in users), total_uses))
+            if passes is not None:
+                row.extend(record_shares(passes, frozenset(users)))
             rows.append(row)
         lines += ["", f"## {title}", ""]
-        lines += table(("Feature", "Programs", "Share", "Instructions") + (("Share of uses",) if uses is not None else ()), rows)
+        lines += table(("Feature", "Programs", "Share", "Instructions") + (("Share of uses",) if uses is not None else ()) + (("Share of work", "Share of GPU time") if passes is not None else ()), rows)
     order, users, needed = coverage(decoded, names)
     lines += ["", "## Opcodes needed", ""]
     lines.append(f"{len(order)} distinct opcodes. Taking them in order of how many programs use them:")
@@ -290,6 +349,7 @@ def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("records", nargs="+", type=Path, help="files written by agc_shader_census")
     parser.add_argument("--uses", type=Path, help="JSON lines with how often each program ran")
+    parser.add_argument("--record", type=Path, help="pass record whose work and GPU time weigh the features")
     parser.add_argument("--csv", type=Path, help="write the count of every opcode and form")
     parser.add_argument("--output", type=Path, help="write the Markdown here instead of printing it")
     parser.add_argument("--top", type=int, default=40, help="opcodes to list (default 40)")
@@ -300,7 +360,8 @@ def main(arguments=None):
         if not programs:
             raise ValueError("no census records")
         uses = read_uses(options.uses) if options.uses else None
-        text = render(programs, names, uses, options.top)
+        passes = read_record(options.record) if options.record else None
+        text = render(programs, names, uses, options.top, passes)
         if options.csv:
             write_csv(options.csv, programs, names)
         if options.output:

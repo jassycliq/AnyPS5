@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -31,8 +32,11 @@ struct CensusPage {
     std::uint32_t bytes = 0;
     std::uint32_t changedBytes = 0;
     std::uint32_t changedLines = 0;
+    std::uint64_t lines = 0;
     bool fresh = false;
 };
+
+static_assert(CensusPageBytes / CensusLineBytes == 64);
 
 struct CensusWrites {
     std::uint64_t group = 0;
@@ -61,20 +65,22 @@ struct MemoryCensus {
     std::vector<CensusRange> ranges;
     std::vector<CensusWrites> writes;
     std::vector<CensusSubmit> submits;
+    std::vector<std::uint64_t> frameTimes;
     std::uint64_t frames = 0;
     std::uint64_t unfinishedSubmits = 0;
 };
 
 class CapturedPages {
 public:
-    explicit CapturedPages(const AgcDriver::FrameCaptureReader& reader);
-
-    CensusPage Store(std::uint64_t address, std::span<const std::byte> bytes, bool late);
-    std::optional<std::uint32_t> Word(std::uint64_t address);
-
-private:
     using Content = std::array<std::byte, CensusPageBytes>;
 
+    explicit CapturedPages(const AgcDriver::FrameCaptureReader& reader);
+
+    CensusPage Store(std::uint64_t address, std::span<const std::byte> bytes, bool late, Content* before = nullptr);
+    std::optional<std::uint32_t> Word(std::uint64_t address);
+    const Content& Page(std::uint64_t address) const { return pages.at(address); }
+
+private:
     Content& page(std::uint64_t address, bool& known);
     const std::vector<std::byte>& load(const AgcDriver::FrameMemoryChunk& chunk);
 
@@ -85,7 +91,9 @@ private:
     std::vector<std::byte> data;
 };
 
-MemoryCensus TakeMemoryCensus(const AgcDriver::FrameCaptureReader& reader);
+using CensusObserver = std::function<void(std::uint64_t frame, std::uint64_t page, std::uint64_t lines, const CapturedPages::Content& before, const CapturedPages::Content& after)>;
+
+MemoryCensus TakeMemoryCensus(const AgcDriver::FrameCaptureReader& reader, const CensusObserver& changed = {});
 
 }
 

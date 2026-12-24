@@ -1197,6 +1197,7 @@ endif()
 configure_windows_unwind(agc_pm4_replay)
 
 add_executable(agc_memory_census EXCLUDE_FROM_ALL
+        tools/CaptureClocks.cpp
         tools/MemoryCensus.cpp
         tools/MemoryCensusMain.cpp
         Execution/src/FrameCapture.cpp

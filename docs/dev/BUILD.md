@@ -567,6 +567,25 @@ Six tests with the driver's Vulkan device set a REWIND control word only after t
 Repeat `--replay-arg` once for each argument. Use the equals form for flags, for example
 `--replay-arg=--frames --replay-arg='{trial_dir}/frames'`. The placeholder keeps replay output in the current trial's directory.
 
+## Memory and clocks in a frame capture
+
+`agc_memory_census <capture> [--out <file>]` reads a frame capture without a GPU and writes JSON lines: the captured ranges, every submission, and for every group of CPU writes the 4 KiB pages it stored with their changed bytes and 64-byte lines. `tools/memory_census.py <file>` summarizes them.
+
+`agc_memory_census <capture> --clocks [--out <file>]` looks for time in the memory the CPU rewrites from frame to frame, to tell whether a title counts the real length of a slow frame or limits its step. It reads every aligned 32- and 64-bit float and integer in the changed lines and keeps the values that only grow. Places that hold the same values at the same frames count as copies of one clock. Compare the clocks with many copies: a float that hundreds of constant buffers hold is the title's time, one that a single place holds can be anything that grows.
+
+- `clocks` comes first and is repeated on standard error. `seconds` holds the time at the start of the first frame and at the end of each: the title's process time when `capture.json` has it (`"time":"title"`), else the host's. For each pace it counts the clocks and those with at least four copies.
+- `signature` lists, for each frame, the 12 most frequent 32-bit floats that at least eight changed places hold in that frame and hardly any place holds two or more frames away. It finds a time value also when the title writes it to other addresses every frame.
+- `clock` describes a clock, at most the 16 with the most copies of each pace and format. A `steady` clock grows by the same `rate` every frame, as a frame counter or the time of a title that limits its step does. A `timed` clock follows `seconds`, read `lag` frames earlier, and grows by `rate` per second: 1 is a clock in seconds, 1000 one in milliseconds. An `uneven` clock does neither. The two errors are the largest distance from either line, in steps. `before` is the value in the snapshot, and `skipped` counts readings left out at the start, because the title may see the time that storing the snapshot took as one long step.
+
+The output holds values from the title's memory.
+
+```sh
+cmake --build build --target agc_memory_census
+build/core/libs/prx/libSceAgcDriver/agc_memory_census capture --clocks --out clocks.jsonl
+```
+
+With `BUILD_TESTING=ON`, `agc_memory_census` checks both on made-up captures.
+
 ## Pipeline statistics
 
 Set `APS5_PIPELINE_STATS=1` to capture and print driver statistics for each newly created graphics or compute pipeline. This requires `VK_KHR_pipeline_executable_properties` and `pipelineExecutableInfo`; an unsupported device fails with an error. Statistic names and units are driver-specific. Capturing statistics can increase pipeline compilation cost. The setting is disabled by default.

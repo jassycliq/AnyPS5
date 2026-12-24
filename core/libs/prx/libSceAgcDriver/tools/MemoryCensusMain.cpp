@@ -1,4 +1,7 @@
+#include "CaptureClocks.hpp"
 #include "MemoryCensus.hpp"
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -14,7 +17,11 @@
 
 namespace {
 
-constexpr const char* Usage = "usage: agc_memory_census <capture directory> [--out <file>]\n";
+constexpr const char* Usage = "usage: agc_memory_census <capture directory> [--clocks] [--out <file>]\n";
+constexpr std::size_t ClocksPerKind = 16;
+constexpr std::uint64_t RepeatedCopies = 4;
+constexpr std::array<const char*, AgcDriverTools::ClockPaces> PaceNames{"steady", "timed", "uneven"};
+constexpr std::array<const char*, 4> FormatNames{"f32", "f64", "u32", "u64"};
 
 std::string_view rangeName(AgcDriver::FrameRangeKind kind) {
     switch (kind) {
@@ -53,12 +60,65 @@ std::string describe(const AgcDriverTools::CensusWrites& writes) {
     return text + "]}\n";
 }
 
+std::string real(double value, int digits = 9) {
+    char text[64];
+    std::snprintf(text, sizeof(text), "%.*g", digits, value);
+    return text;
+}
+
+std::string describe(const AgcDriverTools::CaptureClock& clock) {
+    const bool whole = clock.format == AgcDriverTools::ClockFormat::Unsigned32 || clock.format == AgcDriverTools::ClockFormat::Unsigned64;
+    auto text = "{\"kind\":\"clock\",\"pace\":\"" + std::string(PaceNames[static_cast<std::size_t>(clock.pace)]) + "\",\"format\":\"" + FormatNames[static_cast<std::size_t>(clock.format)] + "\",\"copies\":" + number(clock.copies) +
+                ",\"address\":" + number(clock.address) + ",\"rate\":" + real(clock.rate) + ",\"lag\":" + number(clock.lag) + ",\"skipped\":" + number(clock.skipped) + ",\"steady_error\":" + real(clock.steadyError, 3) + ",\"timed_error\":" + (std::isfinite(clock.timedError) ? real(clock.timedError, 3) : "null") + ",\"before\":" + (clock.before ? real(*clock.before, 17) : "null") + ",\"readings\":[";
+    bool first = true;
+    for (const auto& reading : clock.readings) {
+        text += (first ? "[" : ",[") + number(reading.frame) + "," + (whole ? number(reading.bits) : real(reading.value, clock.format == AgcDriverTools::ClockFormat::Float32 ? 9 : 17)) + "]";
+        first = false;
+    }
+    return text + "]}\n";
+}
+
+std::string describe(const AgcDriverTools::FrameSignature& signature) {
+    auto text = "{\"kind\":\"signature\",\"frame\":" + number(signature.frame) + ",\"values\":[";
+    bool first = true;
+    for (const auto& [value, copies] : signature.values) {
+        text += (first ? "[" : ",[") + real(value) + "," + number(copies) + "]";
+        first = false;
+    }
+    return text + "]}\n";
+}
+
+template <typename Write>
+void writeClocks(const AgcDriver::FrameCaptureReader& reader, const Write& write) {
+    const auto found = AgcDriverTools::FindCaptureClocks(reader);
+    std::string seconds;
+    for (const auto time : found.seconds) seconds += (seconds.empty() ? "" : ",") + real(time, 7);
+    std::array<std::uint64_t, AgcDriverTools::ClockPaces> sequences{};
+    std::array<std::uint64_t, AgcDriverTools::ClockPaces> repeated{};
+    for (const auto& clock : found.clocks) {
+        ++sequences[static_cast<std::size_t>(clock.pace)];
+        if (clock.copies >= RepeatedCopies) ++repeated[static_cast<std::size_t>(clock.pace)];
+    }
+    auto summary = "{\"kind\":\"clocks\",\"time\":\"" + std::string(found.guestTime ? "title" : "host") + "\",\"seconds\":[" + seconds + "],\"changed_lines\":" + number(found.changedLines);
+    for (std::size_t pace = 0; pace < PaceNames.size(); ++pace) summary += ",\"" + std::string(PaceNames[pace]) + "\":{\"sequences\":" + number(sequences[pace]) + ",\"repeated\":" + number(repeated[pace]) + "}";
+    summary += "}\n";
+    write(summary);
+    for (const auto& signature : found.signatures) write(describe(signature));
+    std::array<std::array<std::size_t, FormatNames.size()>, PaceNames.size()> shown{};
+    for (const auto& clock : found.clocks) {
+        if (++shown[static_cast<std::size_t>(clock.pace)][static_cast<std::size_t>(clock.format)] <= ClocksPerKind) write(describe(clock));
+    }
+    std::fputs(summary.c_str(), stderr);
+}
+
 int run(const std::vector<std::filesystem::path>& arguments) {
     std::filesystem::path capture;
     std::filesystem::path output;
+    bool clocks = false;
     bool valid = true;
     for (std::size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--out" && index + 1 < arguments.size()) output = arguments[++index];
+        else if (arguments[index] == "--clocks") clocks = true;
         else if (capture.empty() && !arguments[index].empty() && !arguments[index].string().starts_with("--")) capture = arguments[index];
         else valid = false;
     }
@@ -67,7 +127,6 @@ int run(const std::vector<std::filesystem::path>& arguments) {
         return 2;
     }
     const AgcDriver::FrameCaptureReader reader(capture);
-    const auto census = AgcDriverTools::TakeMemoryCensus(reader);
     std::ofstream file;
     if (!output.empty()) {
         file.open(output, std::ios::binary | std::ios::trunc);
@@ -77,16 +136,24 @@ int run(const std::vector<std::filesystem::path>& arguments) {
         if (output.empty()) std::fwrite(text.data(), 1, text.size(), stdout);
         else file.write(text.data(), static_cast<std::streamsize>(text.size()));
     };
+    const auto finish = [&] {
+        if (output.empty()) return;
+        file.close();
+        if (!file) throw std::runtime_error("memory census: cannot write " + output.string());
+    };
+    if (clocks) {
+        writeClocks(reader, write);
+        finish();
+        return 0;
+    }
+    const auto census = AgcDriverTools::TakeMemoryCensus(reader);
     auto header = reader.Header().empty() ? std::string("null") : reader.Header();
     std::erase(header, '\n');
     write("{\"kind\":\"capture\",\"frames\":" + number(census.frames) + ",\"truncated\":" + (reader.Truncated() ? "1" : "0") + ",\"header\":" + header + "}\n");
     for (const auto& range : census.ranges) write(describe(range));
     for (const auto& submit : census.submits) write(describe(submit));
     for (const auto& writes : census.writes) write(describe(writes));
-    if (!output.empty()) {
-        file.close();
-        if (!file) throw std::runtime_error("memory census: cannot write " + output.string());
-    }
+    finish();
     std::fprintf(stderr, "{\"frames\":%llu,\"ranges\":%zu,\"submits\":%zu,\"unfinished_submits\":%llu,\"write_groups\":%zu}\n", static_cast<unsigned long long>(census.frames), census.ranges.size(), census.submits.size(),
                  static_cast<unsigned long long>(census.unfinishedSubmits), census.writes.size());
     return 0;

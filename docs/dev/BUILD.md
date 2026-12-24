@@ -647,6 +647,35 @@ An image is read at 128 x 72 texels of its largest readable level, for up to eig
 
 After the passes come the runs of passes that only one frame has (`unmatched`) and a `summary`, whose `first` names the first pass that does not inherit its difference. `unread` counts results that were not compared: multisampled or 3D targets, unknown formats, and memory that a capture does not hold. The findings are thresholds, not proof. Look at the pictures that `--images` writes, a beside b with one exposure, before you follow one. Texels are read as they are stored, also where the surface's DCC keys mark a block as cleared, and what a program reads through 64-bit addresses is not known. The output and the pictures hold the title's memory, so keep them private.
 
+### Compare the title's frame with its replay
+
+`agc_live_compare <record> --capture <dir> [--after <record>] [--frame <n>] [--ratio <number>] [--images <dir>] [--limit <n>] [--all]` looks for work whose result in the title's own run differs from its result in the replay, for example a wall that is dark in the game and lit in every replay. A capture's snapshot holds what the title's last frame before the capture left in memory. The next frame, replayed, writes most of the same memory again. The tool compares the two, result by result. It exits with 0 when they are alike, 1 when a result differs and 2 on an error, and needs no GPU.
+
+```sh
+agc_frame_replay <capture> --submits 64
+agc_frame_replay <capture> --until <ordinal> --passes stepped --pass-content all
+agc_frame_replay <capture> --until <ordinal> --passes whole --pass-size replay --pass-content all
+agc_live_compare stepped --capture <capture> --after whole --images images
+```
+
+`<ordinal>` ends the replay after the capture's first frame: it is one less than the ordinal of the second frame's first submission in the list that `--submits` prints. The ordinal of the first frame's own last submission is too early, because the CPU may still write what that submission waits for. Both records need the same ordinal, so that they hold the same passes. The first record says which pass wrote and read what. The second holds the memory after a replay that no pass was stepped in, which is closer to the title's run. Without `--after` the first record's own memory is compared. With `--after` the first record can do without `--pass-content all`; the tool then does not know what the passes read out of memory that the frame wrote. `--frame <n>` compares the memory before the passes between flip n and the next one with the memory after them. A frame after the first shows how far two frames of one replay are apart, which is the noise of the method.
+
+A result is a target, a written image, a written buffer, or the changed pages of a pass that belong to none of them (`other memory`). When several passes of the frame write it, it stands at the last one (`pass`), with `first_writer` and the number of `writers`. Each `result` line is a result that differs while nothing its passes read is known to (`introduces`), in the order of the passes. `--all` also lists the ones that a difference reached (`inherits`), and in short every other result.
+
+- An image or target is summed in 32 x 18 cells per slice. It differs when at least 2% of its cells are `--ratio` times (2) brighter on one side, or for one of the reasons in the table above. `share` is the part of its cells that differ, `brighter_in_replay` the part of those that the replay left brighter, `box` where they lie (left, top, right, bottom, from 0 to 1), and `mean_there` their mean on both sides.
+- A buffer or other memory differs when more than 10% of its words, read as floats, are that far apart. `words` counts those compared, changed and apart.
+- `reads` lists up to 48 of the things that the passes of the result read, with the pass that reads it when that is not the last one (`in`), the entry that last wrote it (`written_by`), what it `holds`, and `empty` when those are only zeros. `read_count` counts all of them by what each `is`:
+
+| Read | Meaning |
+| --- | --- |
+| `differs`, `alike` | the result of an earlier pass, which was compared |
+| `behind` | the result of an earlier pass that a later one wrote over, and what that pass read or left elsewhere differs |
+| `gone` | the same, but no difference is known; `reads` goes on with what those passes read, and `gone` names them |
+| `cpu` | memory that the CPU wrote in this frame |
+| `older` | memory that nothing in this frame wrote |
+
+A result that a later pass of the frame wrote over counts as `overwritten`, because the snapshot no longer holds it. When the first result that differs reads only `older`, `cpu` and `alike` memory, the replay and the title's run started from the same bytes. The title's run then used something else than its memory: a copy the driver kept on the GPU, a register or a counter from an earlier frame. A line `unrecorded` names a range that the recorder could not read when the capture started, and the passes that read it: the comparison and the replay do not know what the title's run found there. Moving objects and noise differ between two frames as well, so look at the pictures (the title's frame on the left). The output and the pictures hold the title's memory, so keep them private.
+
 ## Pipeline statistics
 
 Set `APS5_PIPELINE_STATS=1` to capture and print driver statistics for each newly created graphics or compute pipeline. This requires `VK_KHR_pipeline_executable_properties` and `pipelineExecutableInfo`; an unsupported device fails with an error. Statistic names and units are driver-specific. Capturing statistics can increase pipeline compilation cost. The setting is disabled by default.

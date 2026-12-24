@@ -38,18 +38,6 @@ MemoryPiece extentOf(const IndirectRecords& records) {
     return {records.address, static_cast<std::uint64_t>(count - 1u) * records.stride + records.recordBytes};
 }
 
-std::string keyOf(const SlotSource& source) {
-    std::string key;
-    if (const auto* const words = std::get_if<ImageWords>(&source)) {
-        for (const auto word : *words) key += std::to_string(word) + ",";
-    } else if (const auto* const piece = std::get_if<MemoryPiece>(&source)) {
-        key = std::to_string(piece->address) + "+" + std::to_string(piece->bytes);
-    } else if (const auto* const target = std::get_if<TargetSurface>(&source)) {
-        key = target->name + std::to_string(target->address);
-    }
-    return key;
-}
-
 }
 
 std::vector<Finding> CompareStates(const Slot& slot, const SlotState& first, const SlotState& second) {
@@ -69,7 +57,7 @@ std::vector<Finding> CompareStates(const Slot& slot, const SlotState& first, con
 }
 
 void SlotCollector::add(std::string name, SlotSource first, SlotSource second, bool sameThing) {
-    if (known.insert(keyOf(first) + "|" + keyOf(second)).second) slots.push_back({std::move(name), {std::move(first), std::move(second)}, sameThing});
+    if (known.insert(KeyOf(first) + "|" + KeyOf(second)).second) slots.push_back({std::move(name), {std::move(first), std::move(second)}, sameThing});
 }
 
 void SlotCollector::Targets(const std::vector<TargetSurface>& first, const std::vector<TargetSurface>& second) {

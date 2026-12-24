@@ -1,7 +1,6 @@
 #include "../tools/FrameAlignment.hpp"
 #include "../tools/SurfaceSummary.hpp"
-#include "PassRecordFixture.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "RecordedScene.hpp"
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -12,13 +11,8 @@ namespace {
 
 using namespace AgcDriver;
 using namespace AgcDriver::RecordTests;
-using Graphics::ColorTileMode;
 
 constexpr int Skipped = 77;
-constexpr std::uint32_t Width = 256;
-constexpr std::uint32_t Height = 144;
-constexpr std::uint32_t FloatFormat = 22;
-constexpr std::uint32_t ColorSurface2D = 0x09000000u;
 
 using TexelValue = std::function<std::array<float, 4>(std::uint32_t x, std::uint32_t y, std::uint32_t slice)>;
 
@@ -121,53 +115,8 @@ void testSequences() {
     Require(AlignSequences(0, 3, [](std::size_t, std::size_t) { return 1; }).empty(), "an empty sequence has aligned items");
 }
 
-struct Layout {
-    std::uint64_t base;
-    std::uint64_t lights;
-    std::uint64_t shade;
-    std::uint64_t color;
-    std::uint64_t sums;
-
-    static constexpr std::size_t Bytes = 1024 * 1024;
-
-    template <class Value>
-    void Store(std::span<std::byte> memory, std::uint64_t address, const Value& value) const {
-        std::memcpy(memory.data() + (address - base), &value, sizeof(value));
-    }
-};
-
-constexpr Layout Good{0x300000000ull, 0x300000000ull, 0x300010000ull, 0x300040000ull, 0x300080000ull};
-constexpr Layout Other{0x500000000ull, 0x5000c0000ull, 0x500080000ull, 0x500000000ull, 0x500050000ull};
-
-std::array<std::uint32_t, 8> imageAt(std::uint64_t address) {
-    const auto width = Width - 1u;
-    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>(address >> 40u) | (FloatFormat << 20u) | (width << 30u), (width >> 2u) | ((Height - 1u) << 14u), 0xfacu | (9u << 28u), 0, 0, 0, 0};
-}
-
-template <class Words>
-std::string listOf(const Words& words) {
-    std::string text;
-    for (const auto word : words) text += (text.empty() ? "" : ",") + std::to_string(word);
-    return text;
-}
-
-std::string bufferAt(std::uint64_t address, std::uint32_t bytes, std::uint32_t access) {
-    return "[" + listOf(std::array<std::uint64_t, 4>{address & 0xffffffffu, address >> 32u, bytes, 0}) + "," + std::to_string(access) + ",0,0]";
-}
-
-std::string programsOf(const std::string& stage, const std::string& hash) {
-    return ",\"work\":1,\"skipped\":0,\"programs\":[{\"stage\":\"" + stage + "\",\"address\":4096,\"uses\":1,\"hash\":\"" + hash + "\",\"bytes\":16}]";
-}
-
-std::string workOf(const std::string& pass, const std::string& stage, const std::string& hash) {
-    return "{\"pass\":\"" + pass + "\",\"offset\":" + pass.substr(pass.rfind('.') + 1) + ",\"programs\":{\"" + stage + "\":\"" + hash + "\"},\"sets\":[\"" + hash + "\"]" + (stage == "pixel" ? ",\"draw\":[3,1,0,0]" : "") + "}";
-}
-
-std::string targetAt(std::uint64_t address) {
-    const auto size = (Height - 1u) | ((Width - 1u) << 14u);
-    const auto layout = (static_cast<std::uint32_t>(ColorTileMode::RenderTarget) << 14u) | ColorSurface2D;
-    return ",\"targets\":[[792," + std::to_string(static_cast<std::uint32_t>(address >> 8u)) + "],[795,0],[796," + std::to_string((4u << 2u) | (7u << 8u)) + "],[797,0],[912," + std::to_string(address >> 40u) + "],[944," + std::to_string(size) + "],[952," + std::to_string(layout) + "]]";
-}
+constexpr SceneLayout Good{0x300000000ull, 0x300000000ull, 0x300010000ull, 0x300040000ull, 0x300080000ull};
+constexpr SceneLayout Other{0x500000000ull, 0x5000c0000ull, 0x500080000ull, 0x500000000ull, 0x500050000ull};
 
 struct Scene {
     float lights = 2.0f;
@@ -187,21 +136,21 @@ struct Side {
     std::filesystem::path record;
 };
 
-Side writeSide(const std::filesystem::path& root, const std::string& name, const Layout& layout, const Scene& scene) {
+Side writeSide(const std::filesystem::path& root, const std::string& name, const SceneLayout& layout, const Scene& scene) {
     const Side side{root / (name + " capture"), root / name};
     std::filesystem::create_directories(side.record);
-    std::vector<std::byte> snapshot(Layout::Bytes);
+    std::vector<std::byte> snapshot(SceneLayout::Bytes);
     for (std::uint32_t light = 0; light < 64; ++light) layout.Store(snapshot, layout.lights + light * 4u, scene.lights);
     WriteCapture(side.capture, layout.base, snapshot);
     RecordWriter record(side.record, layout.base, snapshot);
-    const auto shade = imageAt(layout.shade);
+    const auto shade = ImageAt(layout.shade);
     const std::string offset = scene.extraPass ? "2" : "0";
-    record.Inputs("{\"set\":\"" + scene.shading + "\",\"stage\":\"compute\",\"buffers\":[" + bufferAt(layout.lights, 256, 1) + "],\"images\":[[" + listOf(shade) + ",2]],\"constants\":[7," + std::to_string(scene.constant) + "]}");
-    record.Inputs("{\"set\":\"00000000000000bb\",\"stage\":\"pixel\",\"images\":[[" + listOf(shade) + ",1]]}");
-    record.Inputs("{\"set\":\"00000000000000cc\",\"stage\":\"compute\",\"images\":[[" + listOf(shade) + ",1]],\"buffers\":[" + bufferAt(layout.sums, 4096, 2) + "]}");
-    record.Inputs(workOf("0.0.1" + offset, "compute", scene.shading));
-    record.Inputs(workOf("0.0.2" + offset, "pixel", "00000000000000bb"));
-    record.Inputs(workOf("0.0.3" + offset, "compute", "00000000000000cc"));
+    record.Inputs("{\"set\":\"" + scene.shading + "\",\"stage\":\"compute\",\"buffers\":[" + BufferAt(layout.lights, 256, 1) + "],\"images\":[[" + NumberList(shade) + ",2]],\"constants\":[7," + std::to_string(scene.constant) + "]}");
+    record.Inputs("{\"set\":\"00000000000000bb\",\"stage\":\"pixel\",\"images\":[[" + NumberList(shade) + ",1]]}");
+    record.Inputs("{\"set\":\"00000000000000cc\",\"stage\":\"compute\",\"images\":[[" + NumberList(shade) + ",1]],\"buffers\":[" + BufferAt(layout.sums, 4096, 2) + "]}");
+    record.Inputs(WorkLine("0.0.1" + offset, "compute", scene.shading));
+    record.Inputs(WorkLine("0.0.2" + offset, "pixel", "00000000000000bb"));
+    record.Inputs(WorkLine("0.0.3" + offset, "compute", "00000000000000cc"));
     auto light = scene.lights;
     if (scene.written != 0.0f) {
         light = scene.written;
@@ -210,19 +159,14 @@ Side writeSide(const std::filesystem::path& root, const std::string& name, const
         });
     }
     const auto valueAt = [&](std::uint32_t x, std::uint32_t y) { return y < scene.darkFrom ? shadeAt(x, y, light) : 0.0f; };
-    record.Pass("0.0.1" + offset, "dispatch", programsOf("compute", scene.shading) + ",\"groups\":[32,18,1]", [&](std::span<std::byte> memory) {
-        for (std::uint32_t y = 0; y < Height; ++y) {
-            for (std::uint32_t x = 0; x < Width; ++x) layout.Store(memory, layout.shade + (static_cast<std::uint64_t>(y) * Width + x) * 4u, valueAt(x, y));
-        }
+    record.Pass("0.0.1" + offset, "dispatch", ProgramFields("compute", scene.shading) + ",\"groups\":[32,18,1]", [&](std::span<std::byte> memory) {
+        StoreImage(layout, memory, valueAt);
     });
-    if (scene.extraPass) record.Pass("0.0.15", "dispatch", programsOf("compute", "00000000000000dd") + ",\"groups\":[1,1,1]", [](std::span<std::byte>) {});
-    record.Pass("0.0.2" + offset, "draw", programsOf("pixel", "00000000000000bb") + targetAt(layout.color), [&](std::span<std::byte> memory) {
-        const auto axes = Graphics::ColorTargetLayout(Width, Height, ColorTileMode::RenderTarget, 4).AxisOffsets();
-        for (std::uint32_t y = 0; y < Height; ++y) {
-            for (std::uint32_t x = 0; x < Width; ++x) layout.Store(memory, layout.color + axes.Offset(x, y), 3.0f * valueAt(x, y));
-        }
+    if (scene.extraPass) record.Pass("0.0.15", "dispatch", ProgramFields("compute", "00000000000000dd") + ",\"groups\":[1,1,1]", [](std::span<std::byte>) {});
+    record.Pass("0.0.2" + offset, "draw", ProgramFields("pixel", "00000000000000bb") + TargetFields(layout.color), [&](std::span<std::byte> memory) {
+        StoreTarget(layout, memory, [&](std::uint32_t x, std::uint32_t y) { return 3.0f * valueAt(x, y); });
     });
-    record.Pass("0.0.3" + offset, "dispatch", programsOf("compute", "00000000000000cc") + ",\"groups\":[1,1,1]", [&](std::span<std::byte> memory) {
+    record.Pass("0.0.3" + offset, "dispatch", ProgramFields("compute", "00000000000000cc") + ",\"groups\":[1,1,1]", [&](std::span<std::byte> memory) {
         for (std::uint32_t row = 0; row < Height; ++row) layout.Store(memory, layout.sums + row * 4u, 1.0f + valueAt(0, row));
     });
     record.Pass("0.0.4" + offset, "flip", "", [](std::span<std::byte>) {});

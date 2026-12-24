@@ -9,10 +9,6 @@ namespace AgcDriver {
 
 namespace {
 
-constexpr std::uint32_t SamplesPerCellSide = 4;
-constexpr std::uint32_t SampleColumns = SurfaceSummary::Columns * SamplesPerCellSide;
-constexpr std::uint32_t SampleRows = SurfaceSummary::Rows * SamplesPerCellSide;
-constexpr std::uint32_t MostSlices = 8;
 constexpr std::uint64_t BlockBytes = 64u * 1024u;
 constexpr std::uint64_t MostRunBytes = 64u * 1024u * 1024u;
 
@@ -29,6 +25,8 @@ constexpr double LitShareOfMean = 1.0 / 32.0;
 constexpr double LeastDarkShare = 0.05;
 constexpr double LeastFlatShareApart = 0.05;
 constexpr std::uint64_t LeastFlatBlocksApart = 4;
+constexpr float LeastFloat = 0x1p-20f;
+constexpr float MostFloat = 0x1p40f;
 
 struct Sample {
     std::uint64_t address;
@@ -81,9 +79,9 @@ bool readSamples(const SampledSurface& surface, const std::vector<Sample>& sampl
     return !samples.empty();
 }
 
-std::uint32_t cellOf(std::uint32_t sample) {
-    const auto row = sample / SampleColumns;
-    return row / SamplesPerCellSide * SurfaceSummary::Columns + sample % SampleColumns / SamplesPerCellSide;
+std::uint32_t cellOf(std::uint32_t sample, std::uint32_t samplesPerCellSide) {
+    const auto columns = SurfaceSummary::Columns * samplesPerCellSide;
+    return sample / columns / samplesPerCellSide * SurfaceSummary::Columns + sample % columns / samplesPerCellSide;
 }
 
 struct CellSums {
@@ -156,6 +154,11 @@ double shareOf(std::uint64_t part, std::uint64_t whole) {
     return whole == 0 ? 0.0 : static_cast<double>(part) / static_cast<double>(whole);
 }
 
+bool likeFloat(float value) {
+    const auto size = std::abs(value);
+    return size == 0.0f || (size >= LeastFloat && size <= MostFloat);
+}
+
 }
 
 void WordSummary::Add(std::span<const std::byte> bytes) {
@@ -168,19 +171,34 @@ void WordSummary::Add(std::span<const std::byte> bytes) {
     }
 }
 
+void WordsApart::Add(std::span<const std::byte> first, std::span<const std::byte> second, float ratio) {
+    for (std::size_t at = 0; at + sizeof(float) <= std::min(first.size(), second.size()); at += sizeof(float)) {
+        ++words;
+        if (std::memcmp(first.data() + at, second.data() + at, sizeof(float)) == 0) continue;
+        ++changed;
+        std::array<float, 2> values{};
+        std::memcpy(&values[0], first.data() + at, sizeof(float));
+        std::memcpy(&values[1], second.data() + at, sizeof(float));
+        const auto least = std::min(std::abs(values[0]), std::abs(values[1]));
+        const auto most = std::max(std::abs(values[0]), std::abs(values[1]));
+        apart += likeFloat(values[0]) && likeFloat(values[1]) && most >= ratio * least && most != 0.0f ? 1 : 0;
+    }
+}
+
 std::optional<std::vector<std::array<float, 4>>> ReadGrid(const SampledSurface& surface, std::uint32_t columns, std::uint32_t rows, const ReadMemory& read) {
     std::vector<std::array<float, 4>> texels(static_cast<std::size_t>(columns) * rows);
     const bool complete = readSamples(surface, samplesOf(surface, {columns, rows, 1}), read, [](std::span<const std::byte>) {}, [&](std::uint32_t at, const std::array<float, 4>& texel) { texels[at] = texel; });
     return complete ? std::optional(std::move(texels)) : std::nullopt;
 }
 
-std::optional<SurfaceSummary> SummarizeSurface(const SampledSurface& surface, const ReadMemory& read) {
+std::optional<SurfaceSummary> SummarizeSurface(const SampledSurface& surface, const ReadMemory& read, const SurfaceDetail& detail) {
     SurfaceSummary summary;
-    summary.slices = std::min(surface.slices, MostSlices);
+    summary.slices = std::min(surface.slices, detail.mostSlices);
     summary.channels = surface.channels;
     CellSums sums(surface, summary.slices);
-    const auto samples = samplesOf(surface, {SampleColumns, SampleRows, summary.slices});
-    if (!readSamples(surface, samples, read, [&](std::span<const std::byte> bytes) { countFlatBlocks(bytes, surface.elementBytes, summary); }, [&](std::uint32_t at, const std::array<float, 4>& texel) { sums.Add(cellOf(at), texel); })) return std::nullopt;
+    const auto side = detail.samplesPerCellSide;
+    const auto samples = samplesOf(surface, {SurfaceSummary::Columns * side, SurfaceSummary::Rows * side, summary.slices});
+    if (!readSamples(surface, samples, read, [&](std::span<const std::byte> bytes) { countFlatBlocks(bytes, surface.elementBytes, summary); }, [&](std::uint32_t at, const std::array<float, 4>& texel) { sums.Add(cellOf(at, side), texel); })) return std::nullopt;
     summary.cells.resize(sums.sums.size());
     std::array<double, 4> totals{};
     for (std::size_t at = 0; at < sums.sums.size(); ++at) {
@@ -194,14 +212,17 @@ std::optional<SurfaceSummary> SummarizeSurface(const SampledSurface& surface, co
     return summary;
 }
 
+std::vector<BufferPiece> PiecesOf(std::uint64_t bytes) {
+    if (bytes <= WholeBufferBytes) return {{0, bytes}};
+    std::vector<BufferPiece> pieces;
+    for (std::uint64_t piece = 0; piece < BufferPieces; ++piece) pieces.push_back({(bytes - BufferPieceBytes) * piece / (BufferPieces - 1u) / sizeof(std::uint32_t) * sizeof(std::uint32_t), BufferPieceBytes});
+    return pieces;
+}
+
 std::optional<WordSummary> SummarizeWords(std::uint64_t address, std::uint64_t bytes, const ReadMemory& read) {
     WordSummary summary;
-    const bool whole = bytes <= WholeBufferBytes;
-    const auto pieces = whole ? 1u : BufferPieces;
-    const auto pieceBytes = whole ? bytes : BufferPieceBytes;
-    for (std::uint64_t piece = 0; piece < pieces; ++piece) {
-        const auto offset = whole ? 0u : (bytes - pieceBytes) * piece / (pieces - 1u) / sizeof(std::uint32_t) * sizeof(std::uint32_t);
-        const auto data = read(address + offset, static_cast<std::size_t>(pieceBytes));
+    for (const auto& piece : PiecesOf(bytes)) {
+        const auto data = read(address + piece.offset, static_cast<std::size_t>(piece.bytes));
         if (!data) return std::nullopt;
         summary.Add(*data);
     }
@@ -239,6 +260,42 @@ std::vector<Finding> CompareSummaries(const WordSummary& first, const WordSummar
         return share >= LeastNotNumberWords && whole.notNumbers == 0 ? share : 0.0;
     }, findings);
     return findings;
+}
+
+ViewDifference CompareViews(const SurfaceSummary& first, const SurfaceSummary& second, float ratio) {
+    ViewDifference difference;
+    const auto slices = std::min(first.slices, second.slices);
+    const auto channels = std::min(first.channels, second.channels);
+    std::uint64_t cells = 0, brighter = 0;
+    std::array<std::uint32_t, 4> box{SurfaceSummary::Columns, SurfaceSummary::Rows, 0, 0};
+    for (std::uint32_t slice = 0; slice < slices; ++slice) {
+        for (std::uint32_t cell = 0; cell < SurfaceSummary::Cells; ++cell) {
+            bool darker = false, lighter = false;
+            for (std::uint32_t channel = 0; channel < channels; ++channel) {
+                const auto floor = static_cast<float>(std::max(first.mean[channel], second.mean[channel]) * LitShareOfMean);
+                const auto before = std::max(first.Cell(slice, cell, channel), floor);
+                const auto after = std::max(second.Cell(slice, cell, channel), floor);
+                darker = darker || before > ratio * after;
+                lighter = lighter || after > ratio * before;
+            }
+            if (!darker && !lighter) continue;
+            ++cells;
+            brighter += lighter ? 1 : 0;
+            const auto column = cell % SurfaceSummary::Columns;
+            const auto row = cell / SurfaceSummary::Columns;
+            box = {std::min(box[0], column), std::min(box[1], row), std::max(box[2], column + 1u), std::max(box[3], row + 1u)};
+            for (std::uint32_t channel = 0; channel < channels; ++channel) {
+                difference.means[0][channel] += first.Cell(slice, cell, channel);
+                difference.means[1][channel] += second.Cell(slice, cell, channel);
+            }
+        }
+    }
+    if (cells == 0) return difference;
+    difference.share = shareOf(cells, static_cast<std::uint64_t>(slices) * SurfaceSummary::Cells);
+    difference.brighterInSecond = shareOf(brighter, cells);
+    for (std::size_t side = 0; side < box.size(); ++side) difference.box[side] = static_cast<double>(box[side]) / (side % 2u == 0 ? SurfaceSummary::Columns : SurfaceSummary::Rows);
+    for (auto& mean : difference.means) std::ranges::transform(mean, mean.begin(), [&](double sum) { return sum / static_cast<double>(cells); });
+    return difference;
 }
 
 }

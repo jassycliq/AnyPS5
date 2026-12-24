@@ -73,6 +73,7 @@ struct Scene {
     bool darkWall = false;
     bool reused = false;
     bool secondFrame = false;
+    bool heldByHost = false;
 };
 
 struct Run {
@@ -108,13 +109,14 @@ void drawFrame(RecordWriter& record, std::uint32_t submission, bool reused) {
     record.Pass(id(50), "flip", "", [](std::span<std::byte>) {});
 }
 
-void writeCapture(const std::filesystem::path& directory, std::span<const std::byte> snapshot, bool withUnrecorded) {
+void writeCapture(const std::filesystem::path& directory, std::span<const std::byte> snapshot, bool withUnrecorded, std::span<const std::byte> held) {
     const auto access = FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable;
     FrameCaptureWriter writer(directory);
     writer.WriteRange(Memory.base, snapshot.size(), FrameRangeKind::Watched, 0x04, access);
     if (withUnrecorded) writer.WriteRange(Unrecorded, PageBytes, FrameRangeKind::Unwatched, 0x01, access);
     writer.WriteSnapshot(Memory.base, snapshot);
-    writer.Finish("{\"magic\":\"aps5-frame-capture 1\"}\n");
+    if (!held.empty()) writer.WriteDelta(1, 0, Memory.color, held);
+    writer.Finish(std::string("{\"magic\":\"aps5-frame-capture 1\",\"depth_plane_group\":") + (held.empty() ? "0" : "1") + "}\n");
 }
 
 void dropContent(const std::filesystem::path& record) {
@@ -135,7 +137,13 @@ Run writeRun(const std::filesystem::path& root, const std::string& name, const S
         reuseMemory(snapshot);
         storeTotal(snapshot, Total, 2.0f);
     }
-    writeCapture(run.capture, snapshot, scene.reused);
+    std::vector<std::byte> held;
+    if (scene.heldByHost) {
+        const auto drawn = std::span(snapshot).subspan(static_cast<std::size_t>(Memory.color - Memory.base), static_cast<std::size_t>(Memory.sums - Memory.color));
+        held.assign(drawn.begin(), drawn.end());
+        std::ranges::fill(drawn, std::byte{0});
+    }
+    writeCapture(run.capture, snapshot, scene.reused, held);
     for (const auto& directory : {run.stepped, run.whole}) std::filesystem::create_directories(directory);
     RecordWriter record(run.stepped, Memory.base, snapshot);
     const auto shade = NumberList(ImageAt(Memory.shade));
@@ -181,6 +189,8 @@ void testRuns(const std::filesystem::path& tool, const std::filesystem::path& ro
     const auto same = compareRun(tool, root, writeRun(root, "same", {}));
     requireLines("a replay that draws what the title drew", same, 0, 1);
     Require(same.lines[0] == "{\"kind\":\"summary\",\"passes\":4,\"results\":3,\"alike\":3,\"introduces\":0,\"inherits\":0,\"overwritten\":0,\"unread\":0,\"not_listed\":0,\"first\":\"\"}", "a replay that draws what the title drew gives " + same.lines[0]);
+
+    requireLines("a replay that draws what only the host held in the title", compareRun(tool, root, writeRun(root, "held", {.heldByHost = true})), 0, 1);
 
     const auto images = root / "images";
     const auto wall = writeRun(root, "wall", {.darkWall = true, .secondFrame = true});

@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -23,6 +25,13 @@ inline std::uint64_t ContentHash(const std::byte* bytes, std::size_t size) {
         hash *= 0x100000001b3ull;
     }
     return hash;
+}
+
+inline std::uint64_t DepthPlaneGroup(const FrameCaptureReader& reader) {
+    constexpr std::string_view Key = "\"depth_plane_group\":";
+    const auto& header = reader.Header();
+    const auto at = header.find(Key);
+    return at == std::string::npos ? 0 : std::strtoull(header.c_str() + at + Key.size(), nullptr, 10);
 }
 
 class ChunkCache {
@@ -99,6 +108,13 @@ public:
 
     void Apply(std::span<const FrameMemoryChunk* const> chunks) {
         deltas.insert(deltas.end(), chunks.begin(), chunks.end());
+    }
+
+    void ApplyDepthPlanes() {
+        const auto group = DepthPlaneGroup(reader);
+        for (const auto& chunk : reader.Chunks()) {
+            if (group != 0 && chunk.kind == FrameMemoryKind::Delta && chunk.group == group) deltas.push_back(&chunk);
+        }
     }
 
 private:

@@ -167,6 +167,7 @@ public:
     explicit Comparison(const Options& options) : options(options), recording(std::make_shared<const Recording>(options.record, options.capture)) {
         const auto& content = options.after.empty() ? options.record : options.after;
         for (auto& side : sides) side = std::make_unique<CaptureSide>(recording, content, ResultDetail);
+        sides[0]->ApplyDepthPlanes();
         stepped = std::ranges::all_of(recording->passes.Passes(), [](const RecordedPass& pass) { return pass.kind == "cpu" || (pass.contentBefore && pass.contentAfter); });
         readings = std::make_unique<CaptureSide>(recording, stepped ? options.record : content, ReadDetail);
         if (!options.images.empty()) std::filesystem::create_directories(options.images);

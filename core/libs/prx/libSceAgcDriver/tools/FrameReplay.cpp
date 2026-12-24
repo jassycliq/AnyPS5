@@ -2164,7 +2164,7 @@ int run(const Options& options) {
     for (const auto& chunk : reader.Chunks()) {
         if (chunk.kind == FrameMemoryKind::Delta) replay.groups[chunk.group].push_back(&chunk);
     }
-    replay.depthPlaneGroup = reader.Header().find("\"depth_plane_group\":") != std::string::npos ? headerNumber(reader.Header(), "depth_plane_group") : 0;
+    replay.depthPlaneGroup = AgcDriver::DepthPlaneGroup(reader);
     if (options.depthPlanes) replay.depthPlanes = heldDepthPlanes(reader, replay.depthPlaneGroup);
     const auto depthPlanesLoaded = AgcDriverDepthPlanesLoaded_nid_no_patch();
     const auto& calls = reader.Calls();

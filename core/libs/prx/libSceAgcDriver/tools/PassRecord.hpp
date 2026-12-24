@@ -79,6 +79,7 @@ class RecordedMemory {
 public:
     RecordedMemory(const FrameCaptureReader& capture, const std::filesystem::path& record);
 
+    void ApplyDepthPlanes() { captured.ApplyDepthPlanes(); }
     std::uint64_t Held(std::uint64_t address, std::uint64_t bytes) const { return captured.Held(address, bytes); }
     std::vector<std::byte> Read(std::uint64_t group, std::uint64_t address, std::size_t bytes);
     void Overlay(std::uint64_t group, std::uint64_t address, std::span<std::byte> bytes);

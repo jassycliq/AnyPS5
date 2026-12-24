@@ -649,7 +649,7 @@ After the passes come the runs of passes that only one frame has (`unmatched`) a
 
 ### Compare the title's frame with its replay
 
-`agc_live_compare <record> --capture <dir> [--after <record>] [--frame <n>] [--ratio <number>] [--images <dir>] [--limit <n>] [--all]` looks for work whose result in the title's own run differs from its result in the replay, for example a wall that is dark in the game and lit in every replay. A capture's snapshot holds what the title's last frame before the capture left in memory. The next frame, replayed, writes most of the same memory again. The tool compares the two, result by result. It exits with 0 when they are alike, 1 when a result differs and 2 on an error, and needs no GPU.
+`agc_live_compare <record> --capture <dir> [--after <record>] [--frame <n>] [--ratio <number>] [--images <dir>] [--limit <n>] [--all]` looks for work whose result in the title's own run differs from its result in the replay, for example a wall that is dark in the game and lit in every replay. A capture's snapshot, with the depth and stencil planes recorded behind the frame start, holds what the title's last frame before the capture left in memory. The next frame, replayed, writes most of the same memory again. The tool compares the two, result by result. It exits with 0 when they are alike, 1 when a result differs and 2 on an error, and needs no GPU.
 
 ```sh
 agc_frame_replay <capture> --submits 64
@@ -678,7 +678,7 @@ A result that a later pass of the frame wrote over counts as `overwritten`, beca
 
 ## Memory and clocks in a frame capture
 
-`agc_memory_census <capture> [--out <file>]` reads a frame capture without a GPU and writes JSON lines: the captured ranges, every submission, and for every group of CPU writes the 4 KiB pages it stored with their changed bytes and 64-byte lines. `tools/memory_census.py <file>` summarizes them.
+`agc_memory_census <capture> [--out <file>]` reads a frame capture without a GPU and writes JSON lines: the captured ranges, every submission, and for every group of CPU writes the 4 KiB pages it stored with their changed bytes and 64-byte lines. The depth and stencil planes recorded behind the frame start are part of the memory the frames start from, not CPU writes. `tools/memory_census.py <file>` summarizes them.
 
 `agc_memory_census <capture> --clocks [--out <file>]` looks for time in the memory the CPU rewrites from frame to frame, to tell whether a title counts the real length of a slow frame or limits its step. It reads every aligned 32- and 64-bit float and integer in the changed lines and keeps the values that only grow. Places that hold the same values at the same frames count as copies of one clock. Compare the clocks with many copies: a float that hundreds of constant buffers hold is the title's time, one that a single place holds can be anything that grows.
 

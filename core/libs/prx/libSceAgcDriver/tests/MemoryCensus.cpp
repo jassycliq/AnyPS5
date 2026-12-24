@@ -140,6 +140,28 @@ void testCensus(const std::filesystem::path& root) {
     check(third.frame == 2 && !third.pages.at(Late).fresh && third.pages.at(Late).changedBytes == 1, "a later write to a late range is an ordinary write");
 }
 
+void testDepthPlanes(const std::filesystem::path& root) {
+    constexpr auto Access = FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu;
+    const auto path = root / "depth";
+    AgcDriver::FrameCaptureWriter writer(path);
+    const std::vector<std::byte> plane(0x2000, std::byte{0x77});
+    writer.WriteDelta(1, 0, Data, plane);
+    writer.WriteRange(Data, 0x20000, FrameRangeKind::Watched, 4, Access);
+    writer.WriteCall(call(FrameCallKind::FrameStart, 1, {5}));
+    writer.WriteCall(call(FrameCallKind::Memory, 2, {1, 0}));
+    writer.WriteCall(call(FrameCallKind::Memory, 3, {2, 0}));
+    auto written = plane;
+    written[0x1004] = std::byte{0x78};
+    writer.WriteDelta(2, 0, Data, written);
+    writer.WriteCall(call(FrameCallKind::End, 4));
+    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"depth_plane_group\":1}\n");
+    const auto census = AgcDriverTools::TakeMemoryCensus(AgcDriver::FrameCaptureReader(path));
+    check(census.ranges.size() == 1 && !census.ranges[0].late, "a range recorded after the depth planes counts as late");
+    check(census.writes.size() == 1 && census.writes[0].group == 2, "the depth planes that only the host held count as CPU writes");
+    const auto& pages = census.writes[0].pages;
+    check(pages.at(Data).changedBytes == 0 && pages.at(Data + 0x1000).changedBytes == 1, "a CPU write is not compared with the depth planes that the capture starts from");
+}
+
 constexpr std::uint64_t Chained = 0x210000;
 constexpr std::uint64_t Called = 0x220000;
 constexpr std::uint64_t Tail = 0x230000;
@@ -294,6 +316,7 @@ int main() {
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
     testCensus(root);
+    testDepthPlanes(root);
     testChainedFlips(root);
     testClocks(root);
     std::filesystem::remove_all(root);

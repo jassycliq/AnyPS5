@@ -1,4 +1,5 @@
 #include "MemoryCensus.hpp"
+#include "CapturedMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include <algorithm>
@@ -76,11 +77,11 @@ std::uint64_t CommandWalk::PassFlips(const std::set<std::uint32_t>& tokens, Capt
     return flips;
 }
 
-std::vector<CensusRange> censusRanges(const FrameCaptureReader& reader) {
+std::vector<CensusRange> censusRanges(const FrameCaptureReader& reader, std::uint64_t depthPlanes) {
     std::vector<CensusRange> ranges;
     bool deltas = false;
     for (const auto& chunk : reader.Chunks()) {
-        deltas = deltas || chunk.kind == FrameMemoryKind::Delta;
+        deltas = deltas || (chunk.kind == FrameMemoryKind::Delta && chunk.group != depthPlanes);
         if (chunk.kind == FrameMemoryKind::Range) ranges.push_back({chunk.address, chunk.bytes, 0, chunk.rangeKind, chunk.protection, chunk.access, deltas});
     }
     std::ranges::sort(ranges, {}, &CensusRange::address);
@@ -178,7 +179,8 @@ std::optional<std::uint32_t> CapturedPages::Word(std::uint64_t address) {
 
 MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader, const CensusObserver& changed) {
     MemoryCensus census;
-    census.ranges = censusRanges(reader);
+    const auto depthPlanes = AgcDriver::DepthPlaneGroup(reader);
+    census.ranges = censusRanges(reader, depthPlanes);
     CapturedPages memory(reader);
     std::map<std::uint64_t, std::vector<const FrameMemoryChunk*>> groups;
     for (const auto& chunk : reader.Chunks()) {
@@ -190,6 +192,20 @@ MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader, const CensusObse
         const auto& range = *std::prev(next);
         return range.late && address - range.address < range.bytes;
     };
+    const auto eachPage = [&](std::uint64_t group, const auto& visit) {
+        const auto found = groups.find(group);
+        if (found == groups.end()) return;
+        for (const auto* chunk : found->second) {
+            const auto bytes = reader.Read(*chunk);
+            for (std::size_t at = 0; at < bytes.size();) {
+                const auto address = chunk->address + at;
+                const auto count = std::min(CensusPageBytes - static_cast<std::size_t>(address % CensusPageBytes), bytes.size() - at);
+                visit(address, std::span(bytes).subspan(at, count));
+                at += count;
+            }
+        }
+    };
+    if (depthPlanes != 0) eachPage(depthPlanes, [&](std::uint64_t address, std::span<const std::byte> bytes) { memory.Store(address, bytes, false); });
     std::set<std::uint32_t> tokens;
     std::deque<CommandWalk> walks;
     const auto endFrames = [&](std::uint64_t count, std::uint64_t timeNs) {
@@ -216,26 +232,19 @@ MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader, const CensusObse
         }
         if (!window) continue;
         if (call.kind == FrameCallKind::Memory) {
+            if (depthPlanes != 0 && call.values.at(0) == depthPlanes) continue;
             CensusWrites writes{call.values.at(0), call.ordinal, census.frames, call.accepted, call.completed, call.timeNs, call.values.size() < 2 ? 0 : call.values[1], {}};
-            if (const auto found = groups.find(writes.group); found != groups.end()) {
-                for (const auto* chunk : found->second) {
-                    const auto bytes = reader.Read(*chunk);
-                    for (std::size_t at = 0; at < bytes.size();) {
-                        const auto address = chunk->address + at;
-                        const auto offset = static_cast<std::size_t>(address % CensusPageBytes);
-                        const auto count = std::min(CensusPageBytes - offset, bytes.size() - at);
-                        const auto stored = memory.Store(address, std::span(bytes).subspan(at, count), late(address), changed ? &before : nullptr);
-                        auto& page = writes.pages[address - offset];
-                        page.bytes += stored.bytes;
-                        page.changedBytes += stored.changedBytes;
-                        page.changedLines += stored.changedLines;
-                        page.lines |= stored.lines;
-                        page.fresh = page.fresh || stored.fresh;
-                        if (changed && stored.lines != 0) changed(writes.frame, address - offset, stored.lines, before, memory.Page(address - offset));
-                        at += count;
-                    }
-                }
-            }
+            eachPage(writes.group, [&](std::uint64_t address, std::span<const std::byte> bytes) {
+                const auto stored = memory.Store(address, bytes, late(address), changed ? &before : nullptr);
+                const auto first = address - address % CensusPageBytes;
+                auto& page = writes.pages[first];
+                page.bytes += stored.bytes;
+                page.changedBytes += stored.changedBytes;
+                page.changedLines += stored.changedLines;
+                page.lines |= stored.lines;
+                page.fresh = page.fresh || stored.fresh;
+                if (changed && stored.lines != 0) changed(writes.frame, first, stored.lines, before, memory.Page(first));
+            });
             census.writes.push_back(std::move(writes));
             passFlips(call.timeNs);
             continue;

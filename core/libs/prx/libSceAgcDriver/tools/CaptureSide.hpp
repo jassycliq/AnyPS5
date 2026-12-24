@@ -62,6 +62,7 @@ public:
     CaptureSide(std::shared_ptr<const Recording> source, const std::filesystem::path& content, const SurfaceDetail& detail = {});
     CaptureSide(const std::filesystem::path& record, const std::filesystem::path& captureDirectory) : CaptureSide(std::make_shared<const Recording>(record, captureDirectory), record) {}
 
+    void ApplyDepthPlanes() { memory.ApplyDepthPlanes(); }
     const PassRecord& Record() const { return recording->passes; }
     const PassInputs& Inputs() const { return recording->inputs; }
     static Moment Before(const RecordedPass& pass) { return {pass.index, pass.contentBefore.value()}; }

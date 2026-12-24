@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -25,6 +26,7 @@ constexpr std::uint64_t PageBytes = GuestMemory::DigestPageBytes;
 constexpr std::uint64_t PiecePages = 256;
 constexpr std::uint64_t CopyPassBytes = PageBytes;
 constexpr std::size_t ListedPages = 64;
+constexpr std::uint64_t ListedRecords = 1024;
 constexpr std::chrono::milliseconds FailureInterval{100};
 
 constexpr std::uint32_t TargetMask = 0x08e;
@@ -161,15 +163,41 @@ std::ofstream create(const std::filesystem::path& path, std::ios::openmode mode 
     return file;
 }
 
-std::string drawEntry(const std::string& pass, const DrawCounts& draw) {
-    std::string entry = "{\"pass\":\"" + pass + "\",\"offset\":" + std::to_string(draw.offset) + ",\"stage\":\"" + (draw.mesh ? "mesh" : "vertex") + "\",\"host_draws\":" + std::to_string(draw.hostDraws);
-    const auto count = [&](const char* name, const std::optional<std::uint64_t>& value) { entry += std::string(",\"") + name + "\":" + (value ? std::to_string(*value) : "null"); };
-    count("invocations", draw.invocations);
-    count("primitives", draw.primitives);
-    count("after_clipping", draw.afterClipping);
-    count("pixels", draw.pixels);
-    count("samples", draw.samples);
-    return entry + "}\n";
+std::string countText(const std::optional<std::uint64_t>& value) {
+    return value ? std::to_string(*value) : "null";
+}
+
+std::string floatText(float value) {
+    if (!std::isfinite(value)) return "null";
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.9g", static_cast<double>(value));
+    return text;
+}
+
+template <class Values, class Text>
+std::string listOf(const Values& values, const Text& text) {
+    std::string list = "[";
+    for (const auto& value : values) list += (list.size() == 1 ? "" : ",") + std::string(text(value));
+    return list + "]";
+}
+
+template <std::size_t Names>
+std::string nameOf(const std::array<const char*, Names>& names, std::uint32_t value) {
+    return value < Names ? std::string("\"") + names[value] + "\"" : std::to_string(value);
+}
+
+std::string drawState(const DrawCounts::State& draw) {
+    constexpr std::array<const char*, 8> Compares{"never", "less", "equal", "less_or_equal", "greater", "not_equal", "greater_or_equal", "always"};
+    constexpr std::array<const char*, 4> Culled{"none", "front", "back", "both"};
+    constexpr std::array<const char*, 2> Fronts{"counter_clockwise", "clockwise"};
+    const auto number = [](auto value) { return std::to_string(value); };
+    std::string state = "{\"extent\":" + listOf(draw.extent, number) + ",\"viewport\":" + listOf(draw.viewport, floatText) + ",\"scissor\":" + listOf(draw.scissor, number);
+    state += ",\"depth_test\":" + (draw.depthCompare ? nameOf(Compares, *draw.depthCompare) : std::string("null")) + ",\"depth_write\":" + (draw.depthWrite ? "true" : "false");
+    state += ",\"depth_bounds\":" + (draw.depthBounds ? listOf(*draw.depthBounds, floatText) : std::string("null"));
+    state += ",\"stencil_test\":" + (draw.stencil ? listOf(*draw.stencil, [&](const DrawCounts::StencilFace& face) {
+        return "{\"compare\":" + nameOf(Compares, face.compare) + ",\"reference\":" + std::to_string(face.reference) + ",\"compare_mask\":" + std::to_string(face.compareMask) + ",\"write_mask\":" + std::to_string(face.writeMask) + "}";
+    }) : std::string("null"));
+    return state + ",\"cull\":" + nameOf(Culled, draw.cullMode) + ",\"front_face\":" + nameOf(Fronts, draw.frontFace) + ",\"write_masks\":" + listOf(draw.writeMasks, number) + "}";
 }
 
 void requireWritten(std::ofstream& file, const char* name) {
@@ -727,16 +755,51 @@ void PassRecorder::end(std::uint32_t queue, Lane& lane) {
     char text[256];
     std::snprintf(text, sizeof(text), "{\"pass\":\"%s\",\"idle_ms\":%.3f,\"flush_ms\":%.3f,\"list_ms\":%.3f,\"hash_ms\":%.3f,\"hashed_pages\":%llu}\n", pass.id.c_str(), timing.idle, timing.flush, timing.list, timing.hash, static_cast<unsigned long long>(timing.hashedPages));
     timings << text;
-    if (options.countDraws) {
-        std::vector<DrawCounts> counted;
-        AgcDriverTakeDrawCounts_nid_no_patch(counted, &failure);
-        rethrow(failure);
-        for (const auto& draw : counted) draws << drawEntry(pass.id, draw);
-    }
+    if (options.countDraws) writeDraws(pass.id);
     if (pass.kind != "flip") return;
     ++totals.frames;
     if (options.flipped) options.flipped(totals.frames);
     if (totals.frames == options.frames) finishRecord();
+}
+
+bool PassRecorder::holds(std::uint64_t address, std::uint64_t bytes) const {
+    const auto range = std::partition_point(ranges.begin(), ranges.end(), [&](const Range& candidate) { return candidate.end <= address; });
+    return range != ranges.end() && range->begin <= address && bytes <= range->end - address;
+}
+
+std::string PassRecorder::argumentList(const DrawCounts::Arguments& arguments) const {
+    if (arguments.address == 0) return ",\"records\":1,\"arguments\":[" + wordList(std::span(arguments.direct).first(arguments.words)) + "],\"arguments_at\":null";
+    std::uint64_t records = arguments.records;
+    if (arguments.countAddress != 0 && holds(arguments.countAddress, sizeof(std::uint32_t))) {
+        std::uint32_t count = 0;
+        std::memcpy(&count, reinterpret_cast<const void*>(arguments.countAddress), sizeof(count));
+        records = std::min<std::uint64_t>(records, count);
+    }
+    std::string text = ",\"records\":" + std::to_string(records) + ",\"arguments\":[";
+    const auto listed = std::min(records, ListedRecords);
+    for (std::uint64_t record = 0; record < listed; ++record) {
+        std::vector<std::uint32_t> words(arguments.words);
+        const auto at = arguments.address + record * arguments.stride;
+        if (holds(at, words.size() * sizeof(std::uint32_t))) std::memcpy(words.data(), reinterpret_cast<const void*>(at), words.size() * sizeof(std::uint32_t));
+        else words.clear();
+        text += (record == 0 ? "" : ",") + wordList(words);
+    }
+    return text + "],\"arguments_at\":" + std::to_string(arguments.address);
+}
+
+void PassRecorder::writeDraws(const std::string& pass) {
+    std::vector<DrawCounts> counted;
+    std::exception_ptr failure;
+    AgcDriverTakeDrawCounts_nid_no_patch(counted, &failure);
+    rethrow(failure);
+    for (const auto& draw : counted) {
+        const auto given = draw.arguments ? argumentList(*draw.arguments) : std::string(",\"records\":null,\"arguments\":null,\"arguments_at\":null");
+        std::string entry = "{\"pass\":\"" + pass + "\",\"offset\":" + std::to_string(draw.offset) + ",\"stage\":\"" + (draw.mesh ? "mesh" : "vertex") + "\",\"host_draws\":" + std::to_string(draw.hostDraws);
+        entry += ",\"invocations\":" + countText(draw.invocations) + ",\"primitives\":" + countText(draw.primitives) + ",\"after_clipping\":" + countText(draw.afterClipping);
+        entry += ",\"pixels\":" + countText(draw.pixels) + ",\"samples\":" + countText(draw.samples);
+        if (!options.probes.empty()) entry += ",\"covers\":" + listOf(draw.covers, countText) + ",\"passes\":" + listOf(draw.passes, countText);
+        draws << entry << given << ",\"state\":" << (draw.state ? drawState(*draw.state) : "null") << "}\n";
+    }
 }
 
 void PassRecorder::Write(std::string_view cause, const MemoryRuns& written, const std::function<void()>& write) {

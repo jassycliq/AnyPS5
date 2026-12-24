@@ -146,6 +146,7 @@ public:
     // resize, device replacement, CPU fill fallback and APS5_DRAIN_ALL; the packet-loop drains use the
     // three-step form below so the GPU wait happens without the mutex.
     void WaitIdle();
+    void NoteCountedDraw(std::uint32_t queue, std::uint64_t submission, std::uint64_t offset, const Graphics::State& graphics, const Pm4::DrawParameters& parameters);
     std::vector<DrawCounts> TakeDrawCounts();
     void PrepareForReplacement();
     void DropGraphicsPipelines();

@@ -379,8 +379,8 @@ extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, st
     captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().FinishObservedWork(queue); });
 }
 
-extern "C" void AgcDriverCountDraws_nid_no_patch() {
-    AgcDriver::Graphics::DrawStatistics::Request();
+extern "C" void AgcDriverCountDraws_nid_no_patch(std::span<const AgcDriver::DrawProbe> probes) {
+    AgcDriver::Graphics::DrawStatistics::Request(probes);
 }
 
 extern "C" void AgcDriverTakeDrawCounts_nid_no_patch(std::vector<AgcDriver::DrawCounts>& counts, std::exception_ptr* failure) {

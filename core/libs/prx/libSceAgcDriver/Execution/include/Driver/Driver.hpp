@@ -96,6 +96,9 @@ public:
     std::uint64_t FlipSubmissions() const;
     std::uint64_t RewindTailFlips() const;
     std::vector<AwaitedWait> AwaitedWaits();
+    bool AwaitedStorePending(const AwaitedWait& wait);
+    void TrackLabelStores();
+    std::vector<StoredLabel> TakeLabelStores();
     void TrackRewindTails();
     bool RewindTailsUnread();
     void WaitForPipelineJournal();
@@ -629,6 +632,8 @@ private:
 
     AgcDriver::Mutex labelStoresMutex;
     std::unordered_map<std::uint64_t, std::array<LabelStore, LabelStoreHistory>> labelStores;
+    bool tracksLabels = false;
+    std::vector<StoredLabel> untakenLabels;
     LabelTakes labelTakes;
 
     std::vector<std::shared_ptr<VulkanDevice>> replacedDevices;

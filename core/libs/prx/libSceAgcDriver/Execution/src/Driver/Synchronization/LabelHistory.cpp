@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <utility>
 
 namespace AgcDriver::DriverDetail {
 
@@ -27,7 +28,29 @@ void Driver::noteLabelStore(std::uint64_t address, std::span<const std::byte> by
         history[0].generation = generation;
         history[0].ordered = ordered;
         std::memcpy(&history[0].value, bytes.data() + offset, 4);
+        if (tracksLabels) untakenLabels.push_back({address + offset, history[0].value});
     }
+}
+
+void Driver::TrackLabelStores() {
+    std::lock_guard lock(labelStoresMutex);
+    tracksLabels = true;
+}
+
+std::vector<StoredLabel> Driver::TakeLabelStores() {
+    std::lock_guard lock(labelStoresMutex);
+    return std::exchange(untakenLabels, {});
+}
+
+bool Driver::AwaitedStorePending(const AwaitedWait& wait) {
+    std::lock_guard lock(mutex);
+    return std::ranges::any_of(workers, [&](const auto& entry) {
+        if (entry.first == wait.queue) return false;
+        for (std::uint64_t dword = wait.address; dword < wait.address + std::max(wait.bytes, 4u); dword += 4) {
+            if (entry.second.unfinishedWrites.contains(dword)) return true;
+        }
+        return false;
+    });
 }
 
 void Driver::noteLabelPass(std::span<const std::uint32_t> packet, std::uint32_t queue) {

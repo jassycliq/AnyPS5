@@ -195,6 +195,18 @@ extern "C" std::size_t AgcDriverAwaitedWaits_nid_postfix(AgcDriver::AwaitedWait*
     return count;
 }
 
+extern "C" bool AgcDriverAwaitedStorePending_nid_no_patch(const AgcDriver::AwaitedWait& wait) {
+    return AgcDriver::DriverDetail::Driver::Get().AwaitedStorePending(wait);
+}
+
+extern "C" void AgcDriverTrackLabelStores_nid_no_patch() {
+    AgcDriver::DriverDetail::Driver::Get().TrackLabelStores();
+}
+
+extern "C" void AgcDriverTakeLabelStores_nid_no_patch(std::vector<AgcDriver::StoredLabel>& stores) {
+    stores = AgcDriver::DriverDetail::Driver::Get().TakeLabelStores();
+}
+
 extern "C" void AgcDriverTrackRewindTails_nid_postfix() {
     AgcDriver::DriverDetail::Driver::Get().TrackRewindTails();
 }

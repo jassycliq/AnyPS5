@@ -620,6 +620,25 @@ public:
         return {encoded.data(), buffer.cursor_up};
     }
 
+    std::vector<std::uint32_t> compute(const std::function<void(CommandBuffer&)>& encode) const {
+        std::array<std::uint32_t, 64> encoded{};
+        CommandBuffer buffer{encoded.data(), encoded.data() + encoded.size(), encoded.data(), encoded.data() + encoded.size(), nullptr, nullptr, 0};
+        encode(buffer);
+        return {encoded.data(), buffer.cursor_up};
+    }
+
+    void waitFor(CommandBuffer& buffer, std::size_t label, std::uint32_t value) const {
+        sceAgcAcbWaitRegMem(&buffer, 0, 3, 0, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address(label))), value, 0xffffffffu, 0);
+    }
+
+    void store(CommandBuffer& buffer, std::size_t target, std::uint32_t value) const {
+        sceAgcAcbWriteData(&buffer, ComputeMemory, 0, address(target), &value, 1, 0, 1);
+    }
+
+    void copyWord(CommandBuffer& buffer, std::size_t target, std::size_t source) const {
+        sceAgcAcbDmaData(&buffer, DmaMemory, 0, address(target), DmaMemory, 0, address(source), sizeof(std::uint32_t), 0, 1);
+    }
+
     std::vector<std::uint32_t> chain(std::size_t target, std::size_t count) const {
         return {0xc0023f00u, static_cast<std::uint32_t>(address(target)), static_cast<std::uint32_t>(address(target) >> 32u), (1u << 20u) | static_cast<std::uint32_t>(count)};
     }
@@ -633,15 +652,16 @@ public:
         writer.WriteCall(call);
     }
 
-    void submit(std::size_t index, std::size_t count) {
+    void submit(std::size_t index, std::size_t count, std::uint32_t queue = 0, std::uint64_t inFlight = 0) {
         AgcDriver::FrameCall call;
         call.kind = FrameCallKind::Submit;
         call.ordinal = ++ordinal;
         call.thread = 1;
+        call.queue = queue;
         call.address = address(index);
         call.size = count;
         call.accepted = submitted;
-        call.completed = submitted;
+        call.completed = submitted - inFlight;
         ++submitted;
         writer.WriteCall(call);
     }
@@ -661,7 +681,7 @@ public:
         writer.WriteCall(call);
     }
 
-    std::uint32_t replay(const std::filesystem::path& tool, std::size_t label) {
+    std::uint32_t replay(const std::filesystem::path& tool, std::size_t label, const std::string& options = "") {
         std::uintptr_t base = 0;
         std::size_t size = 0;
         GuestArena::GuestArenaRange_nid_postfix(&base, &size);
@@ -669,7 +689,7 @@ public:
         const auto dump = directory / "label.bin";
         const auto log = directory / "replay.log";
         std::filesystem::remove(dump);
-        auto command = "\"" + tool.string() + "\" \"" + directory.string() + "\" --strict --dump " + std::to_string(address(label)) + ":4:\"" + dump.string() + "\" > \"" + (directory / "replay.json").string() + "\" 2> \"" + log.string() + "\"";
+        auto command = "\"" + tool.string() + "\" \"" + directory.string() + "\" --strict" + options + " --dump " + std::to_string(address(label)) + ":4:\"" + dump.string() + "\" > \"" + (directory / "replay.json").string() + "\" 2> \"" + log.string() + "\"";
 #ifdef _WIN32
         command = "\"" + command + "\"";
 #endif
@@ -681,6 +701,15 @@ public:
         std::uint32_t value = 0;
         std::memcpy(&value, bytes.data(), sizeof(value));
         return value;
+    }
+
+    void checkReported(const std::string& name, std::uint64_t expected) const {
+        const auto json = readFile(directory / "replay.json");
+        const std::string line(reinterpret_cast<const char*>(json.data()), json.size());
+        const auto field = line.find("\"" + name + "\":");
+        check(field != std::string::npos, "the replay JSON has no " + name);
+        const auto value = std::strtoull(line.c_str() + field + name.size() + 3, nullptr, 10);
+        check(value == expected, "the replay reported " + std::to_string(value) + " " + name + ", expected " + std::to_string(expected));
     }
 
 private:
@@ -814,6 +843,136 @@ void testEarlyReleaseRestoredInOrder(const std::filesystem::path& tool) {
     capture.delta(0, {{0, 1}, {3, 4}}, {});
     const auto label = capture.replay(tool, Label);
     check(label == Reset, "the replay left " + std::to_string(label) + " in a label that the group released early holds as " + std::to_string(Reset) + " after the tail wrote " + std::to_string(Done));
+}
+
+constexpr std::size_t SecondCommands = PageWords;
+constexpr std::size_t ThirdCommands = 2 * PageWords;
+constexpr std::size_t FourthCommands = 3 * PageWords;
+constexpr std::size_t LabelPage = 8;
+constexpr std::size_t FirstLabel = LabelPage * PageWords;
+constexpr std::size_t SecondLabel = FirstLabel + 8;
+constexpr std::size_t StoredWord = FirstLabel + 16;
+constexpr std::size_t CopiedWord = (LabelPage + 1) * PageWords;
+constexpr std::size_t UnreachedGate = (LabelPage + 2) * PageWords;
+constexpr std::uint32_t StoredValue = 77;
+constexpr std::uint32_t FirstComputeQueue = 0x20;
+constexpr std::uint32_t SecondComputeQueue = 0x21;
+
+void testNewerLabelKept(const std::filesystem::path& tool) {
+    RewindCapture capture(rewindCaptureDirectory());
+    const auto first = capture.writeData(FirstLabel, 1);
+    const auto second = capture.writeData(FirstLabel, 2);
+    const auto consumer = capture.compute([&](CommandBuffer& buffer) {
+        capture.waitFor(buffer, FirstLabel, 2);
+        capture.copyWord(buffer, CopiedWord, StoredWord);
+    });
+    capture.place(0, first);
+    capture.place(SecondCommands, second);
+    capture.place(ThirdCommands, consumer);
+    capture.start();
+    capture.submit(0, first.size());
+    capture.submit(SecondCommands, second.size());
+    capture.place(FirstLabel, std::array{1u});
+    capture.place(StoredWord, std::array{StoredValue});
+    capture.delta(1, {{LabelPage, LabelPage + 1}}, {UnreachedGate});
+    capture.submit(ThirdCommands, consumer.size(), FirstComputeQueue);
+    const auto copied = capture.replay(tool, CopiedWord, " --no-synthesize");
+    check(copied == StoredValue, "the compute queue copied " + std::to_string(copied) + " behind a label whose page the title wrote before the recorded GPU reached it");
+    capture.checkReported("kept_labels", 1);
+    capture.checkReported("released_waits", 0);
+}
+
+void testReplacedLabelReleased(const std::filesystem::path& tool) {
+    RewindCapture capture(rewindCaptureDirectory());
+    const auto producer = capture.writeData(FirstLabel, 6);
+    const auto consumer = capture.compute([&](CommandBuffer& buffer) {
+        capture.waitFor(buffer, FirstLabel, 6);
+        capture.copyWord(buffer, CopiedWord, StoredWord);
+    });
+    capture.place(0, producer);
+    capture.place(SecondCommands, consumer);
+    capture.place(FirstLabel, std::array{5u});
+    capture.start();
+    capture.submit(0, producer.size());
+    capture.place(StoredWord, std::array{StoredValue});
+    capture.delta(1, {{LabelPage, LabelPage + 1}}, {UnreachedGate});
+    capture.submit(SecondCommands, consumer.size(), FirstComputeQueue);
+    const auto copied = capture.replay(tool, CopiedWord, " --no-synthesize");
+    check(copied == StoredValue, "the compute queue copied " + std::to_string(copied) + " behind a label that a memory group set back to its value from before the capture");
+    capture.checkReported("kept_labels", 0);
+    capture.checkReported("released_waits", 1);
+    capture.checkReported("of_them_own_stores", 1);
+}
+
+void testResetLabelWritten(const std::filesystem::path& tool) {
+    RewindCapture capture(rewindCaptureDirectory());
+    const auto cleared = capture.writeData(FirstLabel, 0);
+    const auto signalled = capture.writeData(FirstLabel, 1);
+    const auto consumer = capture.compute([&](CommandBuffer& buffer) {
+        capture.waitFor(buffer, FirstLabel, 1);
+        capture.copyWord(buffer, CopiedWord, SecondLabel);
+    });
+    auto producer = capture.writeData(SecondLabel, StoredValue);
+    producer.insert(producer.end(), signalled.begin(), signalled.end());
+    capture.place(0, cleared);
+    capture.place(SecondCommands, signalled);
+    capture.place(ThirdCommands, consumer);
+    capture.place(FourthCommands, producer);
+    capture.start();
+    capture.submit(0, cleared.size());
+    capture.submit(SecondCommands, signalled.size());
+    capture.place(StoredWord, std::array{StoredValue});
+    capture.delta(0, {{LabelPage, LabelPage + 1}}, {});
+    capture.submit(ThirdCommands, consumer.size(), FirstComputeQueue);
+    capture.submit(FourthCommands, producer.size(), 0, 1);
+    const auto copied = capture.replay(tool, CopiedWord, " --release-after-ms 2000 --no-synthesize");
+    check(copied == StoredValue, "the compute queue copied " + std::to_string(copied) + " before the producer signalled the label that the title had cleared");
+    capture.checkReported("kept_labels", 0);
+    capture.checkReported("released_waits", 0);
+}
+
+void testPendingStoreAwaited(const std::filesystem::path& tool) {
+    RewindCapture capture(rewindCaptureDirectory());
+    const auto consumer = capture.compute([&](CommandBuffer& buffer) {
+        capture.waitFor(buffer, SecondLabel, Done);
+        capture.copyWord(buffer, CopiedWord, StoredWord);
+    });
+    const auto producer = capture.compute([&](CommandBuffer& buffer) {
+        capture.waitFor(buffer, FirstLabel, Done);
+        capture.store(buffer, StoredWord, StoredValue);
+        capture.store(buffer, SecondLabel, Done);
+    });
+    capture.place(0, consumer);
+    capture.place(SecondCommands, producer);
+    capture.start();
+    capture.submit(0, consumer.size(), FirstComputeQueue);
+    capture.submit(SecondCommands, producer.size(), SecondComputeQueue, 1);
+    const auto copied = capture.replay(tool, CopiedWord);
+    check(copied == StoredValue, "the replay released the wait of the first queue, which copied " + std::to_string(copied) + ", although the second queue had yet to store its label");
+    capture.checkReported("of_them_synthesized", 1);
+}
+
+void testStagedLabelStoredMeanwhile(const std::filesystem::path& tool) {
+    RewindCapture capture(rewindCaptureDirectory());
+    const auto producer = capture.compute([&](CommandBuffer& buffer) {
+        capture.waitFor(buffer, FirstLabel, Done);
+        capture.store(buffer, SecondLabel, 2);
+    });
+    const auto consumer = capture.compute([&](CommandBuffer& buffer) {
+        capture.waitFor(buffer, SecondLabel, 2);
+        capture.copyWord(buffer, CopiedWord, StoredWord);
+    });
+    capture.place(0, producer);
+    capture.place(SecondCommands, consumer);
+    capture.start();
+    capture.submit(0, producer.size(), FirstComputeQueue);
+    capture.submit(SecondCommands, consumer.size(), SecondComputeQueue, 1);
+    capture.place(FirstLabel, std::array{Done});
+    capture.place(SecondLabel, std::array{1u});
+    capture.delta(2, {{LabelPage, LabelPage + 1}}, {FirstLabel, SecondLabel});
+    const auto label = capture.replay(tool, SecondLabel, " --no-synthesize");
+    check(label == 2, "the replay left " + std::to_string(label) + " in a label that a queue stored after the same memory group had released it");
+    capture.checkReported("kept_labels", 1);
 }
 
 void testReservationError(const std::filesystem::path& tool) {
@@ -2430,9 +2589,11 @@ int main(int argc, char** argv) {
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
         {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
-        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"passes", testPassRecord}, {"single_sample_depth", testSingleSampleDepthPasses}};
+        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere},
+        {"label_newer", testNewerLabelKept}, {"label_replaced", testReplacedLabelReleased}, {"label_reset", testResetLabelWritten}, {"label_pending", testPendingStoreAwaited}, {"label_staged", testStagedLabelStoredMeanwhile},
+        {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"passes", testPassRecord}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|until|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|passes|mapper_window|gpu_writable|import_budget|steady_start|store_reach_ceiling|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|until|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|label_newer|label_replaced|label_reset|label_pending|label_staged|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|passes|mapper_window|gpu_writable|import_budget|steady_start|store_reach_ceiling|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
     }
     int status = 0;

@@ -24,6 +24,12 @@ struct AwaitedWait {
     std::uint64_t mask = 0;
     std::uint32_t function = 0;
     std::uint32_t bytes = 0;
+    std::uint32_t queue = 0;
+};
+
+struct StoredLabel {
+    std::uint64_t address = 0;
+    std::uint32_t value = 0;
 };
 
 struct RetiredOwners {
@@ -84,6 +90,9 @@ extern "C" void AgcDriverReleaseSettled_nid_postfix();
 extern "C" bool AgcDriverSettledHeld_nid_postfix();
 extern "C" bool AgcDriverSettled_nid_postfix();
 extern "C" std::size_t AgcDriverAwaitedWaits_nid_postfix(AgcDriver::AwaitedWait* waits, std::size_t capacity);
+extern "C" bool AgcDriverAwaitedStorePending_nid_no_patch(const AgcDriver::AwaitedWait& wait);
+extern "C" void AgcDriverTrackLabelStores_nid_no_patch();
+extern "C" void AgcDriverTakeLabelStores_nid_no_patch(std::vector<AgcDriver::StoredLabel>& stores);
 extern "C" void AgcDriverTrackRewindTails_nid_postfix();
 extern "C" bool AgcDriverRewindTailsUnread_nid_postfix();
 extern "C" void AgcDriverCheckFailure_nid_postfix();

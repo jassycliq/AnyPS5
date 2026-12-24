@@ -490,10 +490,12 @@ void Driver::ReleaseSettled() {
 
 std::vector<AwaitedWait> Driver::AwaitedWaits() {
     std::vector<AwaitedWait> result;
-    for (const auto& slot : awaitedSlots) {
+    for (std::uint32_t index = 0; index < awaitedSlots.size(); ++index) {
+        const auto& slot = awaitedSlots[index];
         const auto fields = readAwaited(slot, 0);
         if (!fields) continue;
         AwaitedWait wait;
+        wait.queue = index == 0 ? 0 : 0x20 + index - 1;
         wait.address = fields->address;
         wait.reference = fields->reference;
         wait.mask = fields->mask;

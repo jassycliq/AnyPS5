@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -590,6 +591,10 @@ void Driver::ResetReplayQueueState() {
 
 void Driver::SetPacketObserver(IPacketObserver* observer) {
     packetObserver.store(observer, std::memory_order_release);
+}
+
+void Driver::observeWork(std::uint32_t queue, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> walked, const Pm4::DrawParameters* draw) const {
+    if (auto* const observer = packetObserver.load(std::memory_order_acquire)) observer->WorkInputs(queue, {stages, walked, draw});
 }
 
 void Driver::FinishObservedWork(std::uint32_t queue) {

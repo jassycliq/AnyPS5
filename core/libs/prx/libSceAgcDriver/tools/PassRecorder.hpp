@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PASSRECORDER_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PASSRECORDER_HPP
 
+#include "PassInputWriter.hpp"
 #include "PassRecord.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
@@ -63,6 +64,7 @@ public:
     void Start();
     bool Stopped() const { return stopped.load(std::memory_order_acquire); }
     void BeforePacket(const ObservedPacket& packet) override;
+    void WorkInputs(std::uint32_t queue, const ObservedWork& work) override;
     void AfterWork(std::uint32_t queue, WorkOutcome outcome) override;
     void EndSubmission(std::uint32_t queue, std::uint64_t serial) override;
     void Write(std::string_view cause, const MemoryRuns& written, const std::function<void()>& write);
@@ -110,6 +112,7 @@ private:
         std::uint64_t empty = 0;
         std::uint64_t skipped = 0;
         std::map<std::pair<std::string_view, std::uint64_t>, std::uint64_t> programs;
+        StagePrograms bound;
         RegisterValues targets;
         MemoryRuns stores;
         std::string groups;
@@ -151,6 +154,7 @@ private:
     std::size_t digestIndex(std::uint64_t page) const;
     StagePrograms graphicsPrograms(const Registers& shader, const Registers& context);
     std::string programList(const Pass& pass);
+    ProgramHashes programHashes(const StagePrograms& stages);
     std::string dispatchGroups(const ObservedPacket& packet) const;
 
     PassRecorderOptions options;
@@ -169,6 +173,7 @@ private:
     std::map<std::uint64_t, Program> programs;
     std::ofstream passes;
     std::ofstream packets;
+    std::unique_ptr<PassInputWriter> inputs;
     std::ofstream pages;
     std::ofstream timings;
     std::unique_ptr<FrameCaptureWriter> content;

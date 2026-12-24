@@ -290,6 +290,8 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
             std::lock_guard gpuLock(GuestMemory::GpuMutex());
             recordLabelsForPacket(localDevice.get(), submission.queue);
+            const Graphics::CompiledShader observed{ShaderRecompiler::ShaderStage::Compute, &compiled, 0, views};
+            observeWork(submission.queue, std::span(&observed, 1), partSnapshots[part], nullptr);
             auto current = base;
             current.groupBase = static_cast<std::uint32_t>(slice * sliceGroups);
             current.readTargets = readTargets;
@@ -1168,6 +1170,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
     }
     bool captureChecked = fromAhead;
+    bool observed = false;
 
     for (;;) {
 
@@ -1210,6 +1213,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
 
         recordLabelsForPacket(localDevice.get(), submission.queue);
+        if (!std::exchange(observed, true)) {
+            const Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &compiled, 0, registeredViews};
+            observeWork(submission.queue, std::span(&shader, 1), snapshots, nullptr);
+        }
         phaseTiming.Phase(PhaseLabels);
         if (noteWrites && writerKeyedEvidence() && !writersNoted) {
             noteWrittenBuffers(address, submission.queue, compiled);

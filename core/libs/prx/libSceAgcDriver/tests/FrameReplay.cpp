@@ -1486,13 +1486,16 @@ void testReplayEndedEarly(const std::filesystem::path& tool) {
     check(work.size() == 4, "the capture holds " + std::to_string(work.size()) + " submissions and flips, expected 4");
     const auto pictures = capture / "pictures";
     std::string report;
-    const auto replay = [&](const std::string& options, const std::vector<std::byte>& expected, std::initializer_list<std::string> parts) {
+    const auto run = [&](const std::string& options) {
         std::filesystem::remove_all(pictures);
         const auto file = capture / "report.json";
         const auto target = replayed(tool, capture, layout.firstTarget, DataBytes, options + " --frames \"" + pictures.string() + "\" > \"" + file.string() + "\"");
         const auto bytes = readFile(file);
         report.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        check(target == expected, "the replay with" + options + " left other bytes in the copies' target: " + report);
+        return target;
+    };
+    const auto replay = [&](const std::string& options, const std::vector<std::byte>& expected, std::initializer_list<std::string> parts) {
+        check(run(options) == expected, "the replay with" + options + " left other bytes in the copies' target: " + report);
         for (const auto& part : parts) check(report.find(part) != std::string::npos, "the replay with" + options + " did not report " + part + ": " + report);
     };
     const auto until = [&](std::size_t index) { return " --until " + std::to_string(work[index]); };
@@ -1502,10 +1505,28 @@ void testReplayEndedEarly(const std::filesystem::path& tool) {
         replay(options, second, {"{\"frames\":2,", wholeReplay});
         check(report.find("ended_before") == std::string::npos && std::filesystem::exists(pictures / "reference-0.bmp"), "the replay with" + options + " did not run to the end: " + report);
     }
+    const auto lastPicture = readFile(pictures / "reference-0.bmp");
     replay(until(1), first, {"{\"frames\":1,", partOfReplay, "\"ended_before\":" + std::to_string(work[1] + 1) + "}"});
     check(std::filesystem::exists(pictures / "replay-0.bmp") && !std::filesystem::exists(pictures / "reference-0.bmp"), "a replay until the first frame's flip did not write the replayed display buffer alone");
+    const auto firstPicture = readFile(pictures / "replay-0.bmp");
     replay(until(1) + " --repeat 2 --verify-reset", first, {"{\"frames\":1,", partOfReplay});
     replay(until(2), second, {"{\"frames\":1,", "\"of_them_synthesized\":1,", partOfReplay});
+    const auto distance = [](const std::vector<std::byte>& left, const std::vector<std::byte>& right) {
+        std::uint64_t sum = 0;
+        for (std::size_t index = 0; index < DataBytes; ++index) sum += index % 4 == 3 ? 0 : static_cast<std::uint64_t>(std::abs(static_cast<int>(left[index]) - static_cast<int>(right[index])));
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.3f", static_cast<double>(sum) / static_cast<double>(DataBytes / 4 * 3));
+        return std::string(text);
+    };
+    const auto recording = [&](const std::string& name) { return " --passes \"" + (capture / name).string() + "\""; };
+    const std::vector<std::byte> black(DataBytes);
+    const auto change = distance(second, first);
+    replay(recording("passes"), second, {"{\"frames\":2,", wholeReplay, "\"pictures\":[{\"flip\":1,\"buffer\":0,\"mean\":" + distance(first, black) + ",\"from_first\":0.000,\"from_previous\":null},{\"flip\":2,\"buffer\":0,\"mean\":" + distance(second, black) + ",\"from_first\":" + change + ",\"from_previous\":" + change + "}]}"});
+    check(std::filesystem::exists(pictures / "flip-0-0.bmp") && readFile(pictures / "flip-1-0.bmp") == firstPicture && readFile(pictures / "flip-2-0.bmp") == lastPicture, "a recording replay did not write the picture that each flip shows");
+    static_cast<void>(run(recording("passes of one frame") + " --pass-frames 1"));
+    check(report.find("{\"frames\":1,") != std::string::npos && report.find("\"ended_before\":") != std::string::npos && std::filesystem::exists(pictures / "flip-1-0.bmp") && !std::filesystem::exists(pictures / "flip-2-0.bmp"), "--pass-frames 1 did not end the replay after the first flip: " + report);
+    replay(recording("replay in one pass") + " --pass-size replay", second, {wholeReplay});
+    check(report.find("\"pictures\"") == std::string::npos, "a replay recorded as one pass reported pictures of its flips: " + report);
     const auto fill = " --fill " + std::to_string(at(source)) + ":" + std::to_string(DataBytes) + ":";
     replay(fill + std::to_string(Filled), std::vector<std::byte>(DataBytes, std::byte{Filled}), {"{\"frames\":2,", "\"frames_compared\":1,\"pixels_identical\":0.0"});
 

@@ -407,10 +407,23 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     }
 }
 
+namespace {
+
+std::uint64_t computeProgram(const QueueState& queue) {
+    return (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
+}
+
+}
+
+bool Driver::dispatchSkipped(const QueueState& queue) {
+    const auto address = computeProgram(queue);
+    return SkippedShader(address) || RefusedDispatch(address);
+}
+
 void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments) {
     const bool behindWait = unsatisfiedWaitPending();
     PerformanceTimer timing("Driver.Dispatch");
-    const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
+    const auto address = computeProgram(queue);
     if (SkippedShader(address) || RefusedDispatch(address)) return;
     auto registeredShader = RegisteredProgram(*submission.shaders, address, {0});
     if (!registeredShader) registeredShader = ReadRawShader(address);

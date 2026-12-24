@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -1465,6 +1466,80 @@ void testLabelFromLaterSubmission(const std::filesystem::path& tool) {
     check(replayed(tool, checkCapture(1), layout.label, 4) == std::vector<std::byte>{std::byte{Done}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay did not run the compute queue past the label the later submission wrote");
 }
 
+void testReplayEndedEarly(const std::filesystem::path& tool) {
+    constexpr std::uint64_t PixelFormat = 0x8000000000000000ull;
+    constexpr std::uint8_t Filled = 0x5a;
+    const auto layout = allocate();
+    auto* const source = layout.base + BlockBytes / 2;
+    const auto first = pattern(17);
+    const auto second = pattern(140);
+    std::memcpy(layout.source, first.data(), first.size());
+    std::memcpy(source, second.data(), second.size());
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    flip();
+    copyFrame(layout.firstCommands, layout, layout.firstTarget);
+    AgcDriverWaitIdle_nid_postfix();
+    check(equal(layout.firstTarget, first), "the driver did not run the first frame's copy");
+    flip();
+    AgcDriver::FrameRecorder::Active()->PresentBuffer({at(layout.firstTarget), PixelFormat, 32, 32, 1, 32, 0, 0, 4096});
+    auto* const gate = layout.label + 1;
+    auto buffer = commands(layout.secondCommands);
+    sceAgcDcbWaitRegMem(&buffer, 0, 3, 0, 0, gate, Done, 0xffffffffu, 0);
+    sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(source), DataBytes, 0, 1, 0);
+    Packet gated{layout.secondCommands, static_cast<std::uint32_t>(buffer.cursor_up - layout.secondCommands), 0, {}};
+    check(sceAgcDriverSubmitDcb(&gated) == 0, "the second frame was not submitted");
+    waitUntil([&] { return parkedOn(gate); }, "the second frame never reached its wait");
+    std::atomic_ref<std::uint32_t>(*gate).store(Done);
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    check(equal(layout.firstTarget, second), "the driver did not run the second frame's copy");
+
+    const auto capture = checkCapture(0);
+    std::vector<std::uint64_t> work;
+    for (const auto& call : FrameCaptureReader(capture).Calls()) {
+        if (call.kind == FrameCallKind::Submit || call.kind == FrameCallKind::Flip) work.push_back(call.ordinal);
+    }
+    check(work.size() == 4, "the capture holds " + std::to_string(work.size()) + " submissions and flips, expected 4");
+    const auto pictures = capture / "pictures";
+    std::string report;
+    const auto replay = [&](const std::string& options, const std::vector<std::byte>& expected, std::initializer_list<std::string> parts) {
+        std::filesystem::remove_all(pictures);
+        const auto file = capture / "report.json";
+        const auto target = replayed(tool, capture, layout.firstTarget, DataBytes, options + " --frames \"" + pictures.string() + "\" > \"" + file.string() + "\"");
+        const auto bytes = readFile(file);
+        report.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        check(target == expected, "the replay with" + options + " left other bytes in the copies' target: " + report);
+        for (const auto& part : parts) check(report.find(part) != std::string::npos, "the replay with" + options + " did not report " + part + ": " + report);
+    };
+    const auto until = [&](std::size_t index) { return " --until " + std::to_string(work[index]); };
+    const std::string wholeReplay = "\"unfinished\":0,\"frames_compared\":1,\"pixels_identical\":1.000000,";
+    const std::string partOfReplay = "\"unfinished\":0,\"frames_compared\":0,";
+    for (const auto& options : {std::string(), until(3)}) {
+        replay(options, second, {"{\"frames\":2,", wholeReplay});
+        check(report.find("ended_before") == std::string::npos && std::filesystem::exists(pictures / "reference-0.bmp"), "the replay with" + options + " did not run to the end: " + report);
+    }
+    replay(until(1), first, {"{\"frames\":1,", partOfReplay, "\"ended_before\":" + std::to_string(work[1] + 1) + "}"});
+    check(std::filesystem::exists(pictures / "replay-0.bmp") && !std::filesystem::exists(pictures / "reference-0.bmp"), "a replay until the first frame's flip did not write the replayed display buffer alone");
+    replay(until(1) + " --repeat 2 --verify-reset", first, {"{\"frames\":1,", partOfReplay});
+    replay(until(2), second, {"{\"frames\":1,", "\"of_them_synthesized\":1,", partOfReplay});
+    const auto fill = " --fill " + std::to_string(at(source)) + ":" + std::to_string(DataBytes) + ":";
+    replay(fill + std::to_string(Filled), std::vector<std::byte>(DataBytes, std::byte{Filled}), {"{\"frames\":2,", "\"frames_compared\":1,\"pixels_identical\":0.0"});
+
+    for (const auto& options : {std::string(" --until"), std::string(" --until 0x10"), std::string(" --until -1"), fill, fill + "256", fill + "1x", " --fill " + std::to_string(at(source)) + ":0:1", fill + "1 --repeat 2", std::string(" --fill 1:1:1")}) {
+        auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\"" + options + " 2> \"" + (capture / "refused.log").string() + "\"";
+#ifdef _WIN32
+        command = "\"" + command + "\"";
+        const auto code = std::system(command.c_str());
+#else
+        const auto status = std::system(command.c_str());
+        const auto code = status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+        check(code == 2, "agc_frame_replay" + options + " exited with " + std::to_string(code) + ", expected 2");
+    }
+}
+
 void testReleaseDuringDelta(const std::filesystem::path& tool) {
     constexpr std::size_t BulkBytes = 256u << 20;
     const auto layout = allocate();
@@ -2297,13 +2372,13 @@ void testSettledBesideReleasedTail() {
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
-        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"mapper_window", testMapperWindowRange}, {"gpu_writable", testGpuWritableRange}, {"import_budget", testImportBudgetHeld}, {"steady_start", testSteadyStart}, {"store_reach_ceiling", testStoreReachCeiling}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"unfinished_exit", testUnfinishedReplayExits},
+        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"until", testReplayEndedEarly}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"mapper_window", testMapperWindowRange}, {"gpu_writable", testGpuWritableRange}, {"import_budget", testImportBudgetHeld}, {"steady_start", testSteadyStart}, {"store_reach_ceiling", testStoreReachCeiling}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"unfinished_exit", testUnfinishedReplayExits},
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
         {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"passes", testPassRecord}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|passes|mapper_window|gpu_writable|import_budget|steady_start|store_reach_ceiling|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|until|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|passes|mapper_window|gpu_writable|import_budget|steady_start|store_reach_ceiling|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
     }
     int status = 0;

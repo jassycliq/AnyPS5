@@ -78,11 +78,19 @@ struct Dump {
     std::filesystem::path path;
 };
 
+struct Fill {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::uint8_t value = 0;
+};
+
 enum class ResetFault { None, KeepOwners, WrongByte, OmitOwners, Remap };
 
 struct Options {
     std::filesystem::path directory;
     std::vector<Dump> dumps;
+    std::vector<Fill> fills;
+    std::uint64_t until = std::numeric_limits<std::uint64_t>::max();
     std::filesystem::path frames;
     bool pace = true;
     bool strict = false;
@@ -957,6 +965,7 @@ struct Replay {
     std::atomic<std::uint64_t> keptReservations{0};
     std::atomic<std::size_t> sequenced{0};
     std::uint64_t unfinished = 0;
+    std::optional<std::uint64_t> endedBefore;
     std::size_t threads = 0;
     std::size_t pass = 0;
     bool recording = false;
@@ -1403,6 +1412,10 @@ struct Replay {
         }
     }
 
+    bool leavesOut(const FrameCall& call) const {
+        return call.ordinal > options.until && (paced(call.kind) || call.kind == FrameCallKind::Memory);
+    }
+
     void runWindow(std::span<const FrameCall> calls) {
         std::map<std::uint64_t, std::vector<std::size_t>> byThread;
         for (std::size_t index = 0; index < calls.size(); ++index) byThread[calls[index].thread].push_back(index);
@@ -1414,6 +1427,7 @@ struct Replay {
         std::atomic<bool> finished{false};
         sequenced.store(0);
         stalled.store(false);
+        endedBefore.reset();
         std::thread breaker([&] {
             if (!options.release) return;
             auto lastSeen = progress();
@@ -1437,8 +1451,13 @@ struct Replay {
             workers.emplace_back([&, &indices = entry.second] {
                 for (const auto index : indices) {
                     std::unique_lock lock(mutex);
-                    turn.wait(lock, [&] { return started == index || failure != nullptr; });
-                    if (failure != nullptr) return;
+                    turn.wait(lock, [&] { return started == index || failure != nullptr || endedBefore; });
+                    if (failure != nullptr || endedBefore) return;
+                    if (leavesOut(calls[index])) {
+                        endedBefore = calls[index].ordinal;
+                        turn.notify_all();
+                        return;
+                    }
                     const auto advance = [&] {
                         ++started;
                         sequenced.store(started);
@@ -1533,6 +1552,7 @@ struct Replay {
 int usage() {
     std::fprintf(stderr, "usage: agc_frame_replay <capture directory> [--no-pace] [--pace-timeout-ms <n>] [--no-release] [--release-after-ms <n>] [--strict]\n"
                          "                        [--repeat <n>] [--cold-pipelines] [--gpu-time] [--dump <address>:<bytes>:<file>]...\n"
+                         "                        [--until <ordinal>] [--fill <address>:<bytes>:<value>]...\n"
                          "                        [--passes <directory> [--pass-size draw|targets|replay] [--pass-frames <n>] [--pass-content all|<pass>[,<pass>]...]]\n"
                          "                        [--passes <directory> --pass-reference <directory>]\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
@@ -1560,6 +1580,10 @@ int usage() {
                          "                      for each address\n"
                          "  --submits <n>       replays nothing; lists the first n submissions and flips of the captured frames with\n"
                          "                      their queue and serials, the packets of each and the fields of its waits and releases\n"
+                         "  --until <ordinal>   ends the replay after the call with that ordinal, as --submits lists them, and does not\n"
+                         "                      compare the display buffers, which the capture stored after its last call\n"
+                         "  --fill              sets restored guest memory to a byte value before the replay (hexadecimal or decimal),\n"
+                         "                      to show what depends on it; not with --repeat\n"
                          "  --dump              writes guest memory to a file after the replay (hexadecimal or decimal)\n"
                          "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp,\n"
                          "                      as opaque previews; pixels_identical and max_channel_diff compare all four bytes\n"
@@ -1590,6 +1614,32 @@ Dump parseDump(const std::filesystem::path& argument) {
     return {number(text.substr(0, first)), number(text.substr(first + 1, second - first - 1)), std::filesystem::path(text.substr(second + 1))};
 }
 
+std::optional<Fill> parseFill(const std::string& argument) {
+    std::array<std::uint64_t, 3> numbers{};
+    const char* at = argument.c_str();
+    for (std::size_t index = 0; index < numbers.size(); ++index) {
+        char* end = nullptr;
+        numbers[index] = std::strtoull(at, &end, 0);
+        if (end == at || *end != (index + 1 < numbers.size() ? ':' : '\0')) return std::nullopt;
+        at = end + 1;
+    }
+    const auto [address, bytes, value] = numbers;
+    if (bytes == 0 || value > 0xff) return std::nullopt;
+    return Fill{address, bytes, static_cast<std::uint8_t>(value)};
+}
+
+void fillMemory(const FrameCaptureReader& reader, const Skipped& skipped, const Fill& fill) {
+    auto at = fill.address;
+    const auto holds = [&](const FrameMemoryChunk& chunk) { return chunk.kind == FrameMemoryKind::Range && at >= chunk.address && at - chunk.address < chunk.bytes && !skipped.Overlaps(chunk); };
+    while (at - fill.address < fill.bytes) {
+        const auto range = std::ranges::find_if(reader.Chunks(), holds);
+        if (range == reader.Chunks().end()) throw std::runtime_error("frame replay: --fill names memory at " + std::to_string(at) + " that the replay does not restore");
+        at = range->address + range->bytes;
+    }
+    if (!committedWritable(fill.address, fill.bytes)) throw std::runtime_error("frame replay: --fill names memory that the replay cannot write");
+    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(fill.address)), fill.value, static_cast<std::size_t>(fill.bytes));
+}
+
 void writeDump(const Dump& dump) {
     auto* const pointer = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(dump.address));
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, static_cast<std::size_t>(dump.bytes));
@@ -1610,7 +1660,7 @@ void writeFrame(const std::filesystem::path& path, const AgcDriver::DisplayBuffe
     if (failure) std::fprintf(stderr, "[frame-replay] cannot write %s (%s failed)\n", path.string().c_str(), failure.operation);
 }
 
-FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& options) {
+FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& options, bool whole) {
     FrameCheck check;
     if (!options.frames.empty()) std::filesystem::create_directories(options.frames);
     for (const auto& call : reader.Calls()) {
@@ -1625,6 +1675,11 @@ FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& option
         buffer.dccAddress = call.values[6];
         buffer.dccClearColor = call.values[7];
         buffer.alignment = static_cast<std::uint32_t>(call.values[8]);
+        const auto name = std::to_string(call.values[0]) + ".bmp";
+        if (!whole) {
+            if (!options.frames.empty()) writeFrame(options.frames / ("replay-" + name), buffer, AgcDriver::ReadDisplayBuffer(buffer));
+            continue;
+        }
         const auto chunk = std::find_if(reader.Chunks().begin(), reader.Chunks().end(), [&](const FrameMemoryChunk& candidate) { return candidate.kind == FrameMemoryKind::Reference && candidate.group == call.values[0]; });
         if (chunk == reader.Chunks().end()) continue;
         const auto reference = reader.Read(*chunk);
@@ -1644,9 +1699,8 @@ FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& option
         const auto total = std::max(reference.size(), replayed.size()) / 4;
         check.identical = std::min(check.identical, total == 0 ? 1.0 : static_cast<double>(same) / static_cast<double>(total));
         if (options.frames.empty()) continue;
-        const auto index = std::to_string(call.values[0]);
-        writeFrame(options.frames / ("reference-" + index + ".bmp"), buffer, reference);
-        writeFrame(options.frames / ("replay-" + index + ".bmp"), buffer, replayed);
+        writeFrame(options.frames / ("reference-" + name), buffer, reference);
+        writeFrame(options.frames / ("replay-" + name), buffer, replayed);
     }
     return check;
 }
@@ -1929,6 +1983,7 @@ int run(const Options& options) {
     if (options.gpuTime) AgcDriverRequestBatchStamps_nid_postfix();
     AgcDriverTrackRewindTails_nid_postfix();
     auto skipped = restoreMemory(reader);
+    for (const auto& fill : options.fills) fillMemory(reader, skipped, fill);
     auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
     const auto loaded = Clock::now();
     Replay replay{options, reader};
@@ -2010,7 +2065,7 @@ int run(const Options& options) {
     }
     if (replay.unfinished == 0) {
         for (const auto& dump : options.dumps) writeDump(dump);
-        check = compareFrames(reader, options);
+        check = compareFrames(reader, options, !replay.endedBefore);
     } else if (!options.dumps.empty()) {
         std::fprintf(stderr, "[frame-replay] no dumps written: the GPU work did not finish\n");
     }
@@ -2040,6 +2095,7 @@ int run(const Options& options) {
         frames += measured.frames;
     }
     const auto slowest = frameMs.empty() ? 0.0 : *std::max_element(frameMs.begin(), frameMs.end());
+    const auto ended = replay.endedBefore ? ",\"ended_before\":" + std::to_string(*replay.endedBefore) : std::string();
     std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"host_import_budget_mib\":%llu%s}\n",
                 frames, seconds, seconds > 0 ? static_cast<double>(frames) / seconds : 0.0, percentile(frameMs, 0.5), percentile(frameMs, 0.9), slowest, frameList.c_str(), passList.c_str(),
                 static_cast<unsigned long long>(replay.keptReservations.load()),
@@ -2047,7 +2103,7 @@ int run(const Options& options) {
                 replay.paceWaitedSeconds(), static_cast<unsigned long long>(replay.staleRegistrations.load()), static_cast<unsigned long long>(replay.failedRegistrations.load()),
                 static_cast<double>(replay.skipped.bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.skipped.bytes), replay.threads, static_cast<unsigned long long>(replay.earlyReleases.load()), static_cast<unsigned long long>(replay.lateReleases.load()),
                 static_cast<unsigned long long>(replay.syntheticReleases.load()),
-                static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds, static_cast<unsigned long long>(AgcDriverHostImportBudget_nid_postfix() >> 20u), recorded.c_str());
+                static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds, static_cast<unsigned long long>(AgcDriverHostImportBudget_nid_postfix() >> 20u), (ended + recorded).c_str());
     std::fflush(stdout);
     AgcDriver::ReportNanSpeculationCounters("replay");
     return replay.unfinished == 0 ? 0 : 3;
@@ -2154,6 +2210,15 @@ int main(int argc, char** argv) {
         else if (argument == "--cold-pipelines") options.coldPipelines = true;
         else if (argument == "--gpu-time") options.gpuTime = true;
         else if (argument == "--dump" && index + 1 < count) options.dumps.push_back(parseDump(paths[++index]));
+        else if (argument == "--fill" && index + 1 < count) {
+            const auto fill = parseFill(arguments[++index]);
+            if (!fill) return usage();
+            options.fills.push_back(*fill);
+        } else if (argument == "--until" && index + 1 < count) {
+            const std::string_view value = arguments[++index];
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), options.until);
+            if (error != std::errc{} || end != value.data() + value.size()) return usage();
+        }
         else if (argument == "--frames" && index + 1 < count) options.frames = paths[++index];
         else if (argument == "--passes" && index + 1 < count) options.passes.directory = paths[++index];
         else if (argument == "--pass-reference" && index + 1 < count) options.passes.reference = paths[++index];
@@ -2178,7 +2243,7 @@ int main(int argc, char** argv) {
         } else if (!argument.starts_with("-") && options.directory.empty()) options.directory = paths[index];
         else return usage();
     }
-    if (options.directory.empty()) return usage();
+    if (options.directory.empty() || (!options.fills.empty() && options.repeat > 1)) return usage();
     const auto& passes = options.passes;
     const bool stepping = passes.everyContent || !passes.content.empty() || passes.frames != AgcDriver::PassRecorderOptions{}.frames;
     const bool chosen = stepping || passes.size != AgcDriver::PassSize::Targets;

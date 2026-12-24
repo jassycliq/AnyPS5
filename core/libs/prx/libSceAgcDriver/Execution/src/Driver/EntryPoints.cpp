@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DrawStatistics.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -375,6 +376,14 @@ extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserv
 
 extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure) {
     captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().FinishObservedWork(queue); });
+}
+
+extern "C" void AgcDriverCountDraws_nid_no_patch() {
+    AgcDriver::Graphics::DrawStatistics::Request();
+}
+
+extern "C" void AgcDriverTakeDrawCounts_nid_no_patch(std::vector<AgcDriver::DrawCounts>& counts, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { counts = AgcDriver::DriverDetail::Driver::Get().TakeDrawCounts(); });
 }
 
 extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, std::size_t bytes, std::exception_ptr* failure) {

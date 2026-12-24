@@ -161,6 +161,17 @@ std::ofstream create(const std::filesystem::path& path, std::ios::openmode mode 
     return file;
 }
 
+std::string drawEntry(const std::string& pass, const DrawCounts& draw) {
+    std::string entry = "{\"pass\":\"" + pass + "\",\"offset\":" + std::to_string(draw.offset) + ",\"stage\":\"" + (draw.mesh ? "mesh" : "vertex") + "\",\"host_draws\":" + std::to_string(draw.hostDraws);
+    const auto count = [&](const char* name, const std::optional<std::uint64_t>& value) { entry += std::string(",\"") + name + "\":" + (value ? std::to_string(*value) : "null"); };
+    count("invocations", draw.invocations);
+    count("primitives", draw.primitives);
+    count("after_clipping", draw.afterClipping);
+    count("pixels", draw.pixels);
+    count("samples", draw.samples);
+    return entry + "}\n";
+}
+
 void requireWritten(std::ofstream& file, const char* name) {
     file.flush();
     if (!file.good()) throw std::runtime_error(std::string("pass record: cannot write ") + name);
@@ -218,6 +229,7 @@ PassRecorder::PassRecorder(PassRecorderOptions requested, MemoryRuns captured, c
     inputs = std::make_unique<PassInputWriter>(options.directory / "inputs.jsonl");
     pages = create(options.directory / "pages.bin", std::ios::out | std::ios::binary);
     timings = create(options.directory / "timings.jsonl");
+    if (options.countDraws) draws = create(options.directory / "draws.jsonl");
     if (options.everyContent || !options.content.empty() || reference != nullptr) content = std::make_unique<FrameCaptureWriter>(options.directory / "content");
 }
 
@@ -715,6 +727,12 @@ void PassRecorder::end(std::uint32_t queue, Lane& lane) {
     char text[256];
     std::snprintf(text, sizeof(text), "{\"pass\":\"%s\",\"idle_ms\":%.3f,\"flush_ms\":%.3f,\"list_ms\":%.3f,\"hash_ms\":%.3f,\"hashed_pages\":%llu}\n", pass.id.c_str(), timing.idle, timing.flush, timing.list, timing.hash, static_cast<unsigned long long>(timing.hashedPages));
     timings << text;
+    if (options.countDraws) {
+        std::vector<DrawCounts> counted;
+        AgcDriverTakeDrawCounts_nid_no_patch(counted, &failure);
+        rethrow(failure);
+        for (const auto& draw : counted) draws << drawEntry(pass.id, draw);
+    }
     if (pass.kind != "flip") return;
     ++totals.frames;
     if (options.flipped) options.flipped(totals.frames);
@@ -777,6 +795,7 @@ void PassRecorder::finishRecord() {
     inputs->Finish();
     requireWritten(pages, "pages.bin");
     requireWritten(timings, "timings.jsonl");
+    if (options.countDraws) requireWritten(draws, "draws.jsonl");
     if (content != nullptr) content->Finish("{\"pass_content\":1}\n");
     stopped.store(true, std::memory_order_release);
 }

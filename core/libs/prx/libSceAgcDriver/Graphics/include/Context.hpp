@@ -33,6 +33,7 @@ class BufferPool;
 class TextureCache;
 class RenderCache;
 class DrawQueue;
+class DrawStatistics;
 class GraphicsPipelineCache;
 class Recorder;
 class StorageImageFormatCache;
@@ -391,6 +392,7 @@ struct Context {
     const PlaceholderImages* placeholderImages = nullptr;
     BindlessTable* bindlessTable = nullptr;
     TextureService* textureService = nullptr;
+    DrawStatistics* drawStatistics = nullptr;
     bool viewportIndexLayer = false;
     bool demoteToHelperInvocation = false;
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;

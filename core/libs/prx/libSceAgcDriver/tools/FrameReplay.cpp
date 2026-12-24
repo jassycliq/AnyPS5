@@ -1875,7 +1875,7 @@ int usage() {
                          "                        [--repeat <n>] [--cold-pipelines] [--gpu-time] [--dump <address>:<bytes>:<file>]...\n"
                          "                        [--until <ordinal>] [--fill <address>:<bytes>:<value>]...\n"
                          "                        [--passes <directory> [--pass-size draw|targets|replay] [--pass-frames <n>] [--pass-content all|<pass>[,<pass>]...]]\n"
-                         "                        [--passes <directory> --pass-reference <directory>]\n"
+                         "                        [--passes <directory> --pass-reference <directory>] [--count-draws]\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
                          "  build's AGC driver with no title running, and prints one JSON line with the frame times\n"
                          "  --no-pace           issues calls without waiting for the in-flight depth the title had\n"
@@ -1921,7 +1921,9 @@ int usage() {
                          "  --pass-content      stores the memory before and after each named pass, or every pass; with --pass-size replay only\n"
                          "                      all, which stores the memory that the whole replay changed\n"
                          "  --pass-reference    starts each pass from the memory that a record made with --pass-content all holds, so that a\n"
-                         "                      difference shows only at the pass that makes it; takes that record's pass size and frames\n");
+                         "                      difference shows only at the pass that makes it; takes that record's pass size and frames\n"
+                         "  --count-draws       with --passes, writes what each draw made to draws.jsonl: shader invocations, primitives,\n"
+                         "                      primitives left after clipping, pixel shader invocations and samples that passed\n");
     return 2;
 }
 
@@ -2364,6 +2366,7 @@ int run(const Options& options) {
     if (options.gpuTime) AgcDriverRequestBatchStamps_nid_postfix();
     AgcDriverTrackRewindTails_nid_postfix();
     if (options.pace) AgcDriverTrackLabelStores_nid_no_patch();
+    if (options.passes.countDraws) AgcDriverCountDraws_nid_no_patch();
     auto skipped = restoreMemory(reader);
     for (const auto& fill : options.fills) fillMemory(reader, skipped, fill);
     auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
@@ -2623,6 +2626,7 @@ int main(int argc, char** argv) {
         else if (argument == "--frames" && index + 1 < count) options.frames = paths[++index];
         else if (argument == "--passes" && index + 1 < count) options.passes.directory = paths[++index];
         else if (argument == "--pass-reference" && index + 1 < count) options.passes.reference = paths[++index];
+        else if (argument == "--count-draws") options.passes.countDraws = true;
         else if (argument == "--pass-size" && index + 1 < count) {
             const std::string_view value = arguments[++index];
             if (value == "draw") options.passes.size = AgcDriver::PassSize::Draw;
@@ -2650,6 +2654,7 @@ int main(int argc, char** argv) {
     const bool chosen = stepping || passes.everyContent || passes.size != AgcDriver::PassSize::Targets;
     if (passes.directory.empty() ? chosen || !passes.reference.empty() : chosen && !passes.reference.empty()) return usage();
     if (passes.size == AgcDriver::PassSize::Replay && stepping) return usage();
+    if (passes.countDraws && (passes.directory.empty() || passes.size == AgcDriver::PassSize::Replay)) return usage();
     if (!passes.directory.empty() && (options.repeat != 1 || !options.pace)) return usage();
     int code = 2;
     const bool listing = options.shaders || options.submits != 0;

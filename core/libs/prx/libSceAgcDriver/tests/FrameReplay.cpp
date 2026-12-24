@@ -2768,6 +2768,77 @@ void testDepth16DrawnInEachPass(const std::filesystem::path& tool) {
     check(whole.passes.size() == 1 && finalDigest(whole) == finalDigest(record), "the replay without stops did not leave the depth that the stepped replay left");
 }
 
+void testCountedDraws(const std::filesystem::path& tool) {
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+    const std::filesystem::path capture(directory);
+    const auto layout = allocate();
+    const auto planes = allocate();
+    auto* const target = reinterpret_cast<float*>(layout.source);
+    std::fill(target, target + CopyTexels, Untouched);
+    auto asideCode = DepthVertexCode;
+    std::ranges::replace(asideCode, 0x060202f3u, 0x060202f6u);
+    auto* const shaders = reinterpret_cast<std::byte*>(layout.secondCommands);
+    const auto* const vertex = registerShader(shaders, DepthVertexCode, 2);
+    const auto* const aside = registerShader(shaders + 1024, asideCode, 2);
+    const auto* const pixel = registerShader(shaders + 2048, DepthPixelCode, 1);
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    flip();
+    constexpr std::pair<std::uint32_t, std::uint32_t> Colored{0x8eu, 1u};
+    constexpr std::pair<std::uint32_t, std::uint32_t> Culled{0x205u, 0x243u};
+    constexpr std::pair<std::uint32_t, std::uint32_t> NeverPasses{0x200u, 0x06u};
+    std::vector<std::uint32_t> commands;
+    const auto draw = [&](const std::uint32_t* program, std::initializer_list<std::pair<std::uint32_t, std::uint32_t>> changed) {
+        appendDepthDraw(commands, program, pixel, target, at(planes.base), at(planes.base + HtileOffset), false, 0, 0, changed);
+    };
+    draw(vertex, {Colored});
+    draw(aside, {Colored});
+    draw(vertex, {Colored, Culled});
+    draw(vertex, {Colored, NeverPasses});
+    const auto sampleCount = at(shaders) + 4096;
+    commands.insert(commands.end(), {0xc0024600u, 0x139u, static_cast<std::uint32_t>(sampleCount), static_cast<std::uint32_t>(sampleCount >> 32u)});
+    draw(vertex, {Colored});
+    std::copy(commands.begin(), commands.end(), layout.firstCommands);
+    Packet packet{layout.firstCommands, static_cast<std::uint32_t>(commands.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the draws were not submitted");
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(at(target), CopyTexels * sizeof(float));
+    const auto covered = static_cast<std::uint64_t>(std::count(target, target + CopyTexels, 1.0f));
+    check(covered != 0 && covered != CopyTexels, "the visible triangle covered " + std::to_string(covered) + " texels, expected an edge through the target");
+    AgcDriverShutdown_nid_postfix();
+
+    const auto plain = recordPasses(tool, capture, "record");
+    check(!std::filesystem::exists(plain.directory / "draws.jsonl"), "a record without --count-draws holds counts");
+    const auto counted = recordPasses(tool, capture, "record with counts", " --count-draws");
+    check(counted.lines == plain.lines && counted.pages == plain.pages && counted.inputs == plain.inputs, "counting the draws changed the record");
+    std::vector<std::string> draws;
+    std::ifstream file(counted.directory / "draws.jsonl");
+    for (std::string line; std::getline(file, line);) draws.push_back(line);
+    std::vector<std::string> works;
+    std::ranges::copy_if(counted.inputs, std::back_inserter(works), [](const std::string& line) { return line.find("\"draw\":[") != std::string::npos; });
+    check(works.size() == 5 && draws.size() == works.size(), "the record holds " + std::to_string(draws.size()) + " counted draws for " + std::to_string(works.size()) + " draws, expected 5 of each");
+    for (std::size_t index = 0; index < draws.size(); ++index) {
+        check(passId(draws[index]) == passId(works[index]) && passValues(draws[index], "offset") == passValues(works[index], "offset"), "the counts name another draw than the inputs: " + draws[index] + " beside " + works[index]);
+        const bool titleCounts = index == 4;
+        check(draws[index].find("\"stage\":\"vertex\",\"host_draws\":1,") != std::string::npos && draws[index].find("null") == (titleCounts ? draws[index].find("null}") : std::string::npos) && draws[index].ends_with("\"samples\":null}") == titleCounts, "a vertex draw lacks a count or has one that the title's own count excludes: " + draws[index]);
+        check(passValues(draws[index], "invocations").at(0) >= 3 && passValues(draws[index], "primitives").at(0) == 1, "a draw of one triangle counts other vertices or primitives: " + draws[index]);
+    }
+    const auto count = [&](std::size_t index, const char* name) { return passValues(draws[index], name).at(0); };
+    check(count(0, "after_clipping") == 1 && count(0, "pixels") >= covered && count(0, "samples") == covered, "the visible triangle covers " + std::to_string(covered) + " texels, but its counts say otherwise: " + draws[0]);
+    check(count(1, "after_clipping") == 0 && count(1, "pixels") == 0 && count(1, "samples") == 0, "the triangle beside the picture still counts something after clipping: " + draws[1]);
+    check(count(2, "pixels") == 0 && count(2, "samples") == 0, "the culled triangle still counts pixels: " + draws[2]);
+    check(count(3, "after_clipping") == 1 && count(3, "samples") == 0, "the triangle that the depth test refuses counts samples: " + draws[3]);
+    check(count(4, "after_clipping") == 1 && count(4, "pixels") >= covered, "the draw after the title's sample count lost its other counts: " + draws[4]);
+
+    const auto refused = " --passes \"" + (capture / "refused").string() + "\"";
+    for (const auto& options : {std::string(" --count-draws"), refused + " --pass-size replay --count-draws"}) {
+        const auto code = exitCode("\"" + tool.string() + "\" \"" + capture.string() + "\"" + options + " 2> \"" + (capture / "refused.log").string() + "\"");
+        check(code == 2, "agc_frame_replay" + options + " exited with " + std::to_string(code) + ", expected the usage error 2");
+    }
+}
+
 void testUnfinishedReplayExits(const std::filesystem::path& tool) {
     const auto layout = allocate();
     auto output = std::make_shared<Output>();
@@ -2866,9 +2937,9 @@ int main(int argc, char** argv) {
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_from_worker", testReleaseBehindSubmissionOfAnotherThread}, {"rewind_kept_words", testRewindControlsKeptAnywhere},
         {"label_newer", testNewerLabelKept}, {"label_replaced", testReplacedLabelReleased}, {"label_reset", testResetLabelWritten}, {"label_pending", testPendingStoreAwaited}, {"label_staged", testStagedLabelStoredMeanwhile},
         {"source_in_flight", testSourceReadInFlight}, {"delta_beside_reads", testDeltaBesideReads}, {"release_behind_entry", testReleaseBehindEntry},
-        {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"passes", testPassRecord}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, false); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, true); }}, {"depth16_in_each_pass", testDepth16DrawnInEachPass}};
+        {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"passes", testPassRecord}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, false); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, true); }}, {"depth16_in_each_pass", testDepth16DrawnInEachPass}, {"counted_draws", testCountedDraws}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|until|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_from_worker|rewind_kept_words|label_newer|label_replaced|label_reset|label_pending|label_staged|source_in_flight|delta_beside_reads|release_behind_entry|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|depth16_in_each_pass|allocation_ranges|gpu_only|passes|mapper_window|gpu_writable|import_budget|steady_start|store_reach_ceiling|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|until|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_from_worker|rewind_kept_words|label_newer|label_replaced|label_reset|label_pending|label_staged|source_in_flight|delta_beside_reads|release_behind_entry|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|depth16_in_each_pass|counted_draws|allocation_ranges|gpu_only|passes|mapper_window|gpu_writable|import_budget|steady_start|store_reach_ceiling|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
     }
     int status = 0;

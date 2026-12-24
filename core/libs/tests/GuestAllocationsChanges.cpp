@@ -261,6 +261,7 @@ bool Listed(std::uint64_t address) {
     const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
     const GuestAllocations::Mapped mapped{range};
     Require(Holds(GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(mapped), address) == acquired, "the lease of new mappings differs on an expected unmap");
+    Require((GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(static_cast<std::uintptr_t>(address), 1) != nullptr) == acquired, "a new pin differs from the leases on an expected unmap");
     Require(Holds(GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix(), address), "an expected unmap hides a registered range");
     return acquired;
 }

@@ -1407,7 +1407,7 @@ std::shared_ptr<const Range> GuestAllocationsPinReadable_nid_no_patch(std::uintp
     if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
     std::lock_guard lock(registry().mutex);
     auto range = lookupLocked(address, false);
-    if (range == nullptr || !range->HostReadable() || bytes > range->bytes - (address - range->address) || isRetiring(*range)) return nullptr;
+    if (range == nullptr || !range->HostReadable() || bytes > range->bytes - (address - range->address) || isRetiring(*range) || isLeaving(*range)) return nullptr;
     return range;
 }
 

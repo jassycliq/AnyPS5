@@ -1595,7 +1595,8 @@ int usage() {
                          "  --pass-size         targets, the default, joins consecutive draws to the same targets into one pass; draw makes each\n"
                          "                      draw a pass; replay runs nothing on its own and writes one entry for the whole replay\n"
                          "  --pass-frames <n>   records the first n frames and ends the replay there\n"
-                         "  --pass-content      stores the memory before and after each named pass, or every pass\n"
+                         "  --pass-content      stores the memory before and after each named pass, or every pass; with --pass-size replay only\n"
+                         "                      all, which stores the memory that the whole replay changed\n"
                          "  --pass-reference    starts each pass from the memory that a record made with --pass-content all holds, so that a\n"
                          "                      difference shows only at the pass that makes it; takes that record's pass size and frames\n");
     return 2;
@@ -2125,7 +2126,7 @@ int run(const Options& options) {
     if (replay.passes != nullptr) {
         const auto totals = replay.passes->Finish();
         observePackets(nullptr);
-        recorded = ",\"recorded\":{\"frames\":" + std::to_string(totals.frames) + ",\"entries\":" + std::to_string(totals.entries) + ",\"changed_pages\":" + std::to_string(totals.changedPages) + ",\"skipped\":" + std::to_string(totals.skipped) + ",\"unattributed_pages\":" + std::to_string(totals.unattributedPages);
+        recorded = ",\"recorded\":{\"frames\":" + std::to_string(totals.frames) + ",\"entries\":" + std::to_string(totals.entries) + ",\"changed_pages\":" + std::to_string(totals.changedPages) + ",\"skipped\":" + std::to_string(totals.skipped) + ",\"overwritten_gpu_pages\":" + std::to_string(totals.overwrittenPages) + ",\"unattributed_pages\":" + std::to_string(totals.unattributedPages);
         if (!options.passes.reference.empty()) recorded += ",\"differing_passes\":" + std::to_string(totals.differingPasses) + ",\"differing_pages\":" + std::to_string(totals.differingPages) + ",\"out_of_step_pages\":" + std::to_string(totals.outOfStepPages) + ",\"unmatched_passes\":" + std::to_string(totals.unmatchedPasses);
         recorded += "}";
         if (pictures != nullptr) recorded += pictures->Json();
@@ -2312,8 +2313,8 @@ int main(int argc, char** argv) {
     }
     if (options.directory.empty() || (!options.fills.empty() && options.repeat > 1)) return usage();
     const auto& passes = options.passes;
-    const bool stepping = passes.everyContent || !passes.content.empty() || passes.frames != AgcDriver::PassRecorderOptions{}.frames;
-    const bool chosen = stepping || passes.size != AgcDriver::PassSize::Targets;
+    const bool stepping = !passes.content.empty() || passes.frames != AgcDriver::PassRecorderOptions{}.frames;
+    const bool chosen = stepping || passes.everyContent || passes.size != AgcDriver::PassSize::Targets;
     if (passes.directory.empty() ? chosen || !passes.reference.empty() : chosen && !passes.reference.empty()) return usage();
     if (passes.size == AgcDriver::PassSize::Replay && stepping) return usage();
     if (!passes.directory.empty() && (options.repeat != 1 || !options.pace)) return usage();

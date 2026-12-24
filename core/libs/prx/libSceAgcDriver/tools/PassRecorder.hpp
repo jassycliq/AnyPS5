@@ -45,6 +45,7 @@ struct PassRecorderTotals {
     std::uint64_t entries = 0;
     std::uint64_t changedPages = 0;
     std::uint64_t unattributedPages = 0;
+    std::uint64_t overwrittenPages = 0;
     std::uint64_t skipped = 0;
     std::uint64_t differingPasses = 0;
     std::uint64_t differingPages = 0;
@@ -161,6 +162,7 @@ private:
     std::vector<Range> ranges;
     std::vector<std::uint64_t> digests;
     std::vector<std::uint64_t> stored;
+    std::vector<std::uint8_t> gpuWritten;
     std::uint64_t since = 0;
     std::map<std::uint64_t, std::uint64_t> clocks;
     MemoryRuns remasked;

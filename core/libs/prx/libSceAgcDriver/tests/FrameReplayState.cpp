@@ -2138,6 +2138,7 @@ bool testReadTrappedPages(const std::filesystem::path& directory, bool deferred)
         return chunk.kind == FrameMemoryKind::Range && chunk.address <= address(bytes) && address(bytes) + Size <= chunk.address + chunk.bytes && (chunk.access & FrameRangeAccess::Gpu) != 0;
     });
     check(covered, "read-trapped guest pages were left out of the capture's ranges");
+    if (reader.Header().find("\"read_trap_bytes\":" + std::to_string(Size) + ",") == std::string::npos) throw std::runtime_error("the capture header does not count the read-trapped pages: " + reader.Header());
     if (deferred) {
         for (const auto* at : {bytes, bytes + Size - 1}) {
             const auto last = lastRecorded(reader, at);

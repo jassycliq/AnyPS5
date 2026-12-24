@@ -1584,38 +1584,6 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, bool sixteen
     check((sixteenBits ? countTexels(without, 1.0f) : countTexels(without, DrawnDepth)) == 0, "the replay without the recorded planes still reads the depth drawn before the capture");
 }
 
-void testDepth16DrawnInEachPass(const std::filesystem::path& tool) {
-    constexpr std::size_t Bytes = CopyTexels * sizeof(float);
-    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
-    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
-    const std::filesystem::path capture(directory);
-    const auto layout = allocate();
-    const auto planes = allocate();
-    auto* const target = reinterpret_cast<float*>(layout.source);
-    std::fill(target, target + CopyTexels, Untouched);
-    auto* const shaders = reinterpret_cast<std::byte*>(layout.secondCommands);
-    const auto* const vertex = registerShader(shaders, DepthVertexCode, 2);
-    const auto* const pixel = registerShader(shaders + 1024, DepthPixelCode, 1);
-    auto output = std::make_shared<Output>();
-    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
-    flip();
-    const std::array<std::pair<std::uint32_t, std::uint32_t>, 3> changed{{{0x010, 1u | (24u << 4u) | (1u << 20u)}, {0x000, 0u}, {0x200, 0x56u}}};
-    std::vector<std::uint32_t> commands;
-    appendDepthDraw(commands, vertex, pixel, target, at(planes.base), at(planes.base + HtileOffset), true, 0, 0, changed);
-    std::copy(commands.begin(), commands.end(), layout.firstCommands);
-    Packet packet{layout.firstCommands, static_cast<std::uint32_t>(commands.size()), 0, {}};
-    check(sceAgcDriverSubmitDcb(&packet) == 0, "the depth draw was not submitted");
-    flip();
-    AgcDriverWaitIdle_nid_postfix();
-    AgcDriver::GuestMemory::FlushGpuWrites(at(target), Bytes);
-    const auto covered = std::count(target, target + CopyTexels, 1.0f);
-    check(covered != 0 && covered != CopyTexels, "the depth triangle covered " + std::to_string(covered) + " texels, expected an edge through the target");
-    const std::vector<std::byte> live(reinterpret_cast<const std::byte*>(target), reinterpret_cast<const std::byte*>(target) + Bytes);
-    AgcDriverShutdown_nid_postfix();
-    const auto drawn = replayed(tool, capture, layout.source, Bytes, " --verify-reset --repeat 2");
-    check(drawn == live, "the second pass kept the first pass's 16-bit depth: " + std::to_string(countTexels(drawn, 1.0f)) + " of " + std::to_string(covered) + " texels drawn");
-}
-
 void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool terminated) {
     const auto layout = allocate();
     const auto copied = pattern(9);
@@ -2625,6 +2593,63 @@ void testPassRecord(const std::filesystem::path& tool) {
         const auto code = exitCode("\"" + tool.string() + "\" \"" + capture.string() + "\"" + options + " 2> \"" + (capture / "refused.log").string() + "\"");
         check(code == 2, "agc_frame_replay" + options + " exited with " + std::to_string(code) + ", expected the usage error 2");
     }
+}
+
+void testDepth16DrawnInEachPass(const std::filesystem::path& tool) {
+    constexpr std::size_t Bytes = CopyTexels * sizeof(float);
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+    const std::filesystem::path capture(directory);
+    const auto layout = allocate();
+    const auto planes = allocate();
+    auto* const target = reinterpret_cast<float*>(layout.source);
+    std::fill(target, target + CopyTexels, Untouched);
+    auto* const shaders = reinterpret_cast<std::byte*>(layout.secondCommands);
+    const auto* const vertex = registerShader(shaders, DepthVertexCode, 2);
+    const auto* const pixel = registerShader(shaders + 1024, DepthPixelCode, 1);
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    flip();
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 3> changed{{{0x010, 1u | (24u << 4u) | (1u << 20u)}, {0x000, 0u}, {0x200, 0x56u}}};
+    std::vector<std::uint32_t> commands;
+    appendDepthDraw(commands, vertex, pixel, target, at(planes.base), at(planes.base + HtileOffset), true, 0, 0, changed);
+    std::copy(commands.begin(), commands.end(), layout.firstCommands);
+    Packet packet{layout.firstCommands, static_cast<std::uint32_t>(commands.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the depth draw was not submitted");
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(at(target), Bytes);
+    const auto covered = std::count(target, target + CopyTexels, 1.0f);
+    check(covered != 0 && covered != CopyTexels, "the depth triangle covered " + std::to_string(covered) + " texels, expected an edge through the target");
+    const std::vector<std::byte> live(reinterpret_cast<const std::byte*>(target), reinterpret_cast<const std::byte*>(target) + Bytes);
+    AgcDriverShutdown_nid_postfix();
+    const auto drawn = replayed(tool, capture, layout.source, Bytes, " --verify-reset --repeat 2");
+    check(drawn == live, "the second pass kept the first pass's 16-bit depth: " + std::to_string(countTexels(drawn, 1.0f)) + " of " + std::to_string(covered) + " texels drawn");
+
+    const auto depthTexels = [&](std::span<const std::byte> plane) { return countTexels(std::vector<std::byte>(plane.begin(), plane.end()), static_cast<std::uint16_t>(std::lrint(DrawnDepth * 65535.0f))); };
+    const auto record = recordPasses(tool, capture, "record", " --pass-content all");
+    const auto pass = std::ranges::find_if(record.passes, [](const std::string& line) { return line.find("\"kind\":\"draw\"") != std::string::npos; });
+    check(pass != record.passes.end(), "the record holds no draw");
+    const FrameCaptureReader original(capture);
+    const FrameCaptureReader content(record.directory / "content");
+    const auto planeAt = [&](const std::string& when) { return recordedBytes(original, content, passValues(*pass, "content_" + when).at(0), planes.base, HtileOffset); };
+    const auto before = planeAt("before");
+    const auto after = planeAt("after");
+    check(depthTexels(before) == 0 && depthTexels(after) == covered, "the stored memory holds " + std::to_string(depthTexels(after)) + " of the " + std::to_string(covered) + " depth texels that the pass drew");
+    std::map<std::uint64_t, std::uint64_t> expected;
+    for (std::size_t offset = 0; offset < after.size(); offset += PageBytes) {
+        const auto page = std::span(after).subspan(offset, PageBytes);
+        if (!std::ranges::equal(page, std::span(before).subspan(offset, PageBytes))) expected.emplace(at(planes.base) + offset, AgcDriver::GuestMemory::PageDigest(page.data(), page.size()));
+    }
+    auto listed = changedPages(record, *pass);
+    std::erase_if(listed, [&](const auto& page) { return page.first < at(planes.base) || at(planes.base) + HtileOffset <= page.first; });
+    check(!expected.empty() && listed == expected, "the pass lists " + std::to_string(listed.size()) + " pages of its 16-bit depth, expected " + std::to_string(expected.size()));
+    check(pass->find("\"gpu_only\":[[" + std::to_string(at(planes.base))) == std::string::npos, "the record calls the depth it stored GPU-only: " + *pass);
+    check(record.end.find("\"unattributed_pages\":0,") != std::string::npos, "the depth changed outside every recorded pass: " + record.end);
+    checkPageHistories(record);
+    const auto finalDigest = [](const PassRecord& recorded) { return recorded.end.substr(recorded.end.find("\"digest\":")); };
+    const auto whole = recordPasses(tool, capture, "record of the replay", " --pass-size replay --pass-content all");
+    check(whole.passes.size() == 1 && finalDigest(whole) == finalDigest(record), "the replay without stops did not leave the depth that the stepped replay left");
 }
 
 void testUnfinishedReplayExits(const std::filesystem::path& tool) {

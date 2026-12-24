@@ -101,6 +101,7 @@ private:
     bool steadyNow(std::chrono::steady_clock::time_point now, std::chrono::steady_clock::duration frame);
     void start();
     void finish();
+    void recordHostDepthPlanes();
     void snapshot(Range& range);
     void seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     void updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes);
@@ -154,6 +155,10 @@ private:
     std::uint64_t importPinned = 0;
     std::uint64_t unreadableReported = 0;
     std::uint64_t hostOnlySampleBytes = 0;
+    std::uint64_t depthPlanes = 0;
+    std::uint64_t depthPlaneBytes = 0;
+    std::uint64_t depthPlaneGroup = 0;
+    std::uint64_t depthPlanesLeft = 0;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t lateRanges = 0;
     std::atomic<std::uint64_t> releasesLeftToNextCall{0};

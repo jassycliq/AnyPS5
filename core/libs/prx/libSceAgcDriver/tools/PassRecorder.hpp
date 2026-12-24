@@ -38,6 +38,7 @@ struct PassRecorderOptions {
     std::set<std::string> content;
     bool everyContent = false;
     std::size_t frames = std::numeric_limits<std::size_t>::max();
+    bool countDraws = false;
     std::function<void(std::size_t)> flipped;
 };
 
@@ -190,6 +191,7 @@ private:
     std::unique_ptr<PassInputWriter> inputs;
     std::ofstream pages;
     std::ofstream timings;
+    std::ofstream draws;
     std::unique_ptr<FrameCaptureWriter> content;
     std::unique_ptr<PassRecord> reference;
     std::unique_ptr<RecordedMemory> referenceMemory;

@@ -88,6 +88,7 @@ public:
     void ResetReplayQueueState();
     void SetPacketObserver(IPacketObserver* observer);
     void FinishObservedWork(std::uint32_t queue);
+    std::vector<DrawCounts> TakeDrawCounts();
     std::uint32_t ReserveEopFlip(const FlipInfo& info);
     std::uint32_t ReserveEopFlipAt(const FlipInfo& info, std::uint32_t token);
     std::vector<std::uint32_t> PendingEopFlipTokens();

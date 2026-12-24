@@ -60,6 +60,7 @@ void PassRecord::read(std::string_view line, std::span<const std::uint64_t> page
         if (entry.At("version").Number() != Version) throw std::runtime_error("the record has another format version");
         startDigest = entry.At("digest").Text();
         passSize = entry.At("size").Text();
+        frameLimit = numberIn(entry, "pass_frames");
         if (const auto* const from = entry.Find("reference")) steppedFrom = from->Text();
         return;
     }
@@ -86,6 +87,9 @@ void PassRecord::read(std::string_view line, std::span<const std::uint64_t> page
     pass.contentBefore = numberIn(entry, "content_before");
     pass.contentAfter = numberIn(entry, "content_after");
     pass.contentDiffering = numberIn(entry, "content_differing");
+    if (const auto* const runs = entry.Find("out_of_step")) {
+        for (const auto& run : runs->Items()) pass.outOfStep.emplace_back(run.Items().at(0).Number(), run.Items().at(1).Number());
+    }
     const auto first = entry.At("pages_at").Number();
     const auto count = entry.At("pages").Number();
     const auto listed = pageWords.size() / PageWords;

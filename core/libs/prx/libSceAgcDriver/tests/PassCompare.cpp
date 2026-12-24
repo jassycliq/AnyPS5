@@ -304,7 +304,9 @@ void testStepped(const std::filesystem::path& tool, const std::filesystem::path&
     record.Step("0.0.20", "draw", depthTarget(), before, expected, expected);
     before = expected;
     plainScene(surfaces).buffer(expected);
-    record.Step("0.0.30", "dispatch", ",\"work\":1,\"skipped\":0,\"programs\":[]", before, expected, expected);
+    after = expected;
+    std::memcpy(after.data() + (BufferAt - Base), before.data() + (BufferAt - Base), PageBytes);
+    record.Step("0.0.30", "dispatch", ",\"work\":1,\"skipped\":0,\"programs\":[],\"out_of_step\":[[" + std::to_string(BufferAt) + ",4096]]", before, after, after);
     before = expected;
     plainScene(surfaces).again(expected);
     record.Step("0.0.40", "draw", colorTarget(), before, expected, expected);
@@ -313,7 +315,7 @@ void testStepped(const std::filesystem::path& tool, const std::filesystem::path&
     const auto result = runTool(tool, root, quotedPath(reference) + " " + quotedPath(directory) + " --capture " + quotedPath(capture));
     check(result.code == 1 && result.lines.size() == 2, "the stepped record exited with " + std::to_string(result.code) + ": " + result.errors);
     expect(result.lines[0], {"\"pass\":\"0.0.10\"", "\"introduced\":1,\"unwritten\":0,\"unexpected\":0,\"inherited\":0", "\"different_texels\":1,", "\"steps\":[0,1,0,0,0,0],\"most_steps\":4,", "\"bounds\":[60,60,60,60]"});
-    expect(result.lines[1], {"\"passes\":5,\"same\":4,\"introducing\":1,\"only_inheriting\":0,"});
+    expect(result.lines[1], {"\"passes\":5,\"same\":3,\"introducing\":1,\"only_inheriting\":1,\"introduced_pages\":1,\"inherited_pages\":1,"});
     const auto unrelated = writeRecord(root / "unrelated", plainScene(surfaces), "bb");
     const auto refused = runTool(tool, root, quotedPath(unrelated) + " " + quotedPath(directory));
     check(refused.code == 2 && refused.errors.find("stepped from another reference") != std::string::npos, "a record stepped from another reference exited with " + std::to_string(refused.code) + ": " + refused.errors);
@@ -388,10 +390,10 @@ int testReplays(const std::filesystem::path& tool, const std::filesystem::path& 
     if (!std::filesystem::exists(capture / "calls.bin")) return Skipped;
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
-    const auto record = [&](const std::string& name) {
+    const auto record = [&](const std::string& name, const std::string& options = " --pass-size draw --pass-content all") {
         const auto directory = root / name;
         const auto log = root / (name + ".log");
-        const auto code = exitCode(quotedPath(replay) + " " + quotedPath(capture) + " --passes " + quotedPath(directory) + " --pass-size draw --pass-content all > " + quotedPath(root / (name + ".json")) + " 2> " + quotedPath(log));
+        const auto code = exitCode(quotedPath(replay) + " " + quotedPath(capture) + " --passes " + quotedPath(directory) + options + " > " + quotedPath(root / (name + ".json")) + " 2> " + quotedPath(log));
         check(code == 0, "the replay exited with " + std::to_string(code) + ": " + textOf(log));
         return directory;
     };
@@ -411,10 +413,13 @@ int testReplays(const std::filesystem::path& tool, const std::filesystem::path& 
     setenv("APS5_SKIP_SHADER", program, 1);
 #endif
     const auto images = root / "images";
-    const auto result = runTool(tool, root, quotedPath(reference) + " " + quotedPath(record("without draws")) + " --capture " + quotedPath(capture) + " --images " + quotedPath(images));
-    check(result.code == 1 && result.lines.size() == 4, "the replay without its draws exited with " + std::to_string(result.code) + " and " + std::to_string(result.lines.size()) + " lines: " + result.errors);
-    expect(result.lines[0], {"\"surfaces\":[{\"name\":\"color0\"", "\"different_texels\":4096,\"share\":0.5,", "\"bounds\":[0,0,126,63]"});
-    expect(result.lines[1], {"\"surfaces\":[{\"name\":\"depth\"", "\"different_texels\":4096,\"share\":0.5,", "\"bounds\":[0,0,126,63]", "\"metadata\":[{\"name\":\"htile\""});
+    for (const auto& tested : {record("without draws"), record("stepped without draws", " --pass-reference " + quotedPath(reference))}) {
+        const auto result = runTool(tool, root, quotedPath(reference) + " " + quotedPath(tested) + " --capture " + quotedPath(capture) + " --images " + quotedPath(images));
+        check(result.code == 1 && result.lines.size() == 4, tested.string() + " exited with " + std::to_string(result.code) + " and " + std::to_string(result.lines.size()) + " lines: " + result.errors);
+        expect(result.lines[0], {"\"surfaces\":[{\"name\":\"color0\"", "\"different_texels\":4096,\"share\":0.5,", "\"bounds\":[0,0,126,63]"});
+        expect(result.lines[1], {"\"surfaces\":[{\"name\":\"depth\"", "\"different_texels\":4096,\"share\":0.5,", "\"bounds\":[0,0,126,63]", "\"metadata\":[{\"name\":\"htile\""});
+        expect(result.lines[3], {"\"introducing\":3,", tested.filename() == "without draws" ? "\"same_final_memory\":false" : "\"same_final_memory\":true"});
+    }
     std::size_t shapes = 0;
     for (const auto& image : std::filesystem::directory_iterator(images)) {
         const auto bytes = textOf(image.path());

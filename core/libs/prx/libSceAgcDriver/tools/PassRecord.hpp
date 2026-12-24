@@ -30,6 +30,8 @@ struct RecordedPass {
     std::uint64_t frame = 0;
     std::uint64_t work = 0;
     std::uint64_t skipped = 0;
+    std::uint64_t empty = 0;
+    bool indirect = false;
     std::vector<std::string> programs;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> targets;
     std::optional<std::array<std::uint32_t, 3>> groups;

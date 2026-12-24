@@ -64,6 +64,7 @@ struct TexelState {
 struct Recording {
     Recording(const std::filesystem::path& record, const std::filesystem::path& captureDirectory);
 
+    std::filesystem::path directory;
     PassRecord passes;
     PassInputs inputs;
     FrameCaptureReader capture;
@@ -81,6 +82,7 @@ public:
     static Moment Before(const RecordedPass& pass) { return {pass.index, pass.contentBefore.value()}; }
     static Moment After(const RecordedPass& pass) { return {pass.index + 1, pass.contentAfter.value()}; }
     static bool ChangesPages(const RecordedPass& pass, const MemoryPiece& piece);
+    bool ChangesBytes(const RecordedPass& pass, const MemoryPiece& piece);
     bool Changes(const RecordedPass& pass, const SlotSource& source);
     PageList OtherPages(const RecordedPass& pass, const std::vector<SlotSource>& known);
     SlotState State(const SlotSource& source, const Moment& moment);
@@ -89,7 +91,7 @@ public:
     std::optional<TexelState> Texel(const SlotSource& source, const Moment& moment, const Place& place);
     std::optional<std::uint64_t> TexelAddress(const SlotSource& source, const Place& place);
     MemoryPiece Extent(const SlotSource& source);
-    std::optional<std::size_t> Writer(const MemoryPiece& piece, std::size_t entries) const;
+    std::optional<std::size_t> Writer(const MemoryPiece& piece, std::size_t entries);
     std::uint64_t Held(const MemoryPiece& piece) const { return memory.Held(piece.address, piece.bytes); }
     ReadMemory ReaderAt(std::uint64_t group);
 
@@ -108,10 +110,12 @@ private:
     SlotState stateOf(const PageList& pages, const Moment& moment);
 
     std::shared_ptr<const Recording> recording;
+    bool holdsPasses;
     RecordedMemory memory;
     SurfaceDetail detail;
     std::map<std::string, KnownSurface> surfaces;
     std::map<std::tuple<std::uint64_t, std::uint64_t, std::optional<std::size_t>>, std::shared_ptr<const WordSummary>> pieces;
+    std::map<std::tuple<std::uint64_t, std::uint64_t, std::size_t>, bool> partChanges;
 };
 
 }

@@ -73,6 +73,8 @@ void PassRecord::read(std::string_view line, std::span<const std::uint64_t> page
     pass.frame = entry.At("frame").Number();
     pass.work = numberOr(entry, "work", 0);
     pass.skipped = numberOr(entry, "skipped", 0);
+    pass.empty = numberOr(entry, "empty", 0);
+    pass.indirect = entry.Find("arguments") != nullptr;
     if (const auto* const programs = entry.Find("programs")) {
         for (const auto& program : programs->Items()) {
             const auto* const hash = program.Find("hash");

@@ -78,7 +78,7 @@ std::string KeyOf(const SlotSource& source) {
     return key;
 }
 
-Recording::Recording(const std::filesystem::path& record, const std::filesystem::path& captureDirectory) : passes(record), inputs(record / "inputs.jsonl"), capture(captureDirectory) {
+Recording::Recording(const std::filesystem::path& record, const std::filesystem::path& captureDirectory) : directory(record), passes(record), inputs(record / "inputs.jsonl"), capture(captureDirectory) {
     for (const auto& pass : passes.Passes()) {
         for (const auto& page : pass.pages) {
             auto& entries = writers[page.address / WriterBlockBytes];
@@ -87,7 +87,7 @@ Recording::Recording(const std::filesystem::path& record, const std::filesystem:
     }
 }
 
-CaptureSide::CaptureSide(std::shared_ptr<const Recording> source, const std::filesystem::path& content, const SurfaceDetail& detail) : recording(std::move(source)), memory(recording->capture, content), detail(detail) {}
+CaptureSide::CaptureSide(std::shared_ptr<const Recording> source, const std::filesystem::path& content, const SurfaceDetail& detail) : recording(std::move(source)), holdsPasses(content == recording->directory), memory(recording->capture, content), detail(detail) {}
 
 ReadMemory CaptureSide::ReaderAt(std::uint64_t group) {
     return [this, group](std::uint64_t address, std::size_t bytes) -> std::optional<std::vector<std::byte>> {
@@ -96,7 +96,7 @@ ReadMemory CaptureSide::ReaderAt(std::uint64_t group) {
     };
 }
 
-std::optional<std::size_t> CaptureSide::Writer(const MemoryPiece& piece, std::size_t entries) const {
+std::optional<std::size_t> CaptureSide::Writer(const MemoryPiece& piece, std::size_t entries) {
     std::optional<std::size_t> last;
     if (piece.bytes == 0) return last;
     for (auto block = piece.address / WriterBlockBytes; block <= (piece.address + piece.bytes - 1u) / WriterBlockBytes; ++block) {
@@ -107,7 +107,7 @@ std::optional<std::size_t> CaptureSide::Writer(const MemoryPiece& piece, std::si
         for (auto next = std::ranges::lower_bound(found->second, entries, {}, [](std::uint32_t entry) { return static_cast<std::size_t>(entry); }); next != found->second.begin();) {
             const std::size_t entry = *--next;
             if (last && entry <= *last) break;
-            if (ChangesPages(recording->passes.Passes()[entry], part)) last = entry;
+            if (ChangesBytes(recording->passes.Passes()[entry], part)) last = entry;
         }
     }
     return last;
@@ -145,9 +145,27 @@ bool CaptureSide::ChangesPages(const RecordedPass& pass, const MemoryPiece& piec
     return first != pass.pages.end() && first->address < piece.address + piece.bytes;
 }
 
+bool CaptureSide::ChangesBytes(const RecordedPass& pass, const MemoryPiece& piece) {
+    const auto end = piece.address + piece.bytes;
+    const auto first = std::ranges::lower_bound(pass.pages, piece.address / PageBytes * PageBytes, {}, &RecordedPage::address);
+    const auto last = std::ranges::lower_bound(first, pass.pages.end(), end, {}, &RecordedPage::address);
+    const auto partOf = [&](const RecordedPage& page) {
+        const auto begin = std::max(piece.address, page.address);
+        return MemoryPiece{begin, std::min(end, page.address + PageBytes) - begin};
+    };
+    if (first == last) return false;
+    if (!holdsPasses || !pass.contentBefore || !pass.contentAfter || std::any_of(first, last, [&](const RecordedPage& page) { return partOf(page).bytes == PageBytes; })) return true;
+    return std::any_of(first, last, [&](const RecordedPage& page) {
+        const auto part = partOf(page);
+        const auto [known, added] = partChanges.try_emplace({part.address, part.bytes, pass.index}, false);
+        if (added) known->second = memory.Read(*pass.contentBefore, part.address, part.bytes) != memory.Read(*pass.contentAfter, part.address, part.bytes);
+        return known->second;
+    });
+}
+
 bool CaptureSide::Changes(const RecordedPass& pass, const SlotSource& source) {
     if (const auto* const pages = std::get_if<PageList>(&source)) return !pages->empty();
-    return ChangesPages(pass, Extent(source));
+    return ChangesBytes(pass, Extent(source));
 }
 
 PageList CaptureSide::OtherPages(const RecordedPass& pass, const std::vector<SlotSource>& known) {

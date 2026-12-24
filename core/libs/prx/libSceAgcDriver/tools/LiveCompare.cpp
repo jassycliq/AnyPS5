@@ -243,7 +243,7 @@ private:
             std::vector<SlotSource> sources;
             for (auto& slot : collector.Take()) {
                 sources.push_back(slot.sources[0]);
-                if (!sides[0]->Changes(*pass, slot.sources[0])) continue;
+                if (!readings->Changes(*pass, slot.sources[0])) continue;
                 const auto [found, added] = known.try_emplace(AgcDriver::KeyOf(slot.sources[0]), results.size());
                 if (added) results.push_back({std::move(slot.name), slot.sources[0], {}, sides[0]->Extent(slot.sources[0])});
                 results[found->second].writers.push_back(pass);

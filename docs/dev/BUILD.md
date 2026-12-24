@@ -593,6 +593,8 @@ The directory holds:
 
 Words that receive a GPU clock count as zero, and the `end` line lists them (`clocks`). The `end` line also counts the pages that changed outside every entry (`unattributed_pages`, 0 in a complete record), sums up the `overwritten_gpu_pages` and gives a digest of all recorded memory. Because results are written back after every pass, a fault that needs them to stay on the GPU does not show. To look for one, compare that final digest with the one of `--pass-size replay`, which steps nothing and writes one entry for the whole replay.
 
+Do not judge colors by the first frame of a replay that runs with `APS5_BINDLESS_IMAGES=1` and `APS5_BINDLESS_LAZY=1`. Its tables start empty, so a shader that picks a texture from a table reads the null descriptor until that texture is resolved, and writes what the title did not write, for example a black base color. Record two frames (`--pass-frames 2`) and read the second one (`--frame 1` in the tools below). A dispatch that the title makes only in the first frame keeps its wrong result.
+
 ### Compare two pass records
 
 `agc_pass_compare <reference record> <tested record> [--capture <dir>] [--images <dir>] [--limit <n>]` compares two records of one capture, made with two builds, drivers or GPUs at the same `--pass-size`. It exits with 0 when every pass left the same memory, 1 when one did not and 2 on an error. Build it with `ninja -C build agc_pass_compare`; it needs no GPU.
@@ -703,7 +705,34 @@ agc_empty_inputs stepped --capture <capture> --frame 0
 
 An `empty` line gives an input of at least `--least` bytes (256) whose bytes were all zero (`"holds":"zeros"`), or an image whose texels had one value everywhere (`holds` lists it by channel), when a pass read it: its address, size and format, the pass that wrote it last before that (`written_by`, null when no pass of the record had), how many passes read it (`read_by`) and for how many of them it was empty (`empty_for`), and the first of those with its programs and the name it is bound under. Inputs that no pass had written come first, the largest at the top. A `null` line counts the passes that read a null descriptor, by program and binding. The `inputs` line at the end counts the passes, the inputs of that size they read, and those the tool could not read (`unread`: an unsupported format or layout, or memory outside the capture).
 
-Many empty inputs are as the title means them, such as a one-value default texture or a buffer that nothing uses in this scene. Start with the ones that a pass of the wrong picture reads and that `written_by` says nobody wrote. An image cleared through its DCC or HTILE keys alone holds its old memory and is listed by that. The output holds the title's memory layout, so keep it private.
+Many empty inputs are as the title means them, such as a one-value default texture or a buffer that nothing uses in this scene. Start with the ones that a pass of the wrong picture reads and that `written_by` says nobody wrote. An image cleared through its DCC or HTILE keys alone holds its old memory and is listed by that. A pass counts as a writer when bytes of the input changed, not when only its neighbour in the same 4 KiB page did. The output holds the title's memory layout, so keep it private.
+
+### Work and memory of a frame
+
+`agc_pass_census <record> --capture <dir>` counts, for each frame of a record, the draws and dispatches and the memory they reach. It is for someone who looks for what a frame costs: how many small dispatches it has, how often it changes targets, how much of the title's memory it needs near the GPU. It reads a record made with `--pass-content all`, needs no GPU, and exits with 0, or with 2 on an error.
+
+```sh
+agc_frame_replay <capture> --passes stepped --pass-content all --pass-frames 2
+agc_pass_census stepped --capture <capture>
+```
+
+A `work` line for each frame has its `passes`, the distinct `programs`, the `draws` with those that are `indexed`, `instanced` or indirect, the `dispatches` with the indirect ones and the sum of their thread `groups`, and `dispatches_up_to`: pairs of a number of groups and the dispatches that have at most that many and more than the pair before (`null` for the rest). `empty` and `skipped` are the draws and dispatches that had nothing to do or that the driver did not run. `target_changes` counts the draw passes with other targets than the draw pass before them on the queue, `kind_changes` the changes between draws and dispatches on a queue, and `through_pointers` the draws and dispatches whose programs reach memory through 64-bit addresses.
+
+The `memory` lines give bytes, counted once in units of 4 KiB and once of 64 KiB (`unit_bytes`), for each frame and, with `"frame":null`, for all of them:
+
+| Field | Memory |
+| --- | --- |
+| `gpu_visible` | the captured ranges that the GPU can access |
+| `read` | what passes were given to read: the full extent of each image and buffer |
+| `read_only_as_large_buffers` | the part of `read` that only buffers of 16 MiB or more cover, of which a program may read little |
+| `bound_for_stores` | targets with their metadata, and images and buffers that a program can write |
+| `changed_by_gpu`, `changed_by_cpu` | what passes changed, and what the title's CPU changed between them |
+| `touched` | `read`, `bound_for_stores` and `changed_by_gpu` together |
+| `cpu_to_gpu` | changed by the CPU and read by a pass of the same frame |
+| `gpu_only` | `touched`, and never changed by the CPU in the record |
+| `gpu_to_cpu_at_most` | changed by a pass where the title's CPU may read; a capture does not tell whether it does |
+
+What a program reaches through 64-bit addresses is only in `changed_by_gpu`, when it changed it.
 
 ## Memory and clocks in a frame capture
 

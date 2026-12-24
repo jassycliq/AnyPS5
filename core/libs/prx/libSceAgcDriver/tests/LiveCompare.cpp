@@ -149,7 +149,7 @@ Run writeRun(const std::filesystem::path& root, const std::string& name, const S
     const auto shade = NumberList(ImageAt(Memory.shade));
     record.Inputs("{\"set\":\"00000000000000aa\",\"stage\":\"compute\",\"buffers\":[" + BufferAt(Memory.lights, 256, 1) + "," + BufferAt(History, 512, 1) + "],\"images\":[[" + shade + ",2]]}");
     record.Inputs("{\"set\":\"00000000000000bb\",\"stage\":\"pixel\",\"images\":[[" + shade + ",1]]}");
-    record.Inputs("{\"set\":\"00000000000000cc\",\"stage\":\"compute\",\"images\":[[" + shade + ",1]],\"buffers\":[" + BufferAt(Memory.sums, 4096, 2) + "]}");
+    record.Inputs("{\"set\":\"00000000000000cc\",\"stage\":\"compute\",\"images\":[[" + shade + ",1]],\"buffers\":[" + (scene.reused ? BufferAt(Memory.sums, 4096, 2) : BufferAt(Memory.sums, 1024, 2) + "," + BufferAt(Memory.sums + 1024, 1024, 2)) + "]}");
     if (scene.reused) {
         record.Inputs("{\"set\":\"00000000000000dd\",\"stage\":\"compute\",\"buffers\":[" + BufferAt(Memory.color, Width * Height * 4u, 1) + "," + BufferAt(Scratch, 4096, 2) + "]}");
         record.Inputs("{\"set\":\"00000000000000ee\",\"stage\":\"compute\",\"buffers\":[" + BufferAt(Scratch, 4096, 1) + "," + BufferAt(Unrecorded + 128, 128, 1) + "," + BufferAt(Total, 4096, 2) + "]}");
@@ -203,7 +203,7 @@ void testRuns(const std::filesystem::path& tool, const std::filesystem::path& ro
     const auto everything = compareRun(tool, root, wall, " --frame 0 --all");
     requireLines("every result", everything, 1, 4);
     Expect(everything.lines[1], {"\"pass\":\"0.0.20\",\"name\":\"color0\",\"role\":\"inherits\",\"does\":\"draw\"", "\"reads\":[{\"name\":\"pixel image 0\",\"is\":\"differs\",\"written_by\":\"0.0.10\",\"holds\":{", "\"size\":[256,144,1],\"format\":\"format 22\",\"mean\":["});
-    Expect(everything.lines[2], {"\"pass\":\"0.0.30\",\"name\":\"compute buffer 0\",\"role\":\"alike\"", "\"live\":{\"address\":" + std::to_string(Memory.sums) + ",\"bytes\":4096,", "\"replay\":{\"address\":"});
+    Expect(everything.lines[2], {"\"pass\":\"0.0.30\",\"name\":\"compute buffer 0\",\"role\":\"alike\"", "\"live\":{\"address\":" + std::to_string(Memory.sums) + ",\"bytes\":1024,", "\"replay\":{\"address\":"});
     requireLines("a frame that repeats the one before", compareRun(tool, root, wall, " --frame 1"), 0, 1);
     requireLines("a wall under the asked ratio", compareRun(tool, root, wall, " --frame 0 --ratio 20 --limit 0"), 1, 1);
 

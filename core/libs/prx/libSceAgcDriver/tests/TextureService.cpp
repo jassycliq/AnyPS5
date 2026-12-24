@@ -1383,25 +1383,30 @@ void sharedBudgetTests(const Device& device) {
     options.worker = false;
     options.budgetSource = [&live] { return live; };
     options.idleSubmits = 2u;
+    options.idlePresents = 1u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 8u))};
-    const auto draw = [&](std::uint32_t mask) {
+    // Two tables: a drawn lazy table keeps every key its records name, so only the first one's keys can go.
+    const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 2u))};
+    const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(2u, 6u))};
+    const auto draw = [&](std::span<const std::uint64_t> served, std::uint32_t mask) {
         fixture.mask = mask;
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0xb10u);
         Present(service, recorder);
     };
-    draw(1u);
+    draw(first, 1u);
     for (unsigned i = 0; i < 3u; ++i) Advance(recorder);
-    draw(7u);
+    draw(second, 7u);
     const auto before = service.Totals();
     Require(before.entries == 8u && before.pinnedBytes == 7u * TextureService::PageBytes, "the two keys did not share an image");
     live = 6u * TextureService::PageBytes;
     service.Revalidate(recorder);
+    Require(service.Totals().useScans == before.useScans + 1u && service.Totals().evicted == 0u, "the drawn lazy table was not read before its keys were weighed");
+    service.Revalidate(recorder);
     const auto trimmed = service.Totals();
     Require(trimmed.pinnedBytes == live, "budget pressure did not drop the separate idle image");
-    draw(0u);
+    draw(second, 0u);
     const auto sampled = service.Totals();
     const auto errors = fixture.Check("shared image after budget pressure", [](std::uint32_t) { return true; });
     std::cout << "shared budget: " << trimmed.evicted << " keys evicted, " << trimmed.pinnedBytes / TextureService::PageBytes << " images pinned, " << sampled.misses - trimmed.misses << " repeat misses, " << errors << " wrong pixels\n";

@@ -176,7 +176,7 @@ std::string describe(std::uint64_t hash, const Program& program) {
     std::string text = std::string("{\"hash\":\"") + name + "\",\"type\":" + number(header.type) + ",\"bytes\":" + number(program.bytes) + ",\"code_words\":" + number(decoded.codeWords) + ",\"instructions\":" + number(decoded.instructions.size());
     text += ",\"failure\":\"" + std::string(ShaderReference::DecodeFailureName(decoded.failure)) + "\"";
     if (decoded.failure == ShaderReference::DecodeFailure::UnknownEncoding) text += ",\"failure_bits\":" + number(program.code[decoded.failureWord] >> 23u);
-    text += ",\"registrations\":" + number(program.registrations) + ",\"in_window\":" + number(program.inWindow) + ",\"backward_branches\":" + number(backward) + ",\"indirect_jumps\":" + number(indirect);
+    text += ",\"registrations\":" + number(program.registrations) + ",\"in_window\":" + number(program.inWindow) + ",\"backward_branches\":" + number(backward) + ",\"indirect_jumps\":" + number(indirect) + ",\"ends_in_call\":" + number(decoded.endsInCall ? 1 : 0);
     text += ",\"scratch_dwords\":" + number(header.scratchDwords) + ",\"embedded_dqw\":" + number(header.embeddedQuadDwords) + ",\"target\":" + number(header.target) + ",\"inputs\":" + number(header.inputs) + ",\"outputs\":" + number(header.outputs);
     text += ",\"sh\":" + registers(header.shaderRegisters) + ",\"cx\":" + registers(header.contextRegisters);
     if (header.specials) {

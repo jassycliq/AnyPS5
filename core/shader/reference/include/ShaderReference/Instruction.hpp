@@ -61,6 +61,7 @@ struct DecodedProgram {
     std::uint32_t codeWords = 0;
     std::uint32_t failureWord = 0;
     DecodeFailure failure = DecodeFailure::None;
+    bool endsInCall = false;
 };
 
 [[nodiscard]] std::string_view EncodingName(Encoding encoding);

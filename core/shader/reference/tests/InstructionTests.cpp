@@ -68,16 +68,20 @@ void checkForms() {
     require(!ShaderReference::DecodeInstruction(std::array{0xc0000000u}, 0), "a reserved encoding decodes");
 }
 
-void checkProgram(const char* name, std::vector<std::uint32_t> code, std::size_t instructions, std::uint32_t words, DecodeFailure failure) {
+void checkProgram(const char* name, std::vector<std::uint32_t> code, std::size_t instructions, std::uint32_t words, DecodeFailure failure, bool endsInCall = false) {
     const auto program = ShaderReference::DecodeProgram(code);
     require(program.failure == failure, std::string(name) + " ends with " + std::string(ShaderReference::DecodeFailureName(program.failure)));
     require(program.instructions.size() == instructions, std::string(name) + " has " + std::to_string(program.instructions.size()) + " instructions");
     require(program.codeWords == words, std::string(name) + " has " + std::to_string(program.codeWords) + " code words");
+    require(program.endsInCall == endsInCall, std::string(name) + (endsInCall ? " does not end" : " ends") + " in a call");
 }
 
 void checkPrograms() {
     constexpr std::uint32_t endProgram = 0xbf810000u;
     constexpr std::uint32_t reserved = 0xc0000000u;
+    constexpr std::uint32_t call = 0xbe842106u;
+    constexpr std::uint32_t jumpBack = 0xbe802004u;
+    constexpr std::uint32_t codeEnd = 0xbf9f0000u;
     checkProgram("straight code", {0x7e020302u, endProgram, reserved}, 2, 2, DecodeFailure::None);
     checkProgram("early end behind a branch", {0xbf850001u, endProgram, 0x7e020302u, endProgram, reserved}, 4, 4, DecodeFailure::None);
     checkProgram("words a branch skips", {0xbf820001u, reserved, 0x7e020302u, endProgram}, 3, 4, DecodeFailure::None);
@@ -86,6 +90,12 @@ void checkPrograms() {
     checkProgram("cut literal", {0xbe8403ffu}, 0, 0, DecodeFailure::Truncated);
     checkProgram("branch past the end", {0xbf820010u, endProgram}, 1, 1, DecodeFailure::BranchOutsideCode);
     checkProgram("no end", {0x7e020302u}, 1, 1, DecodeFailure::NoProgramEnd);
+    checkProgram("call that returns", {call, 0x7e020302u, endProgram, reserved}, 3, 3, DecodeFailure::None);
+    checkProgram("call that returns to a jump", {call, 0x7e020302u, jumpBack, reserved}, 3, 3, DecodeFailure::None);
+    checkProgram("reserved word after a call that returns", {call, reserved, 0x7e020302u, endProgram}, 1, 1, DecodeFailure::UnknownEncoding);
+    checkProgram("last instruction is a call", {0x7e020302u, call, reserved, 0x7e020302u}, 2, 2, DecodeFailure::None, true);
+    checkProgram("padding after a last call", {0x7e020302u, call, codeEnd, codeEnd}, 2, 2, DecodeFailure::None, true);
+    checkProgram("nothing after a last call", {call}, 1, 1, DecodeFailure::None, true);
     const std::array loop{0x7e020302u, 0xbf85fffeu, endProgram};
     const auto branch = ShaderReference::DecodeInstruction(loop, 1);
     require(branch && ShaderReference::BranchTarget(*branch) == 0u, "a backward branch has the wrong target");

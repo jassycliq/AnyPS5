@@ -914,6 +914,7 @@ void FrameRecorder::recordHostDepthPlanes() {
     });
     depthPlanes = planes.read;
     depthPlanesLeft = planes.left;
+    depthPlanesHeld = planes.held;
     if (depthPlaneBytes == 0) return;
     depthPlaneGroup = group;
     deltaGroups = group;
@@ -1100,6 +1101,9 @@ std::string FrameRecorder::header() const {
     text += ",\"calls\":" + std::to_string(recordedCalls) + ",\"prologue_calls\":" + std::to_string(prologue.size());
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
     text += ",\"depth_planes\":" + std::to_string(depthPlanes) + ",\"depth_plane_bytes\":" + std::to_string(depthPlaneBytes) + ",\"depth_plane_group\":" + std::to_string(depthPlaneGroup) + ",\"depth_planes_left\":" + std::to_string(depthPlanesLeft);
+    text += ",\"depth_planes_held\":[";
+    for (std::size_t index = 0; index < depthPlanesHeld.size(); ++index) text += (index == 0 ? "[" : ",[") + std::to_string(depthPlanesHeld[index].first) + "," + std::to_string(depthPlanesHeld[index].second) + "]";
+    text += "]";
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes);
     text += ",\"capture_seconds\":" + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
     text += ",\"env\":{";

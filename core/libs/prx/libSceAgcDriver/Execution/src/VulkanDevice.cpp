@@ -63,6 +63,7 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DrawStatistics.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayFormat.hpp"
@@ -958,6 +959,7 @@ struct VulkanDevice::State {
     std::unique_ptr<Graphics::Buffer> oversizedBuffer;
     std::unique_ptr<Graphics::Buffer> atomicLockTable;
     std::unique_ptr<Graphics::PlaceholderImages> placeholderImages;
+    std::unique_ptr<Graphics::DrawStatistics> drawStatistics;
     std::unique_ptr<Graphics::TextureCache> textureCache;
     std::unique_ptr<Graphics::PipelineCache> pipelineCache;
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
@@ -1487,6 +1489,7 @@ struct VulkanDevice::State {
             oversizedBuffer.reset();
             atomicLockTable.reset();
             placeholderImages.reset();
+            drawStatistics.reset();
             samplerCache.reset();
             textureCache.reset();
             detiler.reset();
@@ -1975,8 +1978,11 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &meshProperties);
         ApplyMeshWorkGroupLimits(state->meshLimits, driverId);
     }
+    const bool countDraws = Graphics::DrawStatistics::Requested();
+    const bool meshShaderQueries = countDraws && state->meshShader && meshFeatures.meshShaderQueries == VK_TRUE;
     meshFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     meshFeatures.meshShader = state->meshShader;
+    meshFeatures.meshShaderQueries = meshShaderQueries;
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentricFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
     if (hasExtension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &barycentricFeatures};
@@ -2544,6 +2550,12 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     state->dualSrcBlend = enabled.dualSrcBlend == VK_TRUE;
     enabled.occlusionQueryPrecise = available.occlusionQueryPrecise;
     state->occlusionQueryPrecise = enabled.occlusionQueryPrecise == VK_TRUE;
+    if (countDraws) {
+        require(available.pipelineStatisticsQuery == VK_TRUE, "counting what each draw makes needs pipeline statistics queries, which are unavailable");
+        require(hasExtension(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME), "counting what each draw makes needs VK_EXT_host_query_reset, which is unavailable");
+        enabled.pipelineStatisticsQuery = VK_TRUE;
+        deviceExtensions.push_back(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+    }
     // Recompiled storage-image access declares no format (the guest descriptor decides it).
     enabled.shaderStorageImageMultisample = available.shaderStorageImageMultisample;
     state->storageImageMultisample = enabled.shaderStorageImageMultisample == VK_TRUE;
@@ -2638,6 +2650,12 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     if (state->meshShader) {
         meshFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &meshFeatures;
+    }
+    VkPhysicalDeviceHostQueryResetFeaturesEXT queryResetFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT};
+    if (countDraws) {
+        queryResetFeatures.hostQueryReset = VK_TRUE;
+        queryResetFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
+        deviceInfo.pNext = &queryResetFeatures;
     }
     if (state->depthClipEnable) {
         depthClipEnableFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
@@ -3133,6 +3151,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         state->placeholderImages = std::make_unique<Graphics::PlaceholderImages>(graphicsContext());
     }
+    if (countDraws && !compileOnly) state->drawStatistics = std::make_unique<Graphics::DrawStatistics>(graphicsContext(), meshShaderQueries);
     state->recorder = std::make_unique<Graphics::Recorder>(graphicsContext(), state->timelineSemaphores);
     state->recorder->Activate();
     if (state->bindlessImages) {
@@ -3558,6 +3577,10 @@ void VulkanDevice::DropGraphicsPipelines() {
     }
     WaitIdle();
     Graphics::ClearCachedPipelines(state->device);
+}
+
+std::vector<DrawCounts> VulkanDevice::TakeDrawCounts() {
+    return state->drawStatistics ? state->drawStatistics->Take() : std::vector<DrawCounts>{};
 }
 
 void VulkanDevice::WaitIdle() {
@@ -5854,6 +5877,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.bufferInt64Atomics = state->bufferInt64Atomics;
     context.atomicLockTable = state->atomicLockTable ? state->atomicLockTable->DeviceAddress() : 0;
     context.placeholderImages = state->placeholderImages.get();
+    context.drawStatistics = state->drawStatistics.get();
     context.bindlessTable = state->bindlessTable.get();
     context.textureService = state->textureService.get();
     context.viewportIndexLayer = state->viewportIndexLayer;

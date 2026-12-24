@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <exception>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 #include "SceTypes.hpp"
@@ -46,6 +47,19 @@ struct WorkCounters {
     std::uint64_t stampedBatches = 0;
     std::uint64_t stampedNanoseconds = 0;
     bool batchStamps = false;
+};
+
+struct DrawCounts {
+    std::uint32_t queue = 0;
+    std::uint64_t submission = 0;
+    std::uint64_t offset = 0;
+    bool mesh = false;
+    std::uint64_t hostDraws = 0;
+    std::optional<std::uint64_t> invocations;
+    std::optional<std::uint64_t> primitives;
+    std::optional<std::uint64_t> afterClipping;
+    std::optional<std::uint64_t> pixels;
+    std::optional<std::uint64_t> samples;
 };
 
 struct DrawProfileTotals {
@@ -109,6 +123,8 @@ extern "C" void AgcDriverWaitIdle_nid_postfix();
 extern "C" void AgcDriverResetReplayQueueState_nid_no_patch();
 extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserver* observer, std::exception_ptr* failure);
 extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure);
+extern "C" void AgcDriverCountDraws_nid_no_patch();
+extern "C" void AgcDriverTakeDrawCounts_nid_no_patch(std::vector<AgcDriver::DrawCounts>& counts, std::exception_ptr* failure);
 extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds);
 extern "C" void AgcDriverSubmitGraphics_nid_postfix(std::uint32_t* commands, std::uint32_t dwords);
 extern "C" void AgcDriverUseGcnShaders_nid_postfix();

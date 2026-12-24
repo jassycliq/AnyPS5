@@ -610,6 +610,11 @@ void Driver::FinishObservedWork(std::uint32_t queue) {
     waitVulkanIdle();
 }
 
+std::vector<DrawCounts> Driver::TakeDrawCounts() {
+    const auto counted = device.Load();
+    return counted != nullptr ? counted->TakeDrawCounts() : std::vector<DrawCounts>{};
+}
+
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     std::lock_guard lock(mutex);
     return {accepted, completed};

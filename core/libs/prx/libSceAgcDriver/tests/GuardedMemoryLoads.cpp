@@ -487,7 +487,7 @@ int main() {
         const auto expectStore = [&](bool exact, std::uint32_t length, bool active, std::uint32_t offset, std::uint32_t records, std::uint32_t expected) {
             const auto module = emitLoad(test, active, offset, records, true, exact);
             const auto actual = AccessTrace(module, 0, nullptr, length).Run();
-            require(actual == std::vector<std::uint32_t>{expected}, "store at offset " + std::to_string(offset) + " of " + std::to_string(records) + " bytes, length " + std::to_string(length) + ", exact " + std::to_string(exact) + ", active " + std::to_string(active) + " reached " + (actual.empty() ? std::string("nothing") : std::to_string(actual.front())) + ", expected " + std::to_string(expected));
+            require(expected == Unreachable ? actual.empty() : actual == std::vector<std::uint32_t>{expected}, "store at offset " + std::to_string(offset) + " of " + std::to_string(records) + " bytes, length " + std::to_string(length) + ", exact " + std::to_string(exact) + ", active " + std::to_string(active) + " reached " + (actual.empty() ? std::string("nothing") : std::to_string(actual.front())) + ", expected " + std::to_string(expected));
         };
         for (const bool exact : {false, true}) {
             expectStore(exact, BufferDwords, true, 8, 64, 2);
@@ -507,14 +507,13 @@ int main() {
         const auto trace = [](const LoadCase& test, std::uint32_t offset) { return AccessTrace(emitLoad(test, true, offset, 0xffffffffu, true, true), 0, nullptr, 0, 16).Run(); };
         require(trace(store, 8) == std::vector<std::uint32_t>{6}, "a store lost its descriptor offset");
         require(trace(atomic, 8) == std::vector<std::uint32_t>{6}, "an atomic lost its descriptor offset");
-        require(trace(store, 0xfffffff8u) == std::vector<std::uint32_t>{Unreachable}, "a store past the largest view reached it");
+        require(trace(store, 0xfffffff8u).empty(), "a store past the largest view reached it");
         require(trace(atomic, 0xfffffff8u).empty(), "an atomic past the largest view reached it");
     });
     run("a masked access stays out of the largest view", [] {
         constexpr std::uint32_t largestRange = 0xffffffffu & ~3u;
         const LoadCase test{ResourceKind::Buffer, IrOpcode::StoreBufferU32, IrType::Void, 32, 1, IrShaderStage::Compute, false, true, true};
-        const auto indices = AccessTrace(emitLoad(test, false, 8, 0xffffffffu, true, true), 0, nullptr, largestRange / 4u).Run();
-        require(indices.size() == 1u && indices.front() * 4u >= largestRange, "a masked store wraps to a byte offset inside a 4 GiB view");
+        require(AccessTrace(emitLoad(test, false, 8, 0xffffffffu, true, true), 0, nullptr, largestRange / 4u).Run().empty(), "a masked store reached a 4 GiB view");
     });
     run("read-only pixel robust buffer result", [] {
         const auto selections = [](const std::vector<std::uint32_t>& module) {

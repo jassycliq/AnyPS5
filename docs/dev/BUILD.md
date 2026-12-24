@@ -702,6 +702,33 @@ An `empty` line gives an input of at least `--least` bytes (256) whose bytes wer
 
 Many empty inputs are as the title means them, such as a one-value default texture or a buffer that nothing uses in this scene. Start with the ones that a pass of the wrong picture reads and that `written_by` says nobody wrote. An image cleared through its DCC or HTILE keys alone holds its old memory and is listed by that. A pass counts as a writer when bytes of the input changed, not when only its neighbour in the same 4 KiB page did. The output holds the title's memory layout, so keep it private.
 
+### Work and memory of a frame
+
+`agc_pass_census <record> --capture <dir>` counts, for each frame of a record, the draws and dispatches and the memory they reach. It is for someone who looks for what a frame costs: how many small dispatches it has, how often it changes targets, how much of the title's memory it needs near the GPU. It reads a record made with `--pass-content all`, needs no GPU, and exits with 0, or with 2 on an error.
+
+```sh
+agc_frame_replay <capture> --passes stepped --pass-content all --pass-frames 2
+agc_pass_census stepped --capture <capture>
+```
+
+A `work` line for each frame has its `passes`, the distinct `programs`, the `draws` with those that are `indexed`, `instanced` or indirect, the `dispatches` with the indirect ones and the sum of their thread `groups`, and `dispatches_up_to`: pairs of a number of groups and the dispatches that have at most that many and more than the pair before (`null` for the rest). `empty` and `skipped` are the draws and dispatches that had nothing to do or that the driver did not run. `target_changes` counts the draw passes with other targets than the draw pass before them on the queue, `kind_changes` the changes between draws and dispatches on a queue, and `through_pointers` the draws and dispatches whose programs reach memory through 64-bit addresses.
+
+The `memory` lines give bytes, counted once in units of 4 KiB and once of 64 KiB (`unit_bytes`), for each frame and, with `"frame":null`, for all of them:
+
+| Field | Memory |
+| --- | --- |
+| `gpu_visible` | the captured ranges that the GPU can access |
+| `read` | what passes were given to read: the full extent of each image and buffer |
+| `read_only_as_large_buffers` | the part of `read` that only buffers of 16 MiB or more cover, of which a program may read little |
+| `bound_for_stores` | targets with their metadata, and images and buffers that a program can write |
+| `changed_by_gpu`, `changed_by_cpu` | what passes changed, and what the title's CPU changed between them |
+| `touched` | `read`, `bound_for_stores` and `changed_by_gpu` together |
+| `cpu_to_gpu` | changed by the CPU and read by a pass of the same frame |
+| `gpu_only` | `touched`, and never changed by the CPU in the record |
+| `gpu_to_cpu_at_most` | changed by a pass where the title's CPU may read; a capture does not tell whether it does |
+
+What a program reaches through 64-bit addresses is only in `changed_by_gpu`, when it changed it.
+
 ## Memory and clocks in a frame capture
 
 `agc_memory_census <capture> [--out <file>]` reads a frame capture without a GPU and writes JSON lines: the captured ranges, every submission, and for every group of CPU writes the 4 KiB pages it stored with their changed bytes and 64-byte lines. The depth and stencil planes recorded behind the frame start are part of the memory the frames start from, not CPU writes. `tools/memory_census.py <file>` summarizes them.

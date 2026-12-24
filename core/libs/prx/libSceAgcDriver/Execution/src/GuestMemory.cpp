@@ -1956,6 +1956,7 @@ struct WriteTracker {
     std::unordered_map<std::uint64_t, DriverPieces> driverPieces;
     std::unordered_map<std::uint64_t, std::uint64_t> rewatchStamps;
     std::atomic<bool> anyRewatchStamp{false};
+    std::unordered_map<std::uint64_t, std::uint64_t> firstTouchStamps;
 
     struct CpuPages {
         std::array<std::uint64_t, WritePagesPerBlock> pages{};
@@ -3375,6 +3376,45 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
 #endif
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> untouchedRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> untouched;
+#ifdef _WIN32
+    for (const auto& [begin, end] : spans) {
+        GuestArena::GuestArenaKnownZero_nid_no_patch(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(end - begin), [](void* context, std::uintptr_t from, std::uintptr_t to) { static_cast<std::vector<std::pair<std::uint64_t, std::uint64_t>>*>(context)->emplace_back(from, to); }, &untouched);
+    }
+#else
+    static_cast<void>(spans);
+#endif
+    return untouched;
+}
+
+void noteFirstTouches(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, std::uint64_t before, std::span<const std::pair<std::uint64_t, std::uint64_t>> untouched) {
+    if (untouched.empty()) return;
+    std::map<std::uint64_t, std::uint32_t> blocks;
+    std::uint64_t pages = 0;
+    for (const auto& [begin, end] : untouched) {
+        for (auto page = begin; page < end; page += WritePageBytes) blocks[tracker.blockOf(page)] |= 1u << (page % WriteBlockBytes / WritePageBytes);
+        pages += (end - begin) / WritePageBytes;
+    }
+    std::size_t stamped = 0;
+    for (const auto& [block, touched] : blocks) {
+        const auto stamp = tracker.stampOf(block);
+        const auto stored = tracker.cpuStoredPages.find(block);
+        if (stamp <= before || stored == tracker.cpuStoredPages.end()) continue;
+        bool written = false;
+        for (std::size_t page = 0; page < stored->second.pages.size(); ++page) written = written || (stored->second.pages[page] > before && (touched >> page & 1u) == 0);
+        if (written) continue;
+        tracker.firstTouchStamps[block] = stamp;
+        ++stamped;
+    }
+    static std::atomic<std::uint64_t> imports{0};
+    static std::atomic<std::uint64_t> allPages{0};
+    const auto count = imports.fetch_add(1, std::memory_order_relaxed) + 1u;
+    const auto total = allPages.fetch_add(pages, std::memory_order_relaxed) + pages;
+    if (!std::has_single_bit(count)) return;
+    std::fprintf(stderr, "[first-touch] #%llu: the import of 0x%llx+0x%llx was the first to read %llu pages, so %zu 64 KiB blocks that nobody wrote count as written by the CPU; %llu pages so far\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(first), static_cast<unsigned long long>(stop - first), static_cast<unsigned long long>(pages), stamped, static_cast<unsigned long long>(total));
+}
+
 bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function<bool()>& import, bool staysWatched, bool importMayWriteGuest) {
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return import();
     if (!staysWatched) {
@@ -3426,6 +3466,8 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
     std::vector<std::uint64_t> hashes(static_cast<std::size_t>((stop - first) / page), 0);
     for (const auto& [begin, end] : spans) CheckRange(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin), 1, false);
     std::vector<std::uint8_t> unknown(hashes.size(), 0);
+    const auto untouched = untouchedRanges(spans);
+    const std::uint64_t before = tracker.generation;
     HashPages(first, spans, hashes, unknown);
     const auto failWalk = importWalkFailureForTest.load(std::memory_order_acquire);
     const auto failSpan = importWalkFailureSpanForTest.load(std::memory_order_acquire);
@@ -3443,6 +3485,7 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
         leaving.push_back(span);
         return true;
     });
+    noteFirstTouches(tracker, first, stop, before, untouched);
     leave(leaving);
     if (!runImport()) return false;
     bumpSubscriptions(first, stop - first, WriteBumpSource::Import);
@@ -3493,6 +3536,23 @@ bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t 
         rewatched = true;
     }
     return rewatched;
+}
+
+bool OnlyFirstTouchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || generation == 0) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || !tracker.covers(address, bytes)) return false;
+    bool touched = false;
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
+        const auto stamp = tracker.stampOf(block);
+        if (stamp <= generation) continue;
+        const auto found = tracker.firstTouchStamps.find(block);
+        if (found == tracker.firstTouchStamps.end() || found->second != stamp) return false;
+        touched = true;
+    }
+    return touched;
 }
 
 bool Rewatched(std::uint64_t address, std::size_t bytes) {

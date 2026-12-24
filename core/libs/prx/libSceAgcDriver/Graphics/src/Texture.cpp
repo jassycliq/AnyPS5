@@ -9379,6 +9379,22 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
     }));
 }
 
+namespace {
+
+void noteKeptBlocks(const GuestTextureResource& descriptor, std::uint64_t guestBytes, std::size_t kept, std::size_t touched) {
+    static std::atomic<std::uint64_t> stores{0};
+    static std::atomic<std::uint64_t> touchedStores{0};
+    static std::atomic<std::uint64_t> touchedBlocks{0};
+    const auto store = stores.fetch_add(1, std::memory_order_relaxed) + 1u;
+    const std::uint64_t first = touched != 0 ? 1u : 0u;
+    const auto touchedStore = touchedStores.fetch_add(first, std::memory_order_relaxed) + first;
+    const auto total = touchedBlocks.fetch_add(touched, std::memory_order_relaxed) + touched;
+    if (!std::has_single_bit(touched != 0 ? touchedStore : store)) return;
+    std::fprintf(stderr, "[image-keep] #%llu, %llu after a first read: the image 0x%llx+0x%llx (%ux%u, format %u) drops its GPU results in %zu 64 KiB blocks that count as written by the CPU, %zu of them only read first by an import; %llu such blocks so far\n", static_cast<unsigned long long>(store), static_cast<unsigned long long>(touchedStore), static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), descriptor.width, descriptor.height, descriptor.format, kept, touched, static_cast<unsigned long long>(total));
+}
+
+}
+
 void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     const TextureService::StoreBack storing(this);
     CaptureTrace::Log("writeback image=%llx generation=%llu reason=%s units=%zu", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(generation), flushReason, static_cast<std::size_t>(std::count(layers.begin(), layers.end(), true)));
@@ -9515,6 +9531,14 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     if (traceKept && skippedAny) {
         const auto first = keep.empty() ? descriptor.baseAddress + guestBytes : keep.front().first;
         std::fprintf(stderr, "[flush] image 0x%llx+0x%llx keeps %zu CPU-written 64 KiB blocks (first stored byte at +0x%llx, %zu ranges stored, generation %llu)\n", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), skipped, static_cast<unsigned long long>(first - descriptor.baseAddress), keep.size(), static_cast<unsigned long long>(generation));
+    }
+    if (skippedAny) {
+        const auto touched = std::count_if(keptBlocks.begin(), keptBlocks.end(), [&](const auto& entry) {
+            const auto& [from, layer] = entry;
+            const auto at = from & ~(block - 1);
+            return GuestMemory::OnlyFirstTouchedSince(from, static_cast<std::size_t>(std::min(at + block, layerBegin(layer) + layerBytes(layer)) - from), unitBlockGeneration(layer, at));
+        });
+        noteKeptBlocks(descriptor, guestBytes, skipped, static_cast<std::size_t>(touched));
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     if (drawn.rect) spans = drawnSpans(drawn, keep);

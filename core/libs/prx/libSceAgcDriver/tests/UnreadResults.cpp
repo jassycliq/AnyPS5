@@ -74,6 +74,8 @@ void writeCapture(const std::filesystem::path& directory, std::span<const std::b
 void writeRun(const std::filesystem::path& root) {
     std::vector<std::byte> snapshot(SceneLayout::Bytes);
     for (const auto& [address, words] : {std::pair(Commands, commandWords()), std::pair(CalledCommands, calledWords()), std::pair(ChainedCommands, chainedWords())}) std::memcpy(snapshot.data() + (address - Memory.base), words.data(), words.size() * sizeof(std::uint32_t));
+    Memory.Store(snapshot, Counters, CounterReady | 3u);
+    Memory.Store(snapshot, Counters + 8u, CounterReady | 7u);
     writeCapture(root / "capture", snapshot);
     std::filesystem::create_directories(root / "record");
     RecordWriter record(root / "record", Memory.base, snapshot);
@@ -143,7 +145,7 @@ void testResults(const std::filesystem::path& tool, const std::filesystem::path&
     Expect(lineOf(output, {"\"kind\":\"passes\""}), {"\"passes\":6,\"reading_through_pointers\":1"});
     Expect(lineOf(output, {"\"kind\":\"packets\""}), {"\"submissions\":1", "\"DMA_DATA\":1", "\"EVENT_WRITE\":2", "\"GET_LOD_STATS\":2", "\"INDIRECT_BUFFER\":2", "\"SET_PREDICATION\":1"});
     Expect(lineOf(output, {"\"kind\":\"level_report\""}), {at(LevelReport), "\"bytes\":2112,\"packets\":2,\"written_by\":null"});
-    Expect(lineOf(output, {"\"kind\":\"sample_count\""}), {at(Counters), "\"draws\":1,\"samples\":15,\"ready_blocks\":1,\"tested_by_the_card\":true"});
+    Expect(lineOf(output, {"\"kind\":\"sample_count\""}), {at(Counters), "\"draws\":1,\"samples\":15,\"ready_blocks\":1,\"captured_samples\":4,\"captured_ready_blocks\":1,\"tested_by_the_card\":true"});
     Expect(lineOf(output, {"\"kind\":\"sample_counts\""}), {"\"places\":2,\"pairs\":1,\"with_samples\":1,\"not_ready\":0,\"tested_by_the_card\":1"});
 
     const auto all = RunTool(tool, root, arguments + " --all");

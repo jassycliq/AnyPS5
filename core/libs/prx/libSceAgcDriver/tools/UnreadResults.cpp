@@ -163,12 +163,32 @@ HandOver handOverOf(const Output& output) {
     return output.piece.bytes <= SeldomPictureBytes ? HandOver::IfSeldomWritten : HandOver::StaysOnCard;
 }
 
+struct SampleCount {
+    std::uint64_t samples = 0;
+    std::uint32_t ready = 0;
+};
+
+SampleCount sampleCountAt(std::uint64_t begin, const AgcDriver::ReadMemory& read) {
+    SampleCount count;
+    const auto bytes = read(begin, static_cast<std::size_t>(AgcDriver::Pm4::SampleDumpBlocks * AgcDriver::Pm4::SampleDumpStride));
+    if (!bytes) return count;
+    std::array<std::uint64_t, 2 * AgcDriver::Pm4::SampleDumpBlocks> values{};
+    std::memcpy(values.data(), bytes->data(), sizeof(values));
+    for (std::size_t block = 0; block < AgcDriver::Pm4::SampleDumpBlocks; ++block) {
+        if ((values[2 * block] & values[2 * block + 1] & CounterReady) == 0) continue;
+        count.ready |= 1u << block;
+        count.samples += values[2 * block + 1] - values[2 * block];
+    }
+    return count;
+}
+
 struct PacketResults {
     std::uint64_t submissions = 0;
     std::map<std::string, std::uint64_t> counts;
     std::vector<MemoryPiece> copied;
     std::map<std::uint64_t, std::uint64_t> drawsBefore;
     std::map<std::uint64_t, std::uint64_t> drawsCounted;
+    std::map<std::uint64_t, SampleCount> capturedCounts;
     std::set<std::uint64_t> tested;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> levelReports;
 };
@@ -187,6 +207,7 @@ public:
                 if (const auto found = changes.find(call.values.at(0)); found != changes.end()) memory.Apply(found->second);
             } else if (call.kind == AgcDriver::FrameCallKind::Submit) walk(call);
         }
+        for (const auto& [begin, counted] : results.drawsCounted) results.capturedCounts.emplace(begin, sampleCountAt(begin, [this](std::uint64_t address, std::size_t bytes) { return memory.Read(address, bytes); }));
         return std::move(results);
     }
 
@@ -413,20 +434,11 @@ private:
         for (const auto& [begin, draws] : packets.drawsCounted) {
             const bool tested = packets.tested.contains(begin);
             testedPairs += tested ? 1u : 0u;
-            std::uint64_t samples = 0;
-            std::uint32_t ready = 0;
-            if (const auto bytes = read(begin, static_cast<std::size_t>(AgcDriver::Pm4::SampleDumpBlocks * AgcDriver::Pm4::SampleDumpStride))) {
-                std::array<std::uint64_t, 2 * AgcDriver::Pm4::SampleDumpBlocks> values{};
-                std::memcpy(values.data(), bytes->data(), sizeof(values));
-                for (std::size_t block = 0; block < AgcDriver::Pm4::SampleDumpBlocks; ++block) {
-                    if ((values[2 * block] & values[2 * block + 1] & CounterReady) == 0) continue;
-                    ready |= 1u << block;
-                    samples += values[2 * block + 1] - values[2 * block];
-                }
-            }
-            unready += ready == 0 ? 1u : 0u;
-            passed += samples != 0 ? 1u : 0u;
-            std::printf("{\"kind\":\"sample_count\",\"address\":%llu,\"draws\":%llu,\"samples\":%llu,\"ready_blocks\":%u,\"tested_by_the_card\":%s}\n", number(begin), number(draws), number(samples), ready, tested ? "true" : "false");
+            const auto count = sampleCountAt(begin, read);
+            const auto& captured = packets.capturedCounts.at(begin);
+            unready += count.ready == 0 ? 1u : 0u;
+            passed += count.samples != 0 ? 1u : 0u;
+            std::printf("{\"kind\":\"sample_count\",\"address\":%llu,\"draws\":%llu,\"samples\":%llu,\"ready_blocks\":%u,\"captured_samples\":%llu,\"captured_ready_blocks\":%u,\"tested_by_the_card\":%s}\n", number(begin), number(draws), number(count.samples), count.ready, number(captured.samples), captured.ready, tested ? "true" : "false");
         }
         if (!packets.drawsBefore.empty()) std::printf("{\"kind\":\"sample_counts\",\"places\":%zu,\"pairs\":%zu,\"with_samples\":%llu,\"not_ready\":%llu,\"tested_by_the_card\":%llu}\n", packets.drawsBefore.size(), packets.drawsCounted.size(), number(passed), number(unready), number(testedPairs));
     }

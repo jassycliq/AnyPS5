@@ -1,0 +1,97 @@
+#ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PASSRECORD_HPP
+#define CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PASSRECORD_HPP
+
+#include "CapturedMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace AgcDriver {
+
+struct RecordedPage {
+    std::uint64_t address = 0;
+    std::uint64_t before = 0;
+    std::uint64_t after = 0;
+};
+
+struct RecordedPass {
+    std::size_t index = 0;
+    std::string id;
+    std::string kind;
+    std::uint64_t frame = 0;
+    std::uint64_t work = 0;
+    std::uint64_t skipped = 0;
+    std::vector<std::string> programs;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> targets;
+    std::optional<std::uint64_t> contentBefore;
+    std::optional<std::uint64_t> contentAfter;
+    std::optional<std::uint64_t> contentDiffering;
+    std::vector<RecordedPage> pages;
+};
+
+class PassRecord {
+public:
+    static constexpr std::uint64_t Version = 1;
+
+    explicit PassRecord(const std::filesystem::path& directory);
+
+    const std::vector<RecordedPass>& Passes() const { return passes; }
+    const RecordedPass* Find(const std::string& id) const;
+    std::optional<std::uint64_t> DigestBefore(const RecordedPass& pass, std::uint64_t page) const;
+    std::optional<std::uint64_t> DigestAtStart(std::uint64_t page) const;
+    const std::string& StartDigest() const { return startDigest; }
+    const std::string& EndDigest() const { return endDigest; }
+    const std::string& PassSize() const { return passSize; }
+    const std::string& SteppedFrom() const { return steppedFrom; }
+
+private:
+    struct Change {
+        std::size_t pass;
+        std::uint64_t before;
+        std::uint64_t after;
+    };
+
+    void read(std::string_view line, std::span<const std::uint64_t> pageWords);
+
+    std::vector<RecordedPass> passes;
+    std::unordered_map<std::string, std::size_t> byId;
+    std::unordered_map<std::uint64_t, std::vector<Change>> histories;
+    std::string startDigest;
+    std::string endDigest;
+    std::string passSize;
+    std::string steppedFrom;
+};
+
+class RecordedMemory {
+public:
+    RecordedMemory(const FrameCaptureReader& capture, const std::filesystem::path& record);
+
+    std::uint64_t Held(std::uint64_t address, std::uint64_t bytes) const { return captured.Held(address, bytes); }
+    std::vector<std::byte> Read(std::uint64_t group, std::uint64_t address, std::size_t bytes);
+    void Overlay(std::uint64_t group, std::uint64_t address, std::span<std::byte> bytes);
+
+private:
+    static constexpr std::uint64_t RegionBytes = 16u * 1024u * 1024u;
+    static constexpr std::size_t CachedChunks = 16;
+
+    const std::vector<std::byte>& load(std::size_t index);
+
+    CapturedMemory captured;
+    FrameCaptureReader content;
+    std::unordered_map<std::uint64_t, std::vector<std::size_t>> regions;
+    std::map<std::size_t, std::pair<std::uint64_t, std::vector<std::byte>>> cached;
+    std::uint64_t uses = 0;
+};
+
+}
+
+#endif

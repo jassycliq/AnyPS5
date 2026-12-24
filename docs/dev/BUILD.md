@@ -563,6 +563,21 @@ The directory holds:
 
 Words that receive a GPU clock count as zero, and the `end` line lists them (`clocks`). The `end` line also counts the pages that changed outside every entry (`unattributed_pages`, 0 in a complete record) and gives a digest of all recorded memory. Because results are written back after every pass, a fault that needs them to stay on the GPU does not show. To look for one, compare that final digest with the one of `--pass-size replay`, which steps nothing and writes one entry for the whole replay.
 
+### Compare two pass records
+
+`agc_pass_compare <reference record> <tested record> [--capture <dir>] [--images <dir>] [--limit <n>]` compares two records of one capture, made with two builds, drivers or GPUs at the same `--pass-size`. It exits with 0 when every pass left the same memory, 1 when one did not and 2 on an error. Build it with `ninja -C build agc_pass_compare`; it needs no GPU.
+
+It prints one JSON line for each pass that introduces a difference, in the order of the reference record. A page is `introduced` when both records held the same bytes before the pass and other bytes after it; `unwritten` counts those that only the reference changed and `unexpected` those that only the tested record changed. Pages that differed before the pass are `inherited`. A pass also introduces a difference when it reads one, so start with the first line. The last line is a summary: the passes compared, how many were the same, introduced a difference or only inherited one, the passes only one record has, the entry at which the two orders first differ (`first_out_of_order`; the queues of a capture can take turns differently), and in `content` the passes to name in `--pass-content`.
+
+With `--capture` and records that hold the content of the pass, each line also says how far apart the results are:
+
+- `surfaces`: the color and depth targets that hold an introduced page, decoded with the pass's registers and compared texel by texel. A dispatch or a copy uses the targets of the nearest pass that bound the memory (`bound_by`). `steps` counts the differing texels by their largest channel difference in representable values: 1, up to 4, 16, 256 and 65536, and more. For a normalized or integer channel that is the difference of its codes, for a float channel the number of floats between the two. A NaN against a number counts in the last group and in `not_numbers`; two NaNs and zeros of either sign are equal. `most_difference` and `rms` are differences of the channel values, and `bounds` is the rectangle that holds the differing texels.
+- `metadata`: introduced pages in the DCC keys and HTILE of those targets.
+- `other_memory`: every other introduced page, compared as 32-bit words and read as `f32`, `f16` and `u8`, because the record does not know the type of a buffer.
+- `not_decoded`: bound targets that are not decoded (multisampled, 3D, in a mip tail, or in a format or tile mode the tool does not know), whose pages are in `other_memory`.
+
+`--images` writes each differing target to `<pass>-<target>-<address>.bmp`: the reference, the tested record and their difference side by side, with the brightness of a differing texel growing with the logarithm of its steps. Targets wider than 1280 texels are reduced; the difference then shows the largest of each block. Records with content and these images hold the title's memory, so keep them private.
+
 ## Pipeline statistics
 
 Set `APS5_PIPELINE_STATS=1` to capture and print driver statistics for each newly created graphics or compute pipeline. This requires `VK_KHR_pipeline_executable_properties` and `pipelineExecutableInfo`; an unsupported device fails with an error. Statistic names and units are driver-specific. Capturing statistics can increase pipeline compilation cost. The setting is disabled by default.

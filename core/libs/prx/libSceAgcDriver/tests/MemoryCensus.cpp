@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/tools/MemoryCensus.hpp"
 #include <cstdio>
@@ -135,6 +136,65 @@ void testCensus(const std::filesystem::path& root) {
     check(third.frame == 2 && !third.pages.at(Late).fresh && third.pages.at(Late).changedBytes == 1, "a later write to a late range is an ordinary write");
 }
 
+constexpr std::uint64_t Chained = 0x210000;
+constexpr std::uint64_t Called = 0x220000;
+constexpr std::uint64_t Tail = 0x230000;
+
+std::vector<std::uint32_t> jump(std::uint64_t target, std::size_t words, bool chain) {
+    return {0xc0023f00u, static_cast<std::uint32_t>(target), static_cast<std::uint32_t>(target >> 32u), static_cast<std::uint32_t>(words) | (chain ? 1u << 20u : 0u)};
+}
+
+std::vector<std::uint32_t> joined(const std::vector<std::vector<std::uint32_t>>& packets) {
+    std::vector<std::uint32_t> words;
+    for (const auto& packet : packets) words.insert(words.end(), packet.begin(), packet.end());
+    return words;
+}
+
+void testChainedFlips(const std::filesystem::path& root) {
+    constexpr auto Access = FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu;
+    const std::vector<std::uint32_t> nothing{0xc0001000u, 0u};
+    const std::vector<std::uint32_t> filler{0x80000000u};
+    const std::vector<std::uint32_t> flip{AgcDriver::FlipPacketHeader, 1u, 0u, 1u, 0u, 0u};
+    const auto rewind = [](bool released) { return std::vector<std::uint32_t>{0xc0005900u, released ? AgcDriver::Pm4::RewindValid : 0u}; };
+    const auto called = joined({nothing, filler, nothing});
+    const auto tail = joined({nothing, flip});
+    const auto parked = [&](bool released) { return joined({nothing, jump(Called, called.size(), false), rewind(released), jump(released ? Tail : 0, released ? tail.size() : 0, true)}); };
+    const auto first = joined({nothing, jump(Chained, parked(false).size(), true)});
+    const auto second = joined({jump(Tail, tail.size(), false), flip});
+
+    const auto path = root / "chained";
+    AgcDriver::FrameCaptureWriter writer(path);
+    writer.WriteRange(Commands, 0x40000, FrameRangeKind::Watched, 4, Access);
+    auto commands = bytesOf(first);
+    commands.resize(0x100, std::byte{0});
+    const auto following = bytesOf(second);
+    commands.insert(commands.end(), following.begin(), following.end());
+    writer.WriteSnapshot(Commands, commands);
+    writer.WriteSnapshot(Chained, bytesOf(parked(false)));
+    writer.WriteSnapshot(Called, bytesOf(called));
+    writer.WriteCall(call(FrameCallKind::FrameStart, 1, {5}));
+    writer.WriteCall(submit(2, 0, Commands, first.size()));
+    writer.WriteCall(submit(3, 0, Commands + 0x100, second.size()));
+    writer.WriteCall(call(FrameCallKind::Memory, 4, {1, 0}));
+    writer.WriteDelta(1, 0, Data, std::vector<std::byte>(16, std::byte{1}));
+    writer.WriteCall(call(FrameCallKind::Memory, 5, {2, 0}));
+    writer.WriteDelta(2, 0, Tail, bytesOf(tail));
+    writer.WriteDelta(2, 0, Chained, bytesOf(parked(true)));
+    writer.WriteCall(call(FrameCallKind::Memory, 6, {3, 0}));
+    writer.WriteDelta(3, 0, Data, std::vector<std::byte>(16, std::byte{2}));
+    writer.WriteDelta(3, 0, Chained, bytesOf(parked(false)));
+    writer.WriteCall(submit(7, 0, Commands, first.size()));
+    writer.WriteCall(call(FrameCallKind::End, 8));
+    writer.Finish("{\"magic\":\"aps5-frame-capture 1\"}\n");
+
+    const auto census = AgcDriverTools::TakeMemoryCensus(AgcDriver::FrameCaptureReader(path));
+    check(census.frames == 3, "expected three flips behind chained and called buffers, got " + std::to_string(census.frames));
+    check(census.submits.size() == 3 && census.submits[0].flip && census.submits[1].flip && !census.submits[2].flip, "a flip behind a chain was attributed to the wrong submit");
+    check(census.unfinishedSubmits == 1, "a submit that waits at a REWIND to the end of the capture is not counted as unfinished");
+    check(census.writes.size() == 3 && census.writes[0].frame == 0 && census.writes[1].frame == 0 && census.writes[2].frame == 3, "a frame does not end with the writes that released its flip");
+    check(census.submits[2].frame == 3, "the submit after the flips is not in the next frame");
+}
+
 }
 
 int main() {
@@ -142,6 +202,7 @@ int main() {
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
     testCensus(root);
+    testChainedFlips(root);
     std::filesystem::remove_all(root);
     std::printf("agc memory census: ok\n");
     return 0;

@@ -87,7 +87,8 @@ int run(const std::vector<std::filesystem::path>& arguments) {
         file.close();
         if (!file) throw std::runtime_error("memory census: cannot write " + output.string());
     }
-    std::fprintf(stderr, "{\"frames\":%llu,\"ranges\":%zu,\"submits\":%zu,\"write_groups\":%zu}\n", static_cast<unsigned long long>(census.frames), census.ranges.size(), census.submits.size(), census.writes.size());
+    std::fprintf(stderr, "{\"frames\":%llu,\"ranges\":%zu,\"submits\":%zu,\"unfinished_submits\":%llu,\"write_groups\":%zu}\n", static_cast<unsigned long long>(census.frames), census.ranges.size(), census.submits.size(),
+                 static_cast<unsigned long long>(census.unfinishedSubmits), census.writes.size());
     return 0;
 }
 

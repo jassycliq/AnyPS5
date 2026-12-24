@@ -97,7 +97,7 @@ private:
     void snapshot(Range& range);
     void seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     void updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes);
-    static void settleTrapped(Range& range);
+    void settleTrapped(Range& range);
     void readGuest(std::uint64_t address, std::span<std::byte> bytes);
     void writeReferenceFrames();
     bool abandonIfDiskLow();
@@ -139,6 +139,7 @@ private:
     std::atomic<std::uint64_t> unrecordedAccepts{0};
     std::function<void()> settlementWaitObserver;
     inline static std::function<bool()> startIdleWaitForTest;
+    std::uint64_t readTrapBytes = 0;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t allocationsGeneration = 0;

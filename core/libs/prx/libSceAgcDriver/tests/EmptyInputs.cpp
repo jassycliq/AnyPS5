@@ -8,7 +8,7 @@ using namespace AgcDriver;
 using namespace AgcDriver::RecordTests;
 
 constexpr SceneLayout Memory{0x300000000ull, 0x300000000ull, 0x300010000ull, 0x300040000ull, 0x300080000ull};
-constexpr std::uint32_t SumsBytes = 4096;
+constexpr std::uint32_t SumsBytes = 1024;
 
 float gradientAt(std::uint32_t x, std::uint32_t y) {
     return static_cast<float>(1u + x + y);
@@ -25,7 +25,10 @@ void writeRun(const std::filesystem::path& root) {
     record.Inputs("{\"set\":\"00000000000000aa\",\"stage\":\"compute\",\"buffers\":[" + BufferAt(Memory.lights, 256, 1) + "," + BufferAt(Memory.sums, SumsBytes, 1) + "],\"images\":[[" + shade + ",2]]}");
     record.Inputs("{\"set\":\"00000000000000bb\",\"stage\":\"pixel\",\"images\":[[" + shade + ",1],[0,0,0,0,0,0,0,0,1]]}");
     for (const auto& line : {WorkLine("0.0.10", "pixel", "00000000000000bb"), WorkLine("0.0.20", "compute", "00000000000000aa"), WorkLine("0.0.30", "pixel", "00000000000000bb"), WorkLine("0.1.10", "compute", "00000000000000aa"), WorkLine("0.1.20", "pixel", "00000000000000bb")}) record.Inputs(line);
-    record.Pass("0.0.10", "draw", ProgramFields("pixel", "00000000000000bb") + TargetFields(Memory.color), [](std::span<std::byte> memory) { StoreTarget(Memory, memory, gradientAt); });
+    record.Pass("0.0.10", "draw", ProgramFields("pixel", "00000000000000bb") + TargetFields(Memory.color), [](std::span<std::byte> memory) {
+        StoreTarget(Memory, memory, gradientAt);
+        Memory.Store(memory, Memory.sums + SumsBytes, 9.0f);
+    });
     record.Pass("0.0.20", "dispatch", ProgramFields("compute", "00000000000000aa"), [](std::span<std::byte> memory) { StoreImage(Memory, memory, [](auto, auto) { return 0.0f; }); });
     record.Pass("0.0.30", "draw", ProgramFields("pixel", "00000000000000bb") + TargetFields(Memory.color), [](std::span<std::byte>) {});
     record.Pass("0.0.40", "flip", "", [](std::span<std::byte>) {});

@@ -281,6 +281,7 @@ function(add_shader_recompiler target runtimeTarget)
             BdaAbi::RangesOrdered
             BdaAbi::WrittenBufferBytes
             BdaAbi::WrittenPageCount
+            BufferStoreRange
             BuildBarycentricGeometryShader
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
@@ -327,7 +328,18 @@ function(add_shader_recompiler target runtimeTarget)
             SamplerMinLod
             SetDiagnosticSink
             Recompile
+            RecompileCacheKey::BuildInterface
             RecompileCacheKey::ContextHash
+            RecompileCacheKey::HashCode
+            RecompileCacheKey::ParseCompute
+            RecompileCacheKey::ParseRequest
+            RecompileCacheKey::Build
+            RecompileCacheKey::LayoutVersion
+            SetTranslationObserver
+            TranslateForCache
+            VerifiedHits
+            AddressPreparations
+            HostSubgroupSizeOf
             RecompileCacheKey::SealFeatureDigest
             RecompileResult
             MetadataBytes
@@ -337,6 +349,9 @@ function(add_shader_recompiler target runtimeTarget)
             MatchesPreparedShader
             GetPreparedArtifact
             MaterializeShader
+            MaterializeRecordedSpecialization
+            ParseSpecializedCacheKey
+            RecordedBindingsOf
             RegistrationResult
             ResolveSource
             ResourceMaterializer::EvaluateNanoseconds
@@ -362,9 +377,24 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderStage
             HashSpirvWords
             ShaderDiskCache::DecodeResult
+            ShaderDiskCache::BuildKey
+            ShaderDiskCache::Contains
+            ShaderDiskCache::EntryName
+            ShaderDiskCache::Flush
+            ShaderDiskCache::RebuildsKey
+            ShaderDiskCache::VersionlessKey
+            ShaderDiskCache::PlanKeyOfVariantKey
+            ShaderDiskCache::ForeignPlanAddress
+            ShaderDiskCache::ReadForeignVariantInfo
+            ShaderDiskCache::ReadEntryFile
+            ShaderDiskCache::Totals
             ShaderDiskCache::Enabled
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
+            ShaderDiskCache::ForeignArtifactContent
+            ShaderDiskCache::ParseVariantKey
+            ShaderDiskCache::ReadForeignEntry
+            ShaderDiskCache::ReadableForeignFormat
             ShaderDiskCache::MappedBytes
             ShaderDiskCache::PipelineCacheFileName
             ShaderDiskCache::SeedMarker

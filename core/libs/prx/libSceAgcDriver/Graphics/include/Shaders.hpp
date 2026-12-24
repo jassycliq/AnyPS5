@@ -52,6 +52,7 @@ struct CompiledShader {
     const ShaderRecompiler::RecompileResult* program;
     std::uint32_t pushConstantOffset;
     const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews = nullptr;
+    std::uint64_t programAddress = 0;
 };
 
 inline std::uint32_t CapturedItemDwords(const ShaderRecompiler::MeshConfiguration& geometry, std::span<const CompiledShader> shaders) {

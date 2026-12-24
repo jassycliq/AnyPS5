@@ -122,6 +122,8 @@ bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t b
 std::uint64_t GuestArenaReplacements_nid_no_patch();
 bool GuestArenaReplacedSince_nid_no_patch(std::uint64_t replacements);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
+bool GuestArenaSharedWritesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+void GuestArenaSetSharedWriteNotice_nid_no_patch(void (*notice)(std::uintptr_t begin, std::uintptr_t end));
 #else
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver);
 void GuestArenaSetSharedBackingWriter_nid_no_patch(SharedBackingWriter writer);

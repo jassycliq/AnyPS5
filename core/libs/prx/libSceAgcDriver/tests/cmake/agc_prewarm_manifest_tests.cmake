@@ -1,0 +1,16 @@
+add_test_executable(agc_prewarm_manifest_tests EXCLUDE_FROM_ALL tests/ComputePrewarmManifest.cpp Graphics/src/ComputePrewarmManifest.cpp)
+target_include_directories(agc_prewarm_manifest_tests PRIVATE ${LIBS_INCLUDE_DIR} $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES> ${CMAKE_SOURCE_DIR}/core/shader/recompiler)
+target_include_directories(agc_prewarm_manifest_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(agc_prewarm_manifest_tests PRIVATE shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_prewarm_manifest_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_prewarm_manifest_tests)
+
+if(BUILD_TESTING)
+    set_target_properties(agc_prewarm_manifest_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_prewarm_manifest COMMAND agc_prewarm_manifest_tests)
+    set_tests_properties(agc_prewarm_manifest PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_prewarm_manifest PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

@@ -437,6 +437,7 @@ struct Context {
     VkSampleCountFlags sampleLocationGridSampleCounts = 0;
     std::array<VkExtent2D, 4> sampleLocationGridSizes{};
     bool shaderStencilExport = false;
+    bool postDepthCoverage = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
     CompileMemory* compileMemory = nullptr;
     VkDriverId driverId = VK_DRIVER_ID_MAX_ENUM;
@@ -529,9 +530,10 @@ struct Context {
         return CappedDeviceLocalHeaps(memory);
     }
 
-    HeapReport ReportedHeap(std::uint32_t heap) const {
+    HeapReport ReportedHeap(std::uint32_t heap, VkPhysicalDeviceMemoryBudgetPropertiesEXT* budgets = nullptr) const {
         if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return {};
         const auto reported = ReportedBudget();
+        if (budgets != nullptr) *budgets = reported;
         return {reported.heapBudget[heap], reported.heapUsage[heap]};
     }
 

@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -258,7 +259,7 @@ FrameRecorder* FrameRecorder::Active() {
 }
 
 FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames)
-    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), origin(std::chrono::steady_clock::now()) {
+    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), origin(std::chrono::steady_clock::now()), steady(FrameSteadyGate::Parse(std::getenv("APS5_FRAME_CAPTURE_STEADY"))) {
     const auto stallMilliseconds = readNumber(std::getenv("APS5_FRAME_CAPTURE_STALL_MS"), DefaultStallMilliseconds);
     if (stallMilliseconds == 0 || stallMilliseconds > MaximumStallMilliseconds) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_STALL_MS must be from 1 to 86400000");
     stall = std::chrono::milliseconds(stallMilliseconds);
@@ -406,7 +407,7 @@ void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Sh
     const RecorderLockScope held;
     std::unique_lock lock(mutex);
     if (accept && state == State::Waiting && beforeFirstSubmit && call.kind == FrameCallKind::Submit &&
-        boundaries == 0 && atBoundary == 0 && unrecordedAccepts.load(std::memory_order_acquire) == 0 &&
+        boundaries == 0 && atBoundary == 0 && !steady && unrecordedAccepts.load(std::memory_order_acquire) == 0 &&
         DriverDetail::Driver::Get().SerialProgress().first == 0 && (trigger.empty() || triggered())) {
         guarded([&] { start(); });
     }
@@ -544,7 +545,31 @@ void FrameRecorder::frameBoundaryLocked() {
         if (++recordedFrames >= frames) finish();
         return;
     }
-    if (state == State::Waiting && triggered()) start();
+    if (state != State::Waiting) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto frame = lastBoundaryAt == std::chrono::steady_clock::time_point{} ? now - origin : now - lastBoundaryAt;
+    lastBoundaryAt = now;
+    if (!triggered() || (steady && !steadyNow(now, frame))) return;
+    start();
+}
+
+bool FrameRecorder::steadyNow(std::chrono::steady_clock::time_point now, std::chrono::steady_clock::duration frame) {
+    const auto ms = [](auto duration) { return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()); };
+    if (!steadyArmed) {
+        steadyArmed = true;
+        steady->Reset();
+        steadyNoticeAt = now;
+        std::fprintf(stderr, "[frame-capture] armed at frame boundary %llu; starting after %llu frames in a row of %llu to %llu ms\n", static_cast<unsigned long long>(boundaries), static_cast<unsigned long long>(steady->Frames()), ms(steady->Minimum()), ms(steady->Maximum()));
+        return false;
+    }
+    const bool ready = steady->Observe(frame);
+    if (ready) {
+        std::fprintf(stderr, "[frame-capture] steady at frame boundary %llu: the last %llu frames took %llu to %llu ms each (last %llu ms)\n", static_cast<unsigned long long>(boundaries), static_cast<unsigned long long>(steady->Run()), ms(steady->Minimum()), ms(steady->Maximum()), ms(frame));
+    } else if (now - steadyNoticeAt >= std::chrono::seconds(60)) {
+        steadyNoticeAt = now;
+        std::fprintf(stderr, "[frame-capture] still waiting for steady frames at boundary %llu: last frame %llu ms, %llu of %llu in a row inside %llu to %llu ms\n", static_cast<unsigned long long>(boundaries), ms(frame), static_cast<unsigned long long>(steady->Run()), static_cast<unsigned long long>(steady->Frames()), ms(steady->Minimum()), ms(steady->Maximum()));
+    }
+    return ready;
 }
 
 void FrameRecorder::RewindTailFlips(std::uint64_t flips) {
@@ -1013,6 +1038,9 @@ void FrameRecorder::start() {
     GuestMemory::SetLeftWatchCompare(true);
     startedAt = std::chrono::steady_clock::now();
     const GuestClockHold clock;
+    const auto imports = Graphics::HostImportCounters();
+    importBudget = imports.budgetBytes;
+    importPinned = imports.liveBytes;
     releasesLeftToNextCall.store(0, std::memory_order_relaxed);
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -1122,6 +1150,8 @@ std::string FrameRecorder::header() const {
     text += ",\"start_boundary\":" + std::to_string(startBoundary) + ",\"frames\":" + std::to_string(recordedFrames);
     text += ",\"calls\":" + std::to_string(recordedCalls) + ",\"prologue_calls\":" + std::to_string(prologue.size());
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"read_trap_bytes\":" + std::to_string(readTrapBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
+    const auto budget = importBudget != 0 ? importBudget : Graphics::HostImportCounters().budgetBytes;
+    text += ",\"host_import_budget\":" + std::to_string(budget) + ",\"host_import_pinned\":" + std::to_string(importPinned);
     text += ",\"depth_planes\":" + std::to_string(depthPlanes) + ",\"depth_plane_bytes\":" + std::to_string(depthPlaneBytes) + ",\"depth_plane_group\":" + std::to_string(depthPlaneGroup) + ",\"depth_planes_left\":" + std::to_string(depthPlanesLeft);
     text += ",\"depth_planes_held\":[";
     for (std::size_t index = 0; index < depthPlanesHeld.size(); ++index) text += (index == 0 ? "[" : ",[") + std::to_string(depthPlanesHeld[index].first) + "," + std::to_string(depthPlanesHeld[index].second) + "]";

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/HostMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ShaderCacheDirectory.hpp"
@@ -75,20 +76,6 @@ bool switchedOn(const char* value) {
     return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
 }
 
-struct HostMemory {
-    std::uint64_t available = 0;
-    std::uint64_t installed = 0;
-};
-
-HostMemory hostMemory() {
-#ifdef _WIN32
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (GlobalMemoryStatusEx(&status)) return {status.ullAvailPhys, status.ullTotalPhys};
-#endif
-    return {};
-}
-
 std::optional<std::uint64_t> setting(const char* name, const char* text, unsigned shift, unsigned index) {
     if (text == nullptr || *text == '\0') return std::nullopt;
     const auto value = PipelineCache::ParseSetting(text, shift);
@@ -135,11 +122,20 @@ std::mutex& pathMutex(const std::filesystem::path& path) {
 
 }
 
-PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile) : context(context), properties(properties) {
+HostMemory HostMemoryNow() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) return {status.ullAvailPhys, status.ullTotalPhys, status.ullAvailPageFile};
+#endif
+    return {};
+}
+
+PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile, bool persistent) : context(context), properties(properties) {
     static_assert(sizeof(FileHeader) == 24);
     const bool skipLoad = switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_LOAD"));
     saving = !skipLoad && !switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_SAVE"));
-    const auto directory = ShaderRecompiler::ShaderCacheDirectory();
+    const auto directory = persistent ? ShaderRecompiler::ShaderCacheDirectory() : std::filesystem::path();
     if (!directory.empty()) {
         char version[17];
         std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
@@ -611,7 +607,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return;
         const auto affordable = [&](std::uint64_t held) {
             if (final || size < CheckedSaveBytes) return true;
-            const auto memory = hostMemory();
+            const auto memory = HostMemoryNow();
             const auto reserve = saveReserveBytes(memory);
             if (AffordsSave(memory.available, held, reserve, 0)) return true;
             if (AffordsSave(memory.available, held, reserve, putOffInARow)) {

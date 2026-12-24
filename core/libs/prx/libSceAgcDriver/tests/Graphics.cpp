@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/KeptPixelCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -52,6 +53,9 @@
 #include <limits>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <spirv/unified1/spirv.hpp>
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+#include <spirv-tools/libspirv.hpp>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -2148,6 +2152,49 @@ void UnclampedNormalizedColorTests() {
     queue.context[0x1e0] = blending;
     state = DecodeState(queue);
     Require(state.colors.at(0).partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && AgcDriver::Graphics::ExportTargetMerges(state).at(0).blend.snorm, "an unclamped SNORM target that blends was not routed to the pixel shader as signed");
+    auto keyed = target(0x1000000cu);
+    keyed.context[0x325] = 0x1234;
+    keyed.context[0x1e0] = blending;
+    state = DecodeState(keyed);
+    const auto keyedSurface = AgcDriver::Graphics::DecodeTextureResource(AgcDriver::Graphics::ExportTargetMerges(state).at(0).descriptor);
+    const auto keyedTarget = AgcDriver::Graphics::SurfaceForTarget(state.colors.at(0));
+    Require(state.colors.at(0).partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && state.colors.at(0).dccAddress == 0x123400u && keyedSurface.dccAddress == 0x123400u && keyedSurface.dccAlphaOnMsb == state.colors.at(0).dccAlphaOnMsb && keyedSurface.dccPipeAligned == state.colors.at(0).dccPipeAligned && keyedSurface.baseAddress == keyedTarget.baseAddress && keyedSurface.format == keyedTarget.format && keyedSurface.mipCount == 1u, "an unclamped blend into a DCC 8_8 UNORM target (CB_COLOR_INFO 0x1000000c) did not merge through a descriptor that carries the target's keys");
+    {
+        constexpr std::uint32_t mipSide = 128;
+        constexpr std::size_t mipBlockAlignment = 65536;
+        constexpr std::size_t mipKeysOffset = std::size_t{1} << 19u;
+        std::vector<std::byte> mipBlock(mipBlockAlignment + 2 * mipKeysOffset);
+        const auto mipAddress = (reinterpret_cast<std::uintptr_t>(mipBlock.data()) + mipBlockAlignment - 1) / mipBlockAlignment * mipBlockAlignment;
+        const auto mipKeys = mipAddress + mipKeysOffset;
+        auto chain = target(0x1000000cu);
+        chain.context[0x318] = static_cast<std::uint32_t>(mipAddress >> 8u);
+        chain.context[0x390] = static_cast<std::uint32_t>(mipAddress >> 40u);
+        chain.context[0x325] = static_cast<std::uint32_t>(mipKeys >> 8u);
+        chain.context[0x3a8] = static_cast<std::uint32_t>(mipKeys >> 40u);
+        chain.context[0x3b0] = (3u << 28u) | ((mipSide - 1u) << 14u) | (mipSide - 1u);
+        chain.context[0x3b8] |= (static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::RenderTarget) << 14u) | (1u << 30u);
+        chain.context[0x31b] = 1u << 26u;
+        chain.context[0x1e0] = blending;
+        state = DecodeState(chain);
+        const auto& viewed = state.colors.at(0);
+        const auto mipSurface = AgcDriver::Graphics::DecodeTextureResource(AgcDriver::Graphics::ExportTargetMerges(state).at(0).descriptor);
+        Require(viewed.partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && viewed.mip == 1u && viewed.mipCount == 4u && viewed.chainDccAddress == mipKeys && mipSurface.dccAddress == mipKeys && mipSurface.baseAddress == mipAddress && mipSurface.mipCount == 4u && mipSurface.baseLevel == 1u && mipSurface.lastLevel == 1u && mipSurface.dccPipeAligned, "an unclamped blend into mip 1 of a mipmapped DCC 8_8 UNORM target did not merge through a descriptor of that mip that carries the chain's keys");
+        for (const std::uint32_t slice : {0u, 1u}) {
+            auto layered = target(0x1000000cu);
+            layered.context[0x318] = static_cast<std::uint32_t>(mipAddress >> 8u);
+            layered.context[0x390] = static_cast<std::uint32_t>(mipAddress >> 40u);
+            layered.context[0x325] = static_cast<std::uint32_t>(mipKeys >> 8u);
+            layered.context[0x3a8] = static_cast<std::uint32_t>(mipKeys >> 40u);
+            layered.context[0x3b0] = ((mipSide - 1u) << 14u) | (mipSide - 1u);
+            layered.context[0x3b8] |= (static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::RenderTarget) << 14u) | (1u << 30u) | 3u;
+            layered.context[0x31b] = slice | (slice << 13u);
+            layered.context[0x1e0] = blending;
+            const auto arrayState = DecodeState(layered);
+            const auto& layer = arrayState.colors.at(0);
+            Require(layer.partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && layer.arrayLastSlice == 3u && layer.arraySlice == slice && layer.dccAddress >= mipKeys, "an unclamped blend into slice " + std::to_string(slice) + " of a four-slice DCC 8_8 UNORM array did not decode with its keys");
+            expectFailure([&] { static_cast<void>(AgcDriver::Graphics::ExportTargetMerges(arrayState)); }, "a merge into a 2D array color target with DCC keys is not implemented");
+        }
+    }
     auto unsignedMasked = target(0x0000000cu);
     unsignedMasked.context[0x1e0] = blending;
     unsignedMasked.context[0x8e] = 0x1u;
@@ -4332,6 +4379,34 @@ void metadataPassTests() {
             Require(AgcDriver::Graphics::FillDccClear(tenBitPass->targets[0].format, clear.keys, tenBitPass->targets[0].dccAlphaOnMsb, std::as_writable_bytes(std::span(copied))) && std::ranges::all_of(copied, [&](std::uint32_t word) { return word == clear.texel; }), "a copied " + name + " target under " + clear.code + " keys was not filled with its 10/10/10/2 texel");
         }
     }
+    for (const std::uint32_t swap : {0u, 1u, 2u, 3u}) {
+        auto nibbles = queue;
+        nibbles.context[0x31c] = (nibbles.context[0x31c] & ~0x187cu) | (19u << 2u) | (swap << 11u);
+        nibbles.context[0x323] = 0x7c3a;
+        const auto nibblePass = DecodeColorMetadataPass(nibbles);
+        const bool alphaOnMsb = swap < 2u;
+        Require(nibblePass.has_value() && nibblePass->targets.size() == 1 && nibblePass->targets[0].format == VK_FORMAT_R16_UINT && nibblePass->targets[0].packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && nibblePass->targets[0].dccAddress == keysAddress && nibblePass->targets[0].dccAlphaOnMsb == alphaOnMsb, "the metadata pass target of a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " changed");
+        const auto nibbleBytes = static_cast<std::size_t>(nibblePass->targets[0].bytes);
+        Require(nibbleBytes != 0 && nibbleBytes <= colorMemory.size() && nibbleBytes % 256u == 0 && nibbleBytes / 256u <= dccKeys.size(), "the 4_4_4_4 unorm metadata pass target does not fit the test surface");
+        const auto alphaWord = static_cast<std::uint16_t>(alphaOnMsb ? 0xf000u : 0x000fu);
+        struct NibbleClear {
+            std::uint8_t key;
+            std::uint16_t word;
+            const char* code;
+        };
+        for (const auto& clear : {NibbleClear{0x00, 0x0000u, "0000"}, NibbleClear{0x40, alphaWord, "0001"}, NibbleClear{0x80, static_cast<std::uint16_t>(~alphaWord), "1110"}, NibbleClear{0xc0, 0xffffu, "1111"}, NibbleClear{0x20, 0x7c3au, "register"}, NibbleClear{0xff, 0x5a5au, "uncompressed"}}) {
+            std::memset(colorMemory.data(), 0x5a, colorMemory.size());
+            dccKeys.fill(clear.key);
+            AgcDriver::Graphics::RunColorMetadataPass(context, *nibblePass);
+            bool filled = true;
+            for (std::size_t offset = 0; offset < nibbleBytes; offset += 2) {
+                std::uint16_t word = 0;
+                std::memcpy(&word, colorMemory.data() + offset, 2);
+                filled = filled && word == clear.word;
+            }
+            Require(filled && std::all_of(dccKeys.begin(), dccKeys.begin() + static_cast<std::ptrdiff_t>(nibbleBytes / 256u), [](std::uint8_t key) { return key == 0xff; }), std::string("a ") + clear.code + " fast clear of a 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " was not eliminated into its four nibbles");
+        }
+    }
 
     constexpr std::uint32_t tiledSide = 128;
     constexpr std::size_t tiledBytes = tiledSide * tiledSide * 4;
@@ -6362,6 +6437,539 @@ void quadPixelMaskTests() {
     patched.spirv = declared;
     Require(AgcDriver::Graphics::DeclaresEarlyFragmentTests(patched), "the patched module does not declare early fragment tests");
     expectFailure([&] { static_cast<void>(AgcDriver::Graphics::WithEarlyFragmentTests(std::span(module).first(5))); }, "fragment SPIR-V has no entry point");
+}
+
+[[maybe_unused]] std::size_t keptModulesValidated = 0;
+
+struct KeptModuleShape {
+    std::uint32_t version = 0x00010300u;
+    bool demote = false;
+    bool earlyTests = false;
+    bool maskInput = false;
+    bool maskOutput = false;
+    bool kill = false;
+    bool phi = false;
+    bool interlock = false;
+    bool fragCoord = false;
+    bool helper = false;
+    bool sampleId = false;
+    bool depthOutput = false;
+    bool killOnly = false;
+};
+
+std::vector<std::uint32_t> keptModule(const KeptModuleShape& shape) {
+    std::vector<std::uint32_t> words{spv::MagicNumber, shape.version, 0u, 48u, 0u};
+    const auto op = [&](spv::Op code, std::vector<std::uint32_t> operands) {
+        words.push_back(((static_cast<std::uint32_t>(operands.size()) + 1u) << 16u) | static_cast<std::uint32_t>(code));
+        words.insert(words.end(), operands.begin(), operands.end());
+    };
+    const auto text = [&](spv::Op code, std::vector<std::uint32_t> before, std::string_view value, const std::vector<std::uint32_t>& after) {
+        std::vector<std::uint32_t> packed(value.size() / 4u + 1u, 0u);
+        std::memcpy(packed.data(), value.data(), value.size());
+        before.insert(before.end(), packed.begin(), packed.end());
+        before.insert(before.end(), after.begin(), after.end());
+        op(code, before);
+    };
+    op(spv::OpCapability, {spv::CapabilityShader});
+    if (shape.demote) op(spv::OpCapability, {spv::CapabilityDemoteToHelperInvocation});
+    if (shape.interlock) op(spv::OpCapability, {spv::CapabilityFragmentShaderPixelInterlockEXT});
+    if (shape.sampleId) op(spv::OpCapability, {spv::CapabilitySampleRateShading});
+    if (shape.demote && shape.version < 0x00010600u) text(spv::OpExtension, {}, "SPV_EXT_demote_to_helper_invocation", {});
+    if (shape.interlock) text(spv::OpExtension, {}, "SPV_EXT_fragment_shader_interlock", {});
+    op(spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
+    std::vector<std::uint32_t> interface;
+    if (shape.maskInput) interface.push_back(10u);
+    if (shape.maskOutput) interface.push_back(12u);
+    if (shape.fragCoord) interface.push_back(16u);
+    if (shape.helper) interface.push_back(18u);
+    if (shape.sampleId) interface.push_back(20u);
+    if (shape.depthOutput) interface.push_back(33u);
+    text(spv::OpEntryPoint, {spv::ExecutionModelFragment, 1u}, "main", interface);
+    op(spv::OpExecutionMode, {1u, spv::ExecutionModeOriginUpperLeft});
+    if (shape.earlyTests) op(spv::OpExecutionMode, {1u, spv::ExecutionModeEarlyFragmentTests});
+    if (shape.interlock) op(spv::OpExecutionMode, {1u, spv::ExecutionModePixelInterlockOrderedEXT});
+    if (shape.depthOutput) op(spv::OpExecutionMode, {1u, spv::ExecutionModeDepthReplacing});
+    if (shape.maskInput) {
+        op(spv::OpDecorate, {10u, spv::DecorationBuiltIn, spv::BuiltInSampleMask});
+        op(spv::OpDecorate, {10u, spv::DecorationFlat});
+    }
+    if (shape.maskOutput) op(spv::OpDecorate, {12u, spv::DecorationBuiltIn, spv::BuiltInSampleMask});
+    if (shape.fragCoord) op(spv::OpDecorate, {16u, spv::DecorationBuiltIn, spv::BuiltInFragCoord});
+    if (shape.helper) op(spv::OpDecorate, {18u, spv::DecorationBuiltIn, spv::BuiltInHelperInvocation});
+    if (shape.sampleId) {
+        op(spv::OpDecorate, {20u, spv::DecorationBuiltIn, spv::BuiltInSampleId});
+        op(spv::OpDecorate, {20u, spv::DecorationFlat});
+    }
+    if (shape.depthOutput) op(spv::OpDecorate, {33u, spv::DecorationBuiltIn, spv::BuiltInFragDepth});
+    op(spv::OpTypeVoid, {2u});
+    op(spv::OpTypeFunction, {3u, 2u});
+    op(spv::OpTypeBool, {4u});
+    op(spv::OpConstantTrue, {4u, 5u});
+    op(spv::OpTypeInt, {6u, 32u, 0u});
+    op(spv::OpConstant, {6u, 7u, 1u});
+    op(spv::OpConstant, {6u, 25u, 0u});
+    op(spv::OpTypeArray, {8u, 6u, 7u});
+    op(spv::OpTypePointer, {9u, spv::StorageClassInput, 8u});
+    op(spv::OpTypePointer, {11u, spv::StorageClassOutput, 8u});
+    op(spv::OpTypeFloat, {13u, 32u});
+    op(spv::OpConstant, {13u, 37u, 0x3f000000u});
+    op(spv::OpTypeVector, {14u, 13u, 4u});
+    op(spv::OpTypePointer, {15u, spv::StorageClassInput, 14u});
+    op(spv::OpTypePointer, {17u, spv::StorageClassInput, 4u});
+    op(spv::OpTypePointer, {19u, spv::StorageClassInput, 6u});
+    op(spv::OpTypePointer, {29u, spv::StorageClassOutput, 6u});
+    op(spv::OpTypePointer, {32u, spv::StorageClassOutput, 13u});
+    if (shape.maskInput) op(spv::OpVariable, {9u, 10u, spv::StorageClassInput});
+    if (shape.maskOutput) op(spv::OpVariable, {11u, 12u, spv::StorageClassOutput});
+    if (shape.fragCoord) op(spv::OpVariable, {15u, 16u, spv::StorageClassInput});
+    if (shape.helper) op(spv::OpVariable, {17u, 18u, spv::StorageClassInput});
+    if (shape.sampleId) op(spv::OpVariable, {19u, 20u, spv::StorageClassInput});
+    if (shape.depthOutput) op(spv::OpVariable, {32u, 33u, spv::StorageClassOutput});
+    op(spv::OpFunction, {2u, 1u, spv::FunctionControlMaskNone, 3u});
+    op(spv::OpLabel, {21u});
+    if (shape.interlock) op(spv::OpBeginInvocationInterlockEXT, {});
+    if (shape.maskInput) {
+        op(spv::OpAccessChain, {19u, 26u, 10u, 25u});
+        op(spv::OpLoad, {6u, 27u, 26u});
+    }
+    if (shape.fragCoord) op(spv::OpLoad, {14u, 34u, 16u});
+    if (shape.helper) op(spv::OpLoad, {4u, 35u, 18u});
+    if (shape.sampleId) op(spv::OpLoad, {6u, 36u, 20u});
+    if (shape.depthOutput) op(spv::OpStore, {33u, 37u});
+    if (shape.phi) {
+        op(spv::OpSelectionMerge, {23u, spv::SelectionControlMaskNone});
+        op(spv::OpBranchConditional, {5u, 22u, 23u});
+        op(spv::OpLabel, {22u});
+        op(spv::OpBranch, {23u});
+        op(spv::OpLabel, {23u});
+        op(spv::OpPhi, {6u, 24u, 7u, 21u, 25u, 22u});
+    }
+    if (shape.maskOutput) {
+        op(spv::OpAccessChain, {29u, 28u, 12u, 25u});
+        op(spv::OpStore, {28u, 7u});
+    }
+    if (shape.interlock) op(spv::OpEndInvocationInterlockEXT, {});
+    if (shape.kill) {
+        op(spv::OpSelectionMerge, {31u, spv::SelectionControlMaskNone});
+        op(spv::OpBranchConditional, {5u, 30u, 31u});
+        op(spv::OpLabel, {30u});
+        op(spv::OpKill, {});
+        op(spv::OpLabel, {31u});
+    }
+    op(shape.killOnly ? spv::OpKill : spv::OpReturn, {});
+    op(spv::OpFunctionEnd, {});
+    return words;
+}
+
+void requireValidKeptModule(const std::vector<std::uint32_t>& words, const AgcDriver::Graphics::KeptPixelPatch& patch, const std::string& what) {
+    const auto problem = AgcDriver::Graphics::KeptPixelModuleProblem(words, patch);
+    Require(problem.empty(), what + ": " + problem);
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    std::string diagnostics;
+    spvtools::SpirvTools validator(words[1] >= 0x00010400u ? SPV_ENV_VULKAN_1_1_SPIRV_1_4 : SPV_ENV_VULKAN_1_1);
+    validator.SetMessageConsumer([&](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+        if (message != nullptr) diagnostics += std::string(message) + '\n';
+    });
+    Require(validator.Validate(words.data(), words.size()), what + " is invalid SPIR-V:\n" + diagnostics);
+    ++keptModulesValidated;
+#endif
+}
+
+void requireMalformedKeptModule(const std::vector<std::uint32_t>& words, const AgcDriver::Graphics::KeptPixelPatch& patch, std::string_view reason, const std::string& what) {
+    const auto problem = AgcDriver::Graphics::KeptPixelModuleProblem(words, patch);
+    Require(problem.find(reason) != std::string::npos, what + " was not reported as '" + std::string(reason) + "' (" + (problem.empty() ? std::string("no problem") : problem) + ")");
+}
+
+std::vector<std::size_t> keptInstructions(const std::vector<std::uint32_t>& words, spv::Op op) {
+    std::vector<std::size_t> found;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0u; at += words[at] >> 16u) {
+        if (static_cast<spv::Op>(words[at] & 0xffffu) == op) found.push_back(at);
+    }
+    return found;
+}
+
+std::vector<std::uint32_t> withoutInstruction(std::vector<std::uint32_t> words, std::size_t at) {
+    const auto count = words[at] >> 16u;
+    words.erase(words.begin() + static_cast<std::ptrdiff_t>(at), words.begin() + static_cast<std::ptrdiff_t>(at + count));
+    return words;
+}
+
+bool keptDeclaresCapability(const std::vector<std::uint32_t>& words, spv::Capability capability) {
+    return std::ranges::any_of(keptInstructions(words, spv::OpCapability), [&](std::size_t at) { return words[at + 1] == static_cast<std::uint32_t>(capability); });
+}
+
+bool keptDeclaresExtension(const std::vector<std::uint32_t>& words, std::string_view name) {
+    return std::ranges::any_of(keptInstructions(words, spv::OpExtension), [&](std::size_t at) { return std::string_view(reinterpret_cast<const char*>(&words[at + 1])).substr(0, name.size()) == name && reinterpret_cast<const char*>(&words[at + 1])[name.size()] == '\0'; });
+}
+
+std::size_t keptBuiltinDecorations(const std::vector<std::uint32_t>& words, spv::BuiltIn builtin) {
+    return static_cast<std::size_t>(std::ranges::count_if(keptInstructions(words, spv::OpDecorate), [&](std::size_t at) { return (words[at] >> 16u) >= 4u && words[at + 2] == spv::DecorationBuiltIn && words[at + 3] == static_cast<std::uint32_t>(builtin); }));
+}
+
+std::vector<std::uint32_t> withPointerAfterItsVariable(const std::vector<std::uint32_t>& words) {
+    const auto functions = keptInstructions(words, spv::OpFunction);
+    for (const auto variable : keptInstructions(words, spv::OpVariable)) {
+        if (functions.empty() || variable > functions.front()) break;
+        for (const auto pointer : keptInstructions(words, spv::OpTypePointer)) {
+            if (words[pointer + 1] != words[variable + 1] || pointer > variable) continue;
+            const auto pointerCount = words[pointer] >> 16u;
+            const auto variableCount = words[variable] >> 16u;
+            std::vector<std::uint32_t> moved(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(pointer));
+            moved.insert(moved.end(), words.begin() + static_cast<std::ptrdiff_t>(pointer + pointerCount), words.begin() + static_cast<std::ptrdiff_t>(variable + variableCount));
+            moved.insert(moved.end(), words.begin() + static_cast<std::ptrdiff_t>(pointer), words.begin() + static_cast<std::ptrdiff_t>(pointer + pointerCount));
+            moved.insert(moved.end(), words.begin() + static_cast<std::ptrdiff_t>(variable + variableCount), words.end());
+            return moved;
+        }
+    }
+    return {};
+}
+
+alignas(256) std::array<std::uint32_t, 4096> keptStores{};
+
+ShaderRecompiler::RecompileResult keptRecompiled(std::span<const std::uint32_t> code, std::uint32_t version, bool demote, std::uint8_t quadPixelMask, std::uint32_t shaderControl) {
+    auto queue = makeState();
+    queue.context[0x1b3] = 0x300u;
+    queue.context[0x1b4] = 0x300u;
+    queue.context[0x1b6] = 0u;
+    queue.context[0x1c5] = 9u;
+    queue.context[0x203] = shaderControl;
+    auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(queue.context, IdentityExports);
+    pixel.quadPixelMask = quadPixelMask;
+    const auto address = reinterpret_cast<std::uintptr_t>(keptStores.data());
+    std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(keptStores)), 0x31016facu};
+    static const std::array<std::uint32_t, 2> withDemote{spv::CapabilityShader, spv::CapabilityDemoteToHelperInvocation};
+    static const std::array<std::uint32_t, 1> plain{spv::CapabilityShader};
+    static const std::array<std::string_view, 1> demoteExtension{"SPV_EXT_demote_to_helper_invocation"};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderRecompiler::ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}};
+    request.context.waveSize = 64;
+    request.context.userData = userData;
+    request.context.pixel = pixel;
+    request.target.vulkanVersion = 0x00401000u;
+    request.target.spirvVersion = version;
+    request.target.subgroupSize = 64;
+    if (demote) {
+        request.target.supportedCapabilities = withDemote;
+        request.target.supportedExtensions = demoteExtension;
+    } else {
+        request.target.supportedCapabilities = plain;
+    }
+    request.layout.pushConstantSizeBytes = 128;
+    request.useCache = false;
+    return ShaderRecompiler::Recompile(request);
+}
+
+void keptPixelPatchTests() {
+    using namespace AgcDriver::Graphics;
+    alignas(256) static constexpr std::array<std::uint32_t, 12> storingPixel{
+        0x7e040f00u, 0x7e060f01u, 0x34060686u, 0x4a040702u, 0x34040482u, 0x7e080281u, 0xe0705000u, 0x80000402u,
+        0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u,
+    };
+    alignas(256) static constexpr std::array<std::uint32_t, 9> killingPixel{
+        0x7e040f00u, 0x7e060f01u, 0x3a040702u, 0x36040481u, 0x7da40480u, 0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u,
+    };
+    const auto entry = [](std::uint8_t kept, bool coverage, bool perSample, bool subgroupSum) {
+        KeptPixelPatch patch;
+        patch.point = KeptPixelPoint::Entry;
+        patch.keptPixels = kept;
+        patch.coverage = coverage;
+        patch.perSample = perSample;
+        patch.subgroupSum = subgroupSum;
+        return patch;
+    };
+    std::size_t patched = 0;
+    for (const auto version : {0x00010300u, 0x00010400u}) {
+        for (const bool demote : {false, true}) {
+            const auto masked = keptRecompiled(storingPixel, version, demote, 0x9u, 0x10u);
+            const auto& words = masked.spirv.Words();
+            const auto facts = ScanKeptPixelModule(words);
+            Require(facts.problem.empty() && facts.version == version && facts.demote == demote && facts.kills, "the quad-masked storing program did not scan as a killing fragment module: " + facts.problem);
+            const auto killing = keptRecompiled(killingPixel, version, false, 0xfu, 0x40u);
+            Require(ScanKeptPixelModule(killing.spirv.Words()).kills, "a program that clears its valid mask did not scan as killing");
+            for (const bool coverage : {false, true}) {
+                for (const bool perSample : {false, true}) {
+                    if (perSample && !coverage) continue;
+                    for (const bool subgroupSum : {false, true}) {
+                        const auto what = "the counter at the entry of the quad-masked storing program at SPIR-V " + std::to_string(version >> 16u) + "." + std::to_string((version >> 8u) & 0xffu) + (demote ? " with demote" : "") + (coverage ? ", post-depth coverage" : "") + (perSample ? " per sample" : "") + (subgroupSum ? ", subgroup sums" : "");
+                        const auto patch = entry(0x9u, coverage, perSample, subgroupSum);
+                        const auto counted = WithKeptPixelCounter(words, patch);
+                        requireValidKeptModule(counted, patch, what);
+                        Require(counted[3] > words[3], what + " did not raise the id bound");
+                        Require(keptInstructions(counted, spv::OpIsHelperInvocationEXT).size() == (demote ? 1u : 0u), what + " did not test helpers with OpIsHelperInvocationEXT exactly when the module demotes");
+                        Require(keptInstructions(counted, spv::OpGroupNonUniformIAdd).size() == (subgroupSum ? 1u : 0u) && keptInstructions(counted, spv::OpAtomicIAdd).size() == 2u, what + " did not add its count with one subgroup sum and a carried atomic");
+                        auto exit = patch;
+                        exit.point = KeptPixelPoint::Exit;
+                        exit.keptPixels = 0xfu;
+                        const auto exited = WithKeptPixelCounter(killing.spirv.Words(), exit);
+                        const auto exitWhat = "the counter at the returns of a killing program" + what.substr(what.find(" at SPIR-V"));
+                        requireValidKeptModule(exited, exit, exitWhat);
+                        Require(!keptInstructions(exited, spv::OpIsHelperInvocationEXT).empty() && keptDeclaresCapability(exited, spv::CapabilityDemoteToHelperInvocation) && keptDeclaresExtension(exited, "SPV_EXT_demote_to_helper_invocation") && keptBuiltinDecorations(exited, spv::BuiltInHelperInvocation) == keptBuiltinDecorations(std::vector<std::uint32_t>(killing.spirv.Words().begin(), killing.spirv.Words().end()), spv::BuiltInHelperInvocation), exitWhat + " did not ask OpIsHelperInvocationEXT, with its capability and extension, whether an invocation is live (Vulkan lets OpKill demote it)");
+                        patched += 2;
+                    }
+                }
+            }
+        }
+    }
+    for (const bool phi : {false, true}) {
+        for (const bool interlock : {false, true}) {
+            for (const bool builtins : {false, true}) {
+                for (const auto version : {0x00010300u, 0x00010400u}) {
+                    KeptModuleShape shape;
+                    shape.version = version;
+                    shape.phi = phi;
+                    shape.interlock = interlock;
+                    shape.fragCoord = builtins;
+                    shape.helper = builtins;
+                    shape.sampleId = builtins;
+                    const auto what = std::string("a hand-made module") + (phi ? " with a phi of the entry block" : "") + (interlock ? " with an interlock" : "") + (builtins ? " that declares the built-ins the counter reads" : " without the built-ins the counter reads") + " at SPIR-V 1." + std::to_string((version >> 8u) & 0xffu);
+                    const auto words = keptModule(shape);
+                    const auto patch = entry(0x6u, true, true, true);
+                    const auto counted = WithKeptPixelCounter(words, patch);
+                    requireValidKeptModule(counted, patch, what);
+                    if (phi) {
+                        const auto phis = keptInstructions(counted, spv::OpPhi);
+                        Require(phis.size() == 1u && counted[phis[0] + 4u] != 21u, what + ": the phi still names the split entry block");
+                        auto stale = counted;
+                        stale[phis[0] + 4u] = 21u;
+                        requireMalformedKeptModule(stale, patch, "phi still names the split entry block", what + " with its phi parent left on the entry block");
+                    }
+                    if (interlock) {
+                        const auto begin = keptInstructions(counted, spv::OpBeginInvocationInterlockEXT);
+                        Require(begin.size() == 1u, what + " lost its interlock");
+                        auto moved = withoutInstruction(counted, begin[0]);
+                        const auto entryLabel = keptInstructions(moved, spv::OpLabel);
+                        Require(!entryLabel.empty(), what + " has no label");
+                        moved.insert(moved.begin() + static_cast<std::ptrdiff_t>(entryLabel[0] + 2u), (1u << 16u) | static_cast<std::uint32_t>(spv::OpBeginInvocationInterlockEXT));
+                        requireMalformedKeptModule(moved, patch, "interlock begins inside", what + " with the interlock begun before the count's merge");
+                    }
+                    if (builtins) {
+                        Require(keptInstructions(counted, spv::OpVariable).size() == keptInstructions(words, spv::OpVariable).size() + 2u, what + " declared built-ins the module had again (only the cell and the sample mask are new)");
+                    }
+                    patched += 1;
+                }
+            }
+        }
+    }
+    {
+        KeptModuleShape shape;
+        shape.version = 0x00010400u;
+        shape.demote = true;
+        const auto patch = entry(0x1u, true, false, true);
+        const auto counted = WithKeptPixelCounter(keptModule(shape), patch);
+        requireValidKeptModule(counted, patch, "a demoting hand-made module at SPIR-V 1.4");
+        const auto modes = keptInstructions(counted, spv::OpExecutionMode);
+        for (const auto at : modes) {
+            if (counted[at + 2] != spv::ExecutionModePostDepthCoverage) continue;
+            requireMalformedKeptModule(withoutInstruction(counted, at), patch, "PostDepthCoverage", "a counted module without PostDepthCoverage");
+        }
+        for (const auto at : keptInstructions(counted, spv::OpCapability)) {
+            if (counted[at + 1] == spv::CapabilityDemoteToHelperInvocation) requireMalformedKeptModule(withoutInstruction(counted, at), patch, "OpIsHelperInvocationEXT lacks", "a counted module that queries helpers without the demote capability");
+            if (counted[at + 1] == spv::CapabilityGroupNonUniformArithmetic) requireMalformedKeptModule(withoutInstruction(counted, at), patch, "GroupNonUniformArithmetic", "a counted module that sums a subgroup without the arithmetic capability");
+        }
+        auto stale = counted;
+        stale[3] = keptModule(shape)[3];
+        requireMalformedKeptModule(stale, patch, "outside the bound", "a counted module with the original id bound");
+        auto twice = counted;
+        const auto function = keptInstructions(twice, spv::OpFunction).front();
+        twice.insert(twice.begin() + static_cast<std::ptrdiff_t>(function), {(4u << 16u) | static_cast<std::uint32_t>(spv::OpTypeInt), twice[3], 32u, 0u});
+        ++twice[3];
+        requireMalformedKeptModule(twice, patch, "declared twice", "a counted module with a second 32-bit unsigned integer type");
+        const auto entryPoint = keptInstructions(counted, spv::OpEntryPoint).front();
+        auto unlisted = counted;
+        const auto count = unlisted[entryPoint] >> 16u;
+        unlisted.erase(unlisted.begin() + static_cast<std::ptrdiff_t>(entryPoint + count - 1u));
+        unlisted[entryPoint] = ((count - 1u) << 16u) | static_cast<std::uint32_t>(spv::OpEntryPoint);
+        requireMalformedKeptModule(unlisted, patch, "missing from the entry point's interface", "a counted module whose entry point lost its last interface variable");
+        const auto early = WithEarlyFragmentTests(counted);
+        requireMalformedKeptModule(early, patch, "EarlyFragmentTests 2 times", "a counted module with early tests declared twice");
+        const auto reordered = withPointerAfterItsVariable(counted);
+        Require(!reordered.empty(), "the counted module has no variable after its pointer type");
+        requireMalformedKeptModule(reordered, patch, "before it is defined", "a counted module whose variable comes before its pointer type");
+    }
+    {
+        const auto listed = keptModule({.sampleId = true});
+        Require(ScanKeptPixelModule(listed).shadesPerSample, "a module whose entry point lists its sample index does not scan as shading per sample");
+        auto unlisted = listed;
+        for (const auto at : keptInstructions(unlisted, spv::OpLoad)) {
+            if (unlisted[at + 3] != 20u) continue;
+            unlisted = withoutInstruction(unlisted, at);
+            break;
+        }
+        const auto entryPoint = keptInstructions(unlisted, spv::OpEntryPoint).front();
+        const auto count = unlisted[entryPoint] >> 16u;
+        Require(unlisted[entryPoint + count - 1u] == 20u, "the sample index is not the last interface variable of the hand-made module");
+        unlisted.erase(unlisted.begin() + static_cast<std::ptrdiff_t>(entryPoint + count - 1u));
+        unlisted[entryPoint] = ((count - 1u) << 16u) | static_cast<std::uint32_t>(spv::OpEntryPoint);
+        Require(!ScanKeptPixelModule(unlisted).shadesPerSample, "a module that declares a sample index its entry point does not list scans as shading per sample (Vulkan shades per sample only for one in the interface)");
+    }
+    {
+        KeptModuleShape shape;
+        shape.kill = true;
+        shape.earlyTests = true;
+        auto exit = entry(0xfu, false, false, true);
+        exit.point = KeptPixelPoint::Exit;
+        const auto counted = WithKeptPixelCounter(keptModule(shape), exit);
+        requireValidKeptModule(counted, exit, "a killing hand-made module counted at its return");
+        const auto returns = keptInstructions(counted, spv::OpReturn);
+        const auto kills = keptInstructions(counted, spv::OpKill);
+        const auto atomics = keptInstructions(counted, spv::OpAtomicIAdd);
+        Require(returns.size() == 1u && kills.size() == 1u && !atomics.empty() && atomics.front() > kills.front() && atomics.back() < returns.front(), "the return count of a killing module is not between its kill and its return");
+        Require(keptInstructions(counted, spv::OpExecutionMode).size() == keptInstructions(keptModule(shape), spv::OpExecutionMode).size(), "a module with early tests got them declared again");
+        Require(keptInstructions(counted, spv::OpIsHelperInvocationEXT).size() == 1u && keptBuiltinDecorations(counted, spv::BuiltInHelperInvocation) == 0u, "the return count of a killing module does not ask OpIsHelperInvocationEXT whether its invocation is live");
+        auto viaBuiltin = entry(0xfu, false, false, true);
+        requireMalformedKeptModule(WithKeptPixelCounter(keptModule(shape), viaBuiltin), exit, "does not ask OpIsHelperInvocationEXT", "a killing module whose return count reads the HelperInvocation built-in");
+        for (const auto at : keptInstructions(counted, spv::OpExtension)) {
+            if (keptDeclaresExtension(withoutInstruction(counted, at), "SPV_EXT_demote_to_helper_invocation")) continue;
+            requireMalformedKeptModule(withoutInstruction(counted, at), exit, "SPV_EXT_demote_to_helper_invocation extension", "a SPIR-V 1.3 return count that queries helpers without the demote extension");
+        }
+        shape.killOnly = true;
+        const auto neverReturns = WithKeptPixelCounter(keptModule(shape), exit);
+        requireValidKeptModule(neverReturns, exit, "a module whose entry point kills every invocation and never returns, counted at its returns");
+        Require(keptInstructions(neverReturns, spv::OpAtomicIAdd).empty(), "a module that never returns got a count");
+    }
+    expectFailure([&] { static_cast<void>(WithKeptPixelCounter(keptModule({.version = 0x00010200u}), entry(0x1u, false, false, false))); }, "older than 1.3");
+    std::cout << "kept-pixel counter patch tests passed: " << patched << " patched modules, " << keptModulesValidated << " checked by spirv-val" << '\n';
+}
+
+void keptPixelEligibilityTests() {
+    using namespace AgcDriver::Graphics;
+    using Stage = ShaderRecompiler::ShaderStage;
+    Context context{};
+    context.pushDescriptors = true;
+    context.postDepthCoverage = true;
+    context.sampleRateShading = true;
+    context.demoteToHelperInvocation = true;
+    context.limits.maxBoundDescriptorSets = 8;
+    context.limits.maxPerStageDescriptorStorageBuffers = 64;
+    context.limits.maxDescriptorSetStorageBuffers = 64;
+    context.limits.maxPerStageResources = 128;
+    context.subgroup.supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT;
+    context.subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    ShaderRecompiler::DescriptorBinding written{};
+    written.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    written.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    written.count = 1;
+    written.bufferWritten = {true};
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = keptModule({});
+    const auto program = [&](const KeptModuleShape& shape) {
+        ShaderRecompiler::RecompileResult result;
+        result.spirv = keptModule(shape);
+        result.bindings.push_back(written);
+        return result;
+    };
+    struct Case {
+        std::string what;
+        State state;
+        KeptModuleShape shape;
+        KeptPixelPoint point;
+        std::string_view refusal;
+        KeptPixelPatch patch;
+        std::function<void(Context&)> device;
+        bool stencilReplay = false;
+    };
+    State masked{};
+    masked.quadSampleMask = {1, 0, 0, 0};
+    masked.pixelEarlyZ = true;
+    masked.depth = DepthTarget{};
+    masked.depthTest = true;
+    const auto entry = [](std::uint8_t kept, bool coverage, bool perSample, bool subgroupSum) { return KeptPixelPatch{KeptPixelPoint::Entry, kept, coverage, perSample, subgroupSum}; };
+    const auto exit = [](bool coverage, bool perSample) { return KeptPixelPatch{KeptPixelPoint::Exit, 0xfu, coverage, perSample, true}; };
+    auto msaa = masked;
+    msaa.samples = 4;
+    msaa.quadSampleMask = {0xf, 0, 0, 0xf};
+    auto perSample = msaa;
+    perSample.perSampleShading = true;
+    auto bounds = msaa;
+    bounds.depthBoundsTest = true;
+    auto merged = masked;
+    merged.samples = 4;
+    merged.quadSampleMask = {0xf, 0, 0, 0xf};
+    merged.mergedCoverage = true;
+    auto uniformZero = masked;
+    uniformZero.perSampleShading = true;
+    uniformZero.quadSampleMask = {0, 0, 0, 0};
+    State merge{};
+    ColorTarget packed{};
+    packed.partialWriteMask = 0xf000u;
+    merge.colors = {packed};
+    merge.pixelKill = true;
+    merge.depth = DepthTarget{};
+    merge.depthTest = true;
+    auto mergeMsaa = merge;
+    mergeMsaa.samples = 4;
+    auto mergePerSample = mergeMsaa;
+    mergePerSample.perSampleShading = true;
+    auto mergeUniform = mergeMsaa;
+    mergeUniform.quadSampleMask = {5, 5, 5, 5};
+    auto mergeEarly = merge;
+    mergeEarly.pixelEarlyZ = true;
+    auto mergeWrites = merge;
+    mergeWrites.depthWrite = true;
+    auto mergeStencil = merge;
+    mergeStencil.stencilTest = true;
+    mergeStencil.stencilFront = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 1u};
+    auto mergeDiscard = merge;
+    mergeDiscard.rasterizerDiscard = true;
+    auto maskedDiscard = masked;
+    maskedDiscard.rasterizerDiscard = true;
+    const KeptModuleShape plain{};
+    const KeptModuleShape killing{.earlyTests = true, .kill = true};
+    const std::vector<Case> cases{
+        {"a quad-masked early-Z storing draw at one sample", masked, plain, KeptPixelPoint::Entry, {}, entry(0x1u, false, false, true)},
+        {"a quad-masked draw at 4x", msaa, plain, KeptPixelPoint::Entry, {}, entry(0x9u, true, false, true)},
+        {"a quad-masked draw at 4x shaded per sample", perSample, plain, KeptPixelPoint::Entry, {}, entry(0x9u, true, true, true)},
+        {"a quad-masked draw at 4x whose program reads its sample index", msaa, KeptModuleShape{.sampleId = true}, KeptPixelPoint::Entry, {}, entry(0x9u, true, true, true)},
+        {"a quad-masked draw at 4x on a device without post-depth coverage", msaa, plain, KeptPixelPoint::Entry, "VK_EXT_post_depth_coverage", {}, [](Context& device) { device.postDepthCoverage = false; }},
+        {"a quad-masked draw at 4x whose program reads its coverage", msaa, KeptModuleShape{.maskInput = true}, KeptPixelPoint::Entry, "reads its coverage", {}},
+        {"a quad-masked draw at 4x with a depth bounds test", bounds, plain, KeptPixelPoint::Entry, "depth bounds test", {}},
+        {"a quad-masked draw whose program writes a sample mask", masked, KeptModuleShape{.maskOutput = true}, KeptPixelPoint::Entry, "writes a sample mask", {}},
+        {"a quad-masked overrasterized draw", merged, plain, KeptPixelPoint::Entry, "reduces a multisampled coverage", {}},
+        {"a quad-masked draw on a device without push descriptors", masked, plain, KeptPixelPoint::Entry, "VK_KHR_push_descriptor", {}, [](Context& device) { device.pushDescriptors = false; }},
+        {"a quad-masked draw on a device with five descriptor sets", masked, plain, KeptPixelPoint::Entry, "descriptor sets", {}, [](Context& device) { device.limits.maxBoundDescriptorSets = 5; }},
+        {"a quad-masked draw on a device without room for another storage buffer", masked, plain, KeptPixelPoint::Entry, "storage buffer limits", {}, [](Context& device) { device.limits.maxPerStageDescriptorStorageBuffers = 1; }},
+        {"a quad-masked draw on a device without subgroup sums", masked, plain, KeptPixelPoint::Entry, {}, entry(0x1u, false, false, false), [](Context& device) { device.subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT; }},
+        {"a quad-masked stencil replay", masked, plain, KeptPixelPoint::Entry, "replays stencil references", {}, {}, true},
+        {"a quad-masked draw of a SPIR-V 1.2 program", masked, KeptModuleShape{.version = 0x00010200u}, KeptPixelPoint::Entry, "older than 1.3", {}},
+        {"a uniform empty mask applied in the program", uniformZero, KeptModuleShape{.maskOutput = true}, KeptPixelPoint::Entry, {}, entry(0x0u, false, false, false), [](Context& device) { device.staticSampleMaskStopsShading = false; }},
+        {"a killing merge under late tests", merge, killing, KeptPixelPoint::Exit, {}, exit(false, false)},
+        {"a killing merge at 4x", mergeMsaa, killing, KeptPixelPoint::Exit, {}, exit(true, false)},
+        {"a killing merge at 4x shaded per sample", mergePerSample, killing, KeptPixelPoint::Exit, {}, exit(true, true)},
+        {"a killing merge at 4x under a uniform pipeline sample mask", mergeUniform, killing, KeptPixelPoint::Exit, "uniform sample mask", {}},
+        {"a merge whose program cannot kill", merge, KeptModuleShape{.earlyTests = true}, KeptPixelPoint::None, {}, {}},
+        {"a killing merge whose module runs late tests", merge, KeptModuleShape{.kill = true}, KeptPixelPoint::None, {}, {}},
+        {"a killing merge under early Z", mergeEarly, killing, KeptPixelPoint::None, {}, {}},
+        {"a killing merge that writes depth", mergeWrites, killing, KeptPixelPoint::Exit, "write depth or stencil", {}},
+        {"a killing merge that writes stencil", mergeStencil, killing, KeptPixelPoint::Exit, "write depth or stencil", {}},
+        {"a killing merge whose program exports depth", merge, KeptModuleShape{.earlyTests = true, .kill = true, .depthOutput = true}, KeptPixelPoint::Exit, "exports depth or stencil", {}},
+        {"a killing merge whose program exports a sample mask", merge, KeptModuleShape{.earlyTests = true, .maskOutput = true, .kill = true}, KeptPixelPoint::Exit, "writes a sample mask", {}},
+        {"a killing merge with the rasterizer discarded", mergeDiscard, killing, KeptPixelPoint::None, {}, {}},
+        {"a killing merge on a device without demote to helper invocations", merge, killing, KeptPixelPoint::Exit, "shaderDemoteToHelperInvocation", {}, [](Context& device) { device.demoteToHelperInvocation = false; }},
+        {"a quad-masked draw on a device without demote to helper invocations", masked, plain, KeptPixelPoint::Entry, {}, entry(0x1u, false, false, true), [](Context& device) { device.demoteToHelperInvocation = false; }},
+        {"a quad-masked draw with the rasterizer discarded", maskedDiscard, plain, KeptPixelPoint::None, {}, {}},
+    };
+    for (const auto& test : cases) {
+        auto device = context;
+        if (test.device) test.device(device);
+        auto fragment = program(test.shape);
+        if (test.stencilReplay) fragment.stencilReferences = {1u};
+        const std::array<CompiledShader, 2> shaders{{{Stage::Vertex, &vertex, 0}, {Stage::Fragment, &fragment, 0}}};
+        Require(KeptPixelCountPoint(device, test.state, shaders) == test.point, test.what + ": wrong count point");
+        const auto refusal = KeptPixelCounterRefusal(device, test.state, shaders);
+        const auto patch = KeptPixelPatchFor(device, test.state, shaders);
+        if (test.point == KeptPixelPoint::None) {
+            Require(patch.point == KeptPixelPoint::None, test.what + " was patched");
+            continue;
+        }
+        if (!test.refusal.empty()) {
+            Require(refusal.find(test.refusal) != std::string::npos && patch.point == KeptPixelPoint::None, test.what + " was not refused for '" + std::string(test.refusal) + "' (" + refusal + ")");
+            continue;
+        }
+        Require(refusal.empty(), test.what + " was refused: " + refusal);
+        Require(patch == test.patch, test.what + ": the patch counts kept pixels 0x" + std::to_string(patch.keptPixels) + " with coverage " + std::to_string(patch.coverage) + ", per sample " + std::to_string(patch.perSample) + " and subgroup sums " + std::to_string(patch.subgroupSum));
+    }
+    Require(KeptPixelBits(uniformZero) == 0u && QuadPixelMask(uniformZero) == 0xfu, "the kept pixels of a uniform empty mask are not taken from the per-pixel masks");
+    std::cout << "kept-pixel counter eligibility tests passed: " << cases.size() << " cases" << '\n';
 }
 
 void DepthRemapTests() {
@@ -14730,13 +15338,33 @@ void unorm4_4_4_4TargetTests() {
         blending.context[0x31c] = (blending.context.at(0x31c) & ~((3u << 11u) | 0x10000u)) | (1u << 11u);
         blending.context[0x8e] = 0xfu;
         blending.context[0x1e0] = 0x61010001u;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(blending); }, "blending into a 4_4_4_4 unorm color target is unsupported");
+        const auto both = AgcDriver::Graphics::DecodeState(blending);
+        const auto merge = AgcDriver::Graphics::ExportTargetMerges(both).at(0);
+        namespace Packing = ShaderRecompiler::Packed4444Blend;
+        const auto replace = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+        const auto add = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+        Require(!both.blend.blendEnable && both.blend.colorWriteMask == 0u && merge.mask == 0xffffu && !merge.blend.enabled &&
+            merge.packing == ColorExportPacking::Unorm4_4_4_4 && merge.blendControl == Packing::Encode(0xc6u, replace, add),
+            "a full 4_4_4_4 blend did not use its own packed target and separate alpha equation");
 
         blending.context[0x8e] = 7u;
         const auto rgbOnly = AgcDriver::Graphics::DecodeState(blending);
         Require(!rgbOnly.blend.blendEnable && rgbOnly.color.partialWriteMask == 0x0fffu, "a 4_4_4_4 write that excludes alpha must replace RGB and preserve the alpha nibble");
 
         blending.context[0x8e] = 0xfu;
+        const auto rgbMax = 4u | (3u << 5u) | (1u << 8u);
+        const auto alphaMin = 1u | (2u << 5u) | (7u << 8u);
+        blending.context[0x1e0] = (1u << 30u) | (1u << 29u) | (alphaMin << 16u) | rgbMax;
+        const auto scaled = AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(blending)).at(0);
+        Require(scaled.blendControl == Packing::Encode(0xc6u,
+            Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX),
+            Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_OP_MIN)),
+            "scaled MIN/MAX lost its RGB or alpha factors in the packed target");
+
+        for (const auto control : {13u | (2u << 5u) | (1u << 8u), 1u | (3u << 5u) | (15u << 8u)}) {
+            blending.context[0x1e0] = (1u << 30u) | control;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(blending); }, "with a constant or dual-source factor");
+        }
         blending.context[0x1e0] = 0x60010001u;
         Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation must disable blending");
 
@@ -14754,7 +15382,18 @@ void unorm4_4_4_4TargetTests() {
         Require(!result.blend.blendEnable && result.color.partialWriteMask == 0xf000u, "an alpha-only 4_4_4_4 replacement must ignore the RGB blend equation");
 
         alphaOnly.context[0x8e] = 0xfu;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(alphaOnly); }, "blending into a 4_4_4_4 unorm color target is unsupported");
+        const auto all = AgcDriver::Graphics::DecodeState(alphaOnly);
+        const auto merge = AgcDriver::Graphics::ExportTargetMerges(all).at(0);
+        namespace Packing = ShaderRecompiler::Packed4444Blend;
+        const auto over = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD);
+        const auto replace = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+        Require(merge.mask == 0xffffu && merge.blendControl == Packing::Encode(0xe4u, over, replace), "4_4_4_4 RGB blend lost its separate alpha replacement");
+
+        alphaOnly.context[0x31c] &= ~0x8000u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(alphaOnly); }, "blending unclamped color into a 4_4_4_4 unorm target");
+        alphaOnly.context[0x31c] |= 0x8000u;
+        alphaOnly.context[0x1e0] = 0x4000050du;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(alphaOnly); }, "with a constant or dual-source factor");
     }
 
     {
@@ -14766,7 +15405,13 @@ void unorm4_4_4_4TargetTests() {
             Require(!result.blend.blendEnable && result.color.componentMapping == mapping, "a reversed 4_4_4_4 replacement must keep its component order and bypass blending");
         }
         replacement.context[0x1e0] = 0x61010001u;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(replacement); }, "blending into a color target with a reversed component order");
+        const auto blended = AgcDriver::Graphics::DecodeState(replacement);
+        const auto merge = AgcDriver::Graphics::ExportTargetMerges(blended).at(0);
+        namespace Packing = ShaderRecompiler::Packed4444Blend;
+        const auto replace = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+        const auto add = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+        Require(merge.blendControl == Packing::Encode(0x93u, replace, add) && !blended.dualSourceBlend,
+            "the reversed packed blend lost its component order or used the two-source attachment path");
     }
 
     auto changed = queue;
@@ -15111,7 +15756,6 @@ void unorm4_4_4_4TargetTests() {
         changed.context[0x8e] = 1u;
         const auto partial = AgcDriver::Graphics::DecodeState(changed);
         Require(partial.color.partialWriteMask == redMask, "a red-only 4_4_4_4 write selected the wrong nibble for component swap " + std::to_string(swap));
-
         changed.context[0x202] = 0x10u;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a partial write of a 4_4_4_4 unorm color target under a color logic operation");
         changed.context[0x8e] = 0xfu;
@@ -15123,10 +15767,60 @@ void unorm4_4_4_4TargetTests() {
         changed.context[0x31c] |= number << 8u;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap 2");
     }
+    for (const auto& [swap, alphaOnMsb] : {std::pair{0u, true}, std::pair{1u, true}, std::pair{2u, false}, std::pair{3u, false}}) {
+        changed = queue;
+        changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u) | 0x10000000u;
+        changed.context[0x325] = 0x1234;
+        const auto keyed = AgcDriver::Graphics::DecodeState(changed);
+        Require(keyed.color.format == VK_FORMAT_R16_UINT && keyed.color.packing == ColorExportPacking::Unorm4_4_4_4 && keyed.color.dccAddress == 0x123400u && keyed.color.dccAlphaOnMsb == alphaOnMsb, "a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " lost its keys or the side its alpha nibble is on");
+        Require(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color) == VK_FORMAT_R4G4B4A4_UNORM_PACK16 && AgcDriver::Graphics::SurfaceForTarget(keyed.color).dccAddress == 0x123400u, "a DCC 4_4_4_4 unorm target does not expand its clear codes over four nibbles, or its resident surface lost the keys");
+        struct NibbleClear {
+            AgcDriver::Graphics::DccKeys keys;
+            std::uint16_t word;
+        };
+        const auto alphaWord = static_cast<std::uint16_t>(alphaOnMsb ? 0xf000u : 0x000fu);
+        for (const auto& clear : {NibbleClear{AgcDriver::Graphics::DccKeys::Clear0000, 0x0000u}, NibbleClear{AgcDriver::Graphics::DccKeys::Clear0001, alphaWord}, NibbleClear{AgcDriver::Graphics::DccKeys::Clear1110, static_cast<std::uint16_t>(~alphaWord)}, NibbleClear{AgcDriver::Graphics::DccKeys::Clear1111, 0xffffu}}) {
+            std::array<std::uint16_t, 8> words{};
+            words.fill(0x5a5au);
+            Require(AgcDriver::Graphics::FillDccClear(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color), clear.keys, keyed.color.dccAlphaOnMsb, std::as_writable_bytes(std::span(words))) && std::ranges::all_of(words, [&](std::uint16_t word) { return word == clear.word; }), std::string("a ") + AgcDriver::Graphics::DccKeysName(clear.keys) + " clear of a 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " did not fill its nibbles");
+        }
+        auto blended = changed;
+        blended.context[0x8e] = 0xfu;
+        blended.context[0x1e0] = 0x40000504u;
+        const auto blendedState = AgcDriver::Graphics::DecodeState(blended);
+        const auto blendedMerges = AgcDriver::Graphics::ExportTargetMerges(blendedState);
+        Require(blendedMerges.size() == 1u && blendedState.color.mergeBlend != 0u && blendedMerges[0].mask == 0xffffu && blendedMerges[0].blendControl == blendedState.color.mergeBlend, "a source-over blend into a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " did not merge in the pixel shader");
+        const auto blendedSurface = AgcDriver::Graphics::DecodeTextureResource(blendedMerges[0].descriptor);
+        const auto expectedSurface = AgcDriver::Graphics::TargetMergeSurface(blendedState.color);
+        Require(blendedSurface.dccAddress == 0x123400u && blendedSurface.dccAlphaOnMsb == alphaOnMsb && blendedSurface.dccPipeAligned == expectedSurface.dccPipeAligned && blendedSurface.baseAddress == expectedSurface.baseAddress && blendedSurface.format == expectedSurface.format && blendedSurface.tileMode == expectedSurface.tileMode && blendedSurface.width == expectedSurface.width && blendedSurface.height == expectedSurface.height, "the merge descriptor of a blended DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " lost the target's DCC keys");
+    }
+    {
+        constexpr std::uint32_t mipSide = 128;
+        constexpr std::size_t mipBlockAlignment = 65536;
+        constexpr std::size_t mipKeysOffset = std::size_t{1} << 19u;
+        std::vector<std::byte> mipBlock(mipBlockAlignment + 2 * mipKeysOffset);
+        const auto mipAddress = (reinterpret_cast<std::uintptr_t>(mipBlock.data()) + mipBlockAlignment - 1) / mipBlockAlignment * mipBlockAlignment;
+        const auto mipKeys = mipAddress + mipKeysOffset;
+        for (const std::uint32_t swap : {0u, 1u, 2u, 3u}) {
+            changed = queue;
+            changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u) | 0x10000000u;
+            changed.context[0x318] = static_cast<std::uint32_t>(mipAddress >> 8u);
+            changed.context[0x390] = static_cast<std::uint32_t>(mipAddress >> 40u);
+            changed.context[0x325] = static_cast<std::uint32_t>(mipKeys >> 8u);
+            changed.context[0x3a8] = static_cast<std::uint32_t>(mipKeys >> 40u);
+            changed.context[0x3b0] = (3u << 28u) | ((mipSide - 1u) << 14u) | (mipSide - 1u);
+            changed.context[0x3b8] |= (static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::RenderTarget) << 14u) | (1u << 30u);
+            expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeColorBuffer(changed.context, 0)); }, "DCC-compressed mipmapped 4_4_4_4 unorm color targets");
+            changed.context[0x31c] &= ~0x10000000u;
+            const auto plain = AgcDriver::Graphics::DecodeColorBuffer(changed.context, 0);
+            Require(plain.format == VK_FORMAT_R16_UINT && plain.mipCount == 4u && plain.dccAddress == 0 && plain.chainDccAddress == 0, "a mipmapped 4_4_4_4 unorm target without DCC with component swap " + std::to_string(swap) + " was refused or kept keys");
+        }
+    }
     changed = queue;
     changed.context[0x31c] |= 0x10000000u;
     changed.context[0x325] = 0x1234;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed 4_4_4_4 unorm color targets");
+    changed.context[0x31d] = (changed.context.at(0x31d) & ~0x3f000u) | (1u << 12u) | (1u << 15u);
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed multisampled 4_4_4_4 unorm color targets");
     changed = queue;
     changed.context[0x31c] |= 0x40000u;
     const auto truncating = AgcDriver::Graphics::DecodeState(changed);
@@ -17262,6 +17956,127 @@ void pipelineJournalReplayPriorityTests() {
 }
 #endif
 
+void keptPixelKeyTests() {
+    using namespace AgcDriver::Graphics;
+    using Stage = ShaderRecompiler::ShaderStage;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.pushDescriptors = true;
+    context.postDepthCoverage = true;
+    context.sampleRateShading = true;
+    context.demoteToHelperInvocation = true;
+    context.limits.maxBoundDescriptorSets = 8;
+    context.limits.maxColorAttachments = 8;
+    context.limits.maxPushConstantsSize = 256;
+    context.subgroup.supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT;
+    context.subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    {
+        DescriptorCache cache(context);
+        context.descriptorCache = &cache;
+        ShaderRecompiler::RecompileResult vertex;
+        vertex.spirv = keptModule({});
+        vertex.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+        const auto program = [&](const KeptModuleShape& shape) {
+            ShaderRecompiler::RecompileResult result;
+            result.spirv = keptModule(shape);
+            result.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+            auto written = makeBinding(Role::GuestBuffers, 0, 1, std::vector<std::uint32_t>(4));
+            written.bufferWritten = {true};
+            result.bindings.push_back(std::move(written));
+            return result;
+        };
+        const auto killing = program({.earlyTests = true, .kill = true});
+        const auto storing = program({});
+        const std::array<CompiledShader, 2> killingShaders{{{Stage::Vertex, &vertex, 0}, {Stage::Fragment, &killing, 0}}};
+        const std::array<CompiledShader, 2> storingShaders{{{Stage::Vertex, &vertex, 0}, {Stage::Fragment, &storing, 0}}};
+        State base{};
+        base.stages = {ShaderPath::Vertex, 0u, 64u, 64u, std::nullopt, std::nullopt};
+        ColorTarget color{};
+        color.format = VK_FORMAT_R16_UINT;
+        color.extent = {64, 32};
+        color.bytes = 64 * 32 * 2;
+        color.componentMapping = 0xe4;
+        base.color = color;
+        base.colors = {color};
+        base.hasColorTarget = true;
+        VkPipelineColorBlendAttachmentState blend{};
+        blend.colorWriteMask = 0xf;
+        base.blends = {blend};
+        base.blend = blend;
+        base.depth = DepthTarget{};
+        base.depth->format = VK_FORMAT_D32_SFLOAT;
+        base.depth->samples = 1;
+        base.depthTest = true;
+        base.depthCompare = VK_COMPARE_OP_LESS;
+        base.renderExtent = {64, 32};
+        base.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        base.viewport = {0, 32, 64, -32, 0, 1};
+        base.scissor = {{0, 0}, {64, 32}};
+        base.cullMode = VK_CULL_MODE_NONE;
+        base.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        auto merge = base;
+        merge.colors[0].partialWriteMask = 0xf000u;
+        merge.pixelKill = true;
+        auto masked = base;
+        masked.pixelEarlyZ = true;
+        masked.quadSampleMask = {1, 0, 0, 0};
+        const VertexInputLayout input{};
+        const auto keyOf = [&](const Context& device, const State& state, std::span<const CompiledShader> shaders) {
+            const auto layouts = DescribeSetLayouts(device, shaders);
+            std::vector<std::byte> key;
+            BuildPipelineStoreKey(key, device, state, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+            Require(!key.empty(), "a kept-pixel key test configuration has no store key");
+            return key;
+        };
+        const auto differs = [&](const Context& firstDevice, const State& first, const Context& secondDevice, const State& second, std::span<const CompiledShader> shaders, const std::string& what) {
+            Require(KeptPixelPatchFor(firstDevice, first, shaders) != KeptPixelPatchFor(secondDevice, second, shaders), what + " did not change the kept-pixel patch");
+            Require(keyOf(firstDevice, first, shaders) != keyOf(secondDevice, second, shaders), what + " changed the kept-pixel patch but not the pipeline store key");
+        };
+        Require(KeptPixelPatchFor(context, merge, killingShaders).point == KeptPixelPoint::Exit && KeptPixelPatchFor(context, masked, storingShaders).point == KeptPixelPoint::Entry, "the key tests' draws are not counted in their programs");
+        auto early = merge;
+        early.pixelEarlyZ = true;
+        differs(context, merge, context, early, killingShaders, "early Z on a killing merge");
+        auto other = masked;
+        other.quadSampleMask = {0, 1, 0, 0};
+        differs(context, masked, context, other, storingShaders, "another pixel of the quad kept");
+        auto msaa = masked;
+        msaa.samples = 4;
+        msaa.depth->samples = 4;
+        msaa.quadSampleMask = {0xf, 0, 0, 0xf};
+        auto withoutCoverage = context;
+        withoutCoverage.postDepthCoverage = false;
+        differs(context, msaa, withoutCoverage, msaa, storingShaders, "a device without post-depth coverage");
+        auto withoutPush = context;
+        withoutPush.pushDescriptors = false;
+        differs(context, merge, withoutPush, merge, killingShaders, "a device without push descriptors");
+        auto noSubgroups = context;
+        noSubgroups.subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+        differs(context, merge, noSubgroups, merge, killingShaders, "a device without subgroup sums");
+        auto noDemote = context;
+        noDemote.demoteToHelperInvocation = false;
+        differs(context, merge, noDemote, merge, killingShaders, "a device without demote to helper invocations");
+        for (const auto& [state, shaders, what] : {std::tuple{merge, std::span<const CompiledShader>(killingShaders), std::string("a killing merge counted at its returns")}, std::tuple{masked, std::span<const CompiledShader>(storingShaders), std::string("a quad-masked storing draw counted at its entry")}, std::tuple{msaa, std::span<const CompiledShader>(storingShaders), std::string("a 4x quad-masked storing draw")}}) {
+            auto killed = state;
+            killed.pixelKill = !killed.pixelKill;
+            killed.alphaToCoverage = true;
+            Require(KeptPixelPatchFor(context, killed, shaders) == KeptPixelPatchFor(context, state, shaders), what + ": the patch read KILL_ENABLE or alpha-to-coverage, which the pipeline key does not hold");
+            const auto layouts = DescribeSetLayouts(context, shaders);
+            const auto recipe = MakeGraphicsPipelineRecipe(state, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+            GraphicsPipelineRecipe decoded;
+            Require(DecodeGraphicsPipelineRecipe(EncodeGraphicsPipelineRecipe(recipe), decoded), what + ": the recipe does not decode");
+            const PipelineSetLayouts decodedLayouts{layouts.layouts.main, layouts.layouts.fragment, decoded.splitSets, decoded.mainLayoutKey, decoded.fragmentLayoutKey};
+            std::vector<std::byte> canonical, replayed;
+            BuildPipelineStoreKey(canonical, context, recipe.state, recipe.vertexInput, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+            BuildPipelineStoreKey(replayed, context, decoded.state, decoded.vertexInput, decodedLayouts, shaders, decoded.attachmentLayout);
+            Require(keyOf(context, state, shaders) == canonical && canonical == replayed, what + ": the canonical or the replayed pipeline state keys another pipeline");
+            Require(KeptPixelPatchFor(context, decoded.state, shaders) == KeptPixelPatchFor(context, state, shaders), what + ": the replayed state is patched differently");
+        }
+        context.descriptorCache = nullptr;
+    }
+    std::cout << "kept-pixel counter key tests passed" << '\n';
+}
+
 void pipelineJournalTests(bool longPath = false, bool extended = false) {
     using namespace AgcDriver::Graphics;
     using Stage = ShaderRecompiler::ShaderStage;
@@ -19283,6 +20098,9 @@ int main(int argc, char** argv) {
         UnwrittenDepthPlaneTests();
         depthCopyFormatTests();
         quadPixelMaskTests();
+        keptPixelPatchTests();
+        keptPixelEligibilityTests();
+        keptPixelKeyTests();
         ShaderStageTests();
         UnsupportedTessellationFieldTests();
         NggVertexWorkgroupTests();

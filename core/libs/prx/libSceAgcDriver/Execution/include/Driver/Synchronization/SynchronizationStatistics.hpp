@@ -24,6 +24,8 @@ extern std::atomic<std::uint64_t> recordTriesSkipped;
 
 extern std::atomic<bool> queue0Dormant;
 
+extern std::atomic<std::uint64_t> deferredLabelsHeld;
+
 extern std::atomic<std::uint64_t> packetLockRecordUs, packetLockSubmitUs;
 
 enum TrySite { TryLabel = 0, TryFlush, TryReap, TryPoll, TryIdle, TryCapture, TryPollRecord, TrySites };

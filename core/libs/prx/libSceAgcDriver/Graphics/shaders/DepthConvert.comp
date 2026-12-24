@@ -5,7 +5,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) readonly buffer Source { uint sourceWords[]; };
 layout(set = 0, binding = 1) writeonly buffer Destination { uint destinationWords[]; };
 layout(set = 0, binding = 2) buffer Fault { uint faultWords[]; };
-layout(set = 0, binding = 3) readonly buffer D16S8D24Lookup { uint depthCodes[]; };
+layout(set = 0, binding = 3) readonly buffer ClearWords { uint clearWords[]; };
+layout(set = 0, binding = 4) readonly buffer D16S8D24Lookup { uint depthCodes[]; };
 
 layout(push_constant) uniform Push {
     uint sourceBase;
@@ -54,13 +55,6 @@ uint roundedShift(uint value, uint scale, uint shift) {
     return quotient;
 }
 
-uint d16ToD24(uint value) {
-    const uint bits = floatBitsToUint(float(value) * uintBitsToFloat(0x37800080u));
-    if (bits == 0u) return 0u;
-    if ((bits >> 23u) >= 127u) return 0xffffffu;
-    return roundedShift(0x800000u | (bits & 0x7fffffu), 0xffffffu, 150u - (bits >> 23u));
-}
-
 uint d32ToD16(uint bits) {
     const uint sign = bits >> 31u;
     const uint exponent = (bits >> 23u) & 0xffu;
@@ -77,7 +71,7 @@ uint d32ToD16(uint bits) {
 
 uint toDepth(uint value) {
     if (push.mode == 4u) return depthCodes[value & 0xffffu];
-    if (push.mode == 0u) return d16ToD24(value);
+    if (push.mode == 0u) return clearWords[value] & 0xffffffu;
     return floatBitsToUint(float(value) * uintBitsToFloat(0x37800080u));
 }
 

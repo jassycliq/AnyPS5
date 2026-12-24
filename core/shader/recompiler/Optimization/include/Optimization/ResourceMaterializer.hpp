@@ -70,6 +70,14 @@ struct ImageTableReuseCounts {
     std::uint64_t decodesShared = 0;
     std::uint64_t columnHits = 0;
     std::uint64_t columnInsertions = 0;
+    std::uint64_t layoutVouched = 0;
+};
+
+struct BindlessFactsCounts {
+    std::uint64_t identityHits = 0;
+    std::uint64_t contentHits = 0;
+    std::uint64_t built = 0;
+    std::uint64_t mismatches = 0;
 };
 
 struct RuntimeImageModeMatch {
@@ -124,6 +132,8 @@ public:
     static void RegisterBindlessInterfaces(const ShaderInfo& info, IrShaderStage stage);
     static std::shared_ptr<const BindlessInterface> FindBindlessInterface(std::uint64_t id);
     static std::vector<BindlessImageAbi::TableRegistration> BindlessTables(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot);
+    static std::vector<BindlessImageAbi::TableRegistration> BindlessTablesReference(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot);
+    static BindlessFactsCounts BindlessFacts();
     [[nodiscard]] IrResourcePlan ExtractPlan(const IrProgram& program) const;
     static void CompactPlan(IrResourcePlan& plan);
     static void DropIrStorage(IrResourcePlan& plan);

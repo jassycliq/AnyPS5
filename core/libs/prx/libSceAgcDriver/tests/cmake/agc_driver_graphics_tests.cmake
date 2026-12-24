@@ -456,3 +456,8 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_buffer_read_extents agc_driver_buffer_read_extents_all_written PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
+
+if(ANYPS5_ENABLE_SPIRV_TOOLS)
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/Graphics.cpp APPEND PROPERTY COMPILE_DEFINITIONS ANYPS5_ENABLE_SPIRV_TOOLS=1)
+    target_link_libraries(agc_driver_graphics_tests PRIVATE SPIRV-Tools-static)
+endif()

@@ -781,6 +781,20 @@ bool VisitIdOperands(const TInstruction& instruction, std::uint32_t switchLitera
     }
 }
 
+// For modules this translator emits itself, whose only extended set is GLSL.std.450 (every operand
+// an id): extended instructions are read without an import table, as before the table existed.
+template<typename TInstruction, typename TVisitor>
+bool VisitIdOperands(const TInstruction& instruction, std::uint32_t switchLiteralWords, const TVisitor& visit) {
+    if (instruction.size() >= 5u && (Opcode(instruction) == spv::OpExtInst || Opcode(instruction) == spv::OpExtInstWithForwardRefsKHR)) {
+        visit(1u);
+        visit(3u);
+        for (std::size_t index = 5u; index < instruction.size(); ++index) visit(index);
+        return true;
+    }
+    static const IdOnlyExtInstImports none;
+    return VisitIdOperands(instruction, switchLiteralWords, none, visit);
+}
+
 }
 
 #endif

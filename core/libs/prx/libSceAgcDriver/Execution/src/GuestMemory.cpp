@@ -116,18 +116,33 @@ std::uintptr_t userAddressLimit() {
 
 }
 
+// Inclusive ranges of 64 KiB write index blocks keyed by their first block, each with the newest
+// bump generation over it: disjoint, adjacent ranges of one generation merged.
+using BlockGenerations = std::map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>;
+
 struct WriteSubscription {
     std::atomic<std::uint64_t> generation{1};
-    std::vector<std::uint64_t> blocks;
+    // The subscribed blocks as sorted, disjoint, non-adjacent inclusive block ranges.
+    std::vector<BlockRange> blockRanges;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     struct Bump {
         std::uint64_t generation;
-        std::uint64_t block;
-        bool plain;
+        std::uint64_t first;
+        std::uint64_t last;
         bool lookup;
     };
     std::vector<Bump> bumps;
     std::uint64_t overflowedAt = 0;
+    bool deduplicated = false;
+    // A deduplicated subscription keeps no history: only the newest bump generation of each bumped
+    // block, for plain and for lookup bumps. Ranges at or below `trimmed` are dropped.
+    BlockGenerations latest;
+    BlockGenerations latestLookup;
+    std::uint64_t trimmed = 0;
+    // The bump that last took a generation from this subscription: one bump over several index
+    // segments takes one generation, and records one range where its pieces are adjacent.
+    std::uint64_t bumpSerial = 0;
+    std::uint64_t bumpGeneration = 0;
 };
 
 namespace {
@@ -139,7 +154,16 @@ constexpr std::uint64_t SpanGapBytes = std::uint64_t{1} << 20;
 struct WriteIndex {
     AgcDriver::Mutex mutex;
     std::atomic<std::uint64_t> live{0};
-    std::unordered_map<std::uint64_t, std::vector<WriteSubscription*>> byBlock;
+    // Subscribed blocks as disjoint segments keyed by their first block, each with the subscriptions
+    // that cover all of it (sorted by address); neighbours with the same subscribers are merged. A
+    // bump costs one search plus one visit per segment it overlaps, however many 64 KiB blocks the
+    // segments hold, and records one block range per subscription and segment.
+    struct Segment {
+        std::uint64_t last;
+        std::vector<WriteSubscription*> subscribers;
+    };
+    std::map<std::uint64_t, Segment> segments;
+    std::uint64_t bumpSerial = 0;
     std::atomic<std::uint64_t> subscriptions{0};
     std::atomic<std::uint64_t> blocks{0};
     std::atomic<std::uint64_t> bumps{0};
@@ -169,9 +193,119 @@ bool brokenSource(WriteBumpSource source) {
     return broken[static_cast<std::size_t>(source)];
 }
 
-void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+std::atomic<WriteNoticeListener> noticeListener{nullptr};
+
+// Sets every block of [first, last] to `generation`, splitting the ranges it cuts.
+void assignBlocks(BlockGenerations& ranges, std::uint64_t first, std::uint64_t last, std::uint64_t generation) {
+    auto at = ranges.upper_bound(first);
+    if (at != ranges.begin()) {
+        const auto before = std::prev(at);
+        const auto [end, value] = before->second;
+        if (end >= first) {
+            if (before->first < first) before->second.first = first - 1;
+            else ranges.erase(before);
+            if (end > last) ranges.emplace(last + 1, std::pair{end, value});
+        }
+    }
+    for (at = ranges.lower_bound(first); at != ranges.end() && at->first <= last;) {
+        const auto [end, value] = at->second;
+        at = ranges.erase(at);
+        if (end > last) ranges.emplace(last + 1, std::pair{end, value});
+    }
+    at = ranges.emplace(first, std::pair{last, generation}).first;
+    if (at != ranges.begin()) {
+        const auto before = std::prev(at);
+        if (before->second.first + 1 == first && before->second.second == generation) {
+            before->second.first = last;
+            ranges.erase(at);
+            at = before;
+        }
+    }
+    const auto after = std::next(at);
+    if (after != ranges.end() && after->first == at->second.first + 1 && after->second.second == generation) {
+        at->second.first = after->second.first;
+        ranges.erase(after);
+    }
+}
+
+void appendRange(std::vector<BlockRange>& out, std::uint64_t first, std::uint64_t last) {
+    out.push_back({first, last});
+}
+
+void mergeRanges(std::vector<BlockRange>& ranges) {
+    std::sort(ranges.begin(), ranges.end(), [](const BlockRange& left, const BlockRange& right) { return left.first < right.first; });
+    std::size_t kept = 0;
+    for (const auto& range : ranges) {
+        if (kept != 0 && range.first <= ranges[kept - 1].last + 1) {
+            ranges[kept - 1].last = std::max(ranges[kept - 1].last, range.last);
+            continue;
+        }
+        ranges[kept++] = range;
+    }
+    ranges.resize(kept);
+}
+
+// Starts a segment at `block` when a segment runs across it.
+void splitSegment(WriteIndex& index, std::uint64_t block) {
+    auto at = index.segments.upper_bound(block);
+    if (at == index.segments.begin()) return;
+    const auto before = std::prev(at);
+    if (before->first == block || before->second.last < block) return;
+    index.segments.emplace_hint(at, block, WriteIndex::Segment{before->second.last, before->second.subscribers});
+    before->second.last = block - 1;
+}
+
+// Merges adjacent segments with the same subscribers from the segment before `first` through the
+// segment after `last`.
+void mergeSegments(WriteIndex& index, std::uint64_t first, std::uint64_t last) {
+    auto at = index.segments.lower_bound(first);
+    if (at != index.segments.begin()) --at;
+    while (at != index.segments.end() && at->first <= last + 1) {
+        const auto next = std::next(at);
+        if (next != index.segments.end() && at->second.last + 1 == next->first && at->second.subscribers == next->second.subscribers) {
+            at->second.last = next->second.last;
+            index.segments.erase(next);
+            continue;
+        }
+        at = next;
+    }
+}
+
+void addSegments(WriteIndex& index, WriteSubscription* subscription, const BlockRange& range) {
+    splitSegment(index, range.first);
+    splitSegment(index, range.last + 1);
+    auto cursor = range.first;
+    auto at = index.segments.lower_bound(range.first);
+    while (cursor <= range.last) {
+        if (at == index.segments.end() || at->first > cursor) {
+            const auto end = at == index.segments.end() ? range.last : std::min(range.last, at->first - 1);
+            at = std::next(index.segments.emplace_hint(at, cursor, WriteIndex::Segment{end, {subscription}}));
+            cursor = end + 1;
+            continue;
+        }
+        auto& subscribers = at->second.subscribers;
+        subscribers.insert(std::upper_bound(subscribers.begin(), subscribers.end(), subscription, std::less<WriteSubscription*>{}), subscription);
+        cursor = at->second.last + 1;
+        ++at;
+    }
+    mergeSegments(index, range.first, range.last);
+}
+
+void removeSegments(WriteIndex& index, WriteSubscription* subscription, const BlockRange& range) {
+    auto at = index.segments.upper_bound(range.first);
+    if (at != index.segments.begin() && std::prev(at)->second.last >= range.first) --at;
+    while (at != index.segments.end() && at->first <= range.last) {
+        auto& subscribers = at->second.subscribers;
+        subscribers.erase(std::remove(subscribers.begin(), subscribers.end(), subscription), subscribers.end());
+        at = subscribers.empty() ? index.segments.erase(at) : std::next(at);
+    }
+    mergeSegments(index, range.first, range.last);
+}
+
+void bumpIndex(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+    if (bytes == 0) return;
     auto& index = Index();
-    if (bytes == 0 || index.live.load(std::memory_order_acquire) == 0 || brokenSource(source)) return;
+    if (index.live.load(std::memory_order_acquire) == 0 || brokenSource(source)) return;
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto first = address / IndexBlockBytes;
@@ -182,28 +316,44 @@ void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSour
     std::uint64_t overflowed = 0;
     {
         std::lock_guard lock(index.mutex);
-        const auto visit = [&](std::uint64_t block, const std::vector<WriteSubscription*>& subscribers) {
-            for (auto* subscription : subscribers) {
-                const auto generation = subscription->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (!subscription->bumps.empty() && subscription->bumps.back().block == block && subscription->bumps.back().lookup == lookup) subscription->bumps.back().generation = generation;
-                else if (subscription->bumps.size() < MaxRecordedBumps) subscription->bumps.push_back({generation, block, !lookup, lookup});
-                else if (subscription->overflowedAt == 0) {
-                    subscription->overflowedAt = generation;
-                    ++overflowed;
-                }
+        const auto serial = ++index.bumpSerial;
+        const auto record = [&](WriteSubscription& subscription, std::uint64_t pieceFirst, std::uint64_t pieceLast) {
+            if (subscription.bumpSerial != serial) {
+                subscription.bumpSerial = serial;
+                subscription.bumpGeneration = subscription.generation.fetch_add(1, std::memory_order_acq_rel) + 1;
                 ++bumped;
             }
+            const auto generation = subscription.bumpGeneration;
+            if (subscription.deduplicated) {
+                assignBlocks(lookup ? subscription.latestLookup : subscription.latest, pieceFirst, pieceLast, generation);
+                return;
+            }
+            auto& bumps = subscription.bumps;
+            if (!bumps.empty() && bumps.back().lookup == lookup) {
+                auto& back = bumps.back();
+                if (back.generation == generation && back.last + 1 == pieceFirst) {
+                    back.last = pieceLast;
+                    return;
+                }
+                if (back.first == pieceFirst && back.last == pieceLast) {
+                    back.generation = generation;
+                    return;
+                }
+            }
+            if (bumps.size() < MaxRecordedBumps) bumps.push_back({generation, pieceFirst, pieceLast, lookup});
+            else if (subscription.overflowedAt == 0) {
+                subscription.overflowedAt = generation;
+                ++overflowed;
+            }
         };
-        if (last - first >= index.byBlock.size()) {
+        ++lookups;
+        auto at = index.segments.upper_bound(first);
+        if (at != index.segments.begin() && std::prev(at)->second.last >= first) --at;
+        for (; at != index.segments.end() && at->first <= last; ++at) {
             ++lookups;
-            for (const auto& [block, subscribers] : index.byBlock) {
-                if (block >= first && block <= last) visit(block, subscribers);
-            }
-        } else {
-            for (auto block = first; block <= last; ++block) {
-                ++lookups;
-                if (const auto found = index.byBlock.find(block); found != index.byBlock.end()) visit(block, found->second);
-            }
+            const auto pieceFirst = std::max(first, at->first);
+            const auto pieceLast = std::min(last, at->second.last);
+            for (auto* subscription : at->second.subscribers) record(*subscription, pieceFirst, pieceLast);
         }
     }
     index.lookups.fetch_add(lookups, std::memory_order_relaxed);
@@ -215,22 +365,26 @@ void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSour
     if (timed) index.lookupNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
 }
 
+void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+    if (bytes == 0) return;
+    if (const auto listener = noticeListener.load(std::memory_order_acquire); listener != nullptr) listener(address, bytes, source);
+    bumpIndex(address, bytes, source);
+}
+
 void releaseSubscription(WriteSubscription* subscription) {
     auto& index = Index();
     {
         std::lock_guard lock(index.mutex);
-        for (const auto block : subscription->blocks) {
-            const auto found = index.byBlock.find(block);
-            if (found == index.byBlock.end()) continue;
-            auto& subscribers = found->second;
-            subscribers.erase(std::remove(subscribers.begin(), subscribers.end(), subscription), subscribers.end());
-            if (subscribers.empty()) index.byBlock.erase(found);
-        }
+        for (const auto& range : subscription->blockRanges) removeSegments(index, subscription, range);
         index.live.fetch_sub(1, std::memory_order_acq_rel);
     }
     delete subscription;
 }
 
+}
+
+void SetWriteNoticeListener(WriteNoticeListener listener) {
+    noticeListener.store(listener, std::memory_order_release);
 }
 
 bool WriteIndexEnabled() {
@@ -253,21 +407,26 @@ std::span<const std::pair<std::uint64_t, std::uint64_t>> SubscriptionSpans(const
     return subscription.spans;
 }
 
-bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t generation, std::vector<std::uint64_t>& blocks, std::vector<std::uint64_t>& lookupBlocks) {
+bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t generation, std::vector<BlockRange>& blocks, std::vector<BlockRange>& lookupBlocks) {
     blocks.clear();
     lookupBlocks.clear();
     auto& index = Index();
     std::lock_guard lock(index.mutex);
     if (subscription.overflowedAt != 0) return false;
-    for (const auto& bump : subscription.bumps) {
-        if (bump.generation <= generation) continue;
-        if (bump.plain) blocks.push_back(bump.block);
-        if (bump.lookup) lookupBlocks.push_back(bump.block);
+    if (subscription.deduplicated) {
+        require(generation >= subscription.trimmed, "a deduplicated write subscription was asked for its bumps since a generation it already trimmed");
+        for (const auto& [from, into] : {std::pair{&subscription.latest, &blocks}, std::pair{&subscription.latestLookup, &lookupBlocks}}) {
+            for (const auto& [first, entry] : *from) {
+                if (entry.second > generation) appendRange(*into, first, entry.first);
+            }
+        }
+    } else {
+        for (const auto& bump : subscription.bumps) {
+            if (bump.generation > generation) appendRange(bump.lookup ? lookupBlocks : blocks, bump.first, bump.last);
+        }
     }
-    for (auto* list : {&blocks, &lookupBlocks}) {
-        std::sort(list->begin(), list->end());
-        list->erase(std::unique(list->begin(), list->end()), list->end());
-    }
+    mergeRanges(blocks);
+    mergeRanges(lookupBlocks);
     return true;
 }
 
@@ -279,7 +438,23 @@ void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t genera
         subscription.bumps.clear();
         return;
     }
-    subscription.bumps.erase(std::remove_if(subscription.bumps.begin(), subscription.bumps.end(), [generation](const auto& bump) { return bump.generation <= generation; }), subscription.bumps.end());
+    if (subscription.deduplicated) {
+        subscription.trimmed = std::max(subscription.trimmed, generation);
+        for (auto* ranges : {&subscription.latest, &subscription.latestLookup}) std::erase_if(*ranges, [&](const auto& entry) { return entry.second.second <= generation; });
+        return;
+    }
+    std::erase_if(subscription.bumps, [generation](const auto& bump) { return bump.generation <= generation; });
+}
+
+std::uint64_t RestartSubscription(WriteSubscription& subscription) {
+    auto& index = Index();
+    std::lock_guard lock(index.mutex);
+    subscription.bumps.clear();
+    subscription.latest.clear();
+    subscription.latestLookup.clear();
+    subscription.overflowedAt = 0;
+    subscription.trimmed = subscription.generation.load(std::memory_order_acquire);
+    return subscription.trimmed;
 }
 
 void NoteGpuPending(std::uint64_t address, std::size_t bytes) {
@@ -1851,6 +2026,7 @@ struct WriteTracker {
     std::unordered_map<std::uint64_t, DriverPieces> driverPieces;
     std::unordered_map<std::uint64_t, std::uint64_t> rewatchStamps;
     std::atomic<bool> anyRewatchStamp{false};
+    std::unordered_map<std::uint64_t, std::uint64_t> firstTouchStamps;
 
     struct CpuPages {
         std::array<std::uint64_t, WritePagesPerBlock> pages{};
@@ -2186,6 +2362,7 @@ struct WriteTracker {
         }
         if (cpu) leaf.cpuBlocks[block % LeafBlocks] = stampGeneration;
         if (stored) bumpSubscriptions(blockBegin(block), WriteBlockBytes, kind == StampKind::Driver ? WriteBumpSource::Driver : WriteBumpSource::Cpu);
+        else if (const auto listener = noticeListener.load(std::memory_order_acquire); listener != nullptr) listener(blockBegin(block), WriteBlockBytes, WriteBumpSource::Cpu);
     }
 };
 
@@ -2283,12 +2460,23 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
 
 std::atomic<std::uint64_t> nextCollectEpoch{1};
 struct CollectEpochSlot {};
+// The oldest epoch whose walks may answer this thread's collects, when that is older than its own
+// epoch: set by FollowCollectEpoch on a thread that does a queue's work after that queue's ordering
+// point, cleared by the thread's next bump or adoption. 0 means the thread's own epoch.
+struct CollectNeedSlot {};
 std::atomic<std::uint64_t> lastBumpedEpoch{0};
 std::atomic<void (*)(int)> observationHook{nullptr};
 
 std::uint64_t currentCollectEpoch() {
     if (const auto epoch = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get(); epoch != 0) return epoch;
     return nextCollectEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+// The epoch a shared walk must have started at or after to answer a collect of this thread at epoch:
+// the followed floor when one is set below the thread's own epoch, otherwise the epoch itself.
+std::uint64_t observationEpoch(std::uint64_t epoch) {
+    const auto floor = HostThreadSlot<std::uint64_t, CollectNeedSlot>::Get();
+    return floor != 0 && floor < epoch ? floor : epoch;
 }
 
 bool collectMemoEnabled() {
@@ -2409,7 +2597,14 @@ void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t s
     if (everyWrite) pagesOf(&GuestArena::GuestArenaCollectWritesSkippingRefused_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
     pagesOf(&GuestArena::GuestArenaTakeUnreportedPages_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
-    pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) { tracker.refused[tracker.blockOf(page)] = generation; });
+    auto bumped = std::numeric_limits<std::uint64_t>::max();
+    pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) {
+        const auto block = tracker.blockOf(page);
+        tracker.refused[block] = generation;
+        if (block == bumped) return;
+        bumped = block;
+        bumpIndex(tracker.blockBegin(block), WriteBlockBytes, WriteBumpSource::Cpu);
+    });
 }
 #endif
 
@@ -2515,7 +2710,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     const auto epoch = currentCollectEpoch();
     const bool shared = memoized && collectMemoEnabled() && HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get() != 0;
     const auto since = shared && sharedCollectWalks.load(std::memory_order_relaxed) ? HostThreadSlot<std::uint64_t, CollectSinceSlot>::Get() : 0;
-    if (shared && tracker.observedSince(first, stop, epoch, since, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix())) {
+    if (shared && tracker.observedSince(first, stop, observationEpoch(epoch), since, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix())) {
         collectMemoHits.fetch_add(1, std::memory_order_relaxed);
         return {Status::Complete, tracker.stable.load(std::memory_order_acquire)};
     }
@@ -2535,7 +2730,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     bool hitByTime = false;
     if (!shared) runs.push_back({first, stop, false});
     else {
-        const auto need = std::max(epoch, tracker.observationFloor.load(std::memory_order_relaxed));
+        const auto need = std::max(observationEpoch(epoch), tracker.observationFloor.load(std::memory_order_relaxed));
         const auto timeNeed = since != 0 ? std::max(since, tracker.observationTimeFloor.load(std::memory_order_relaxed)) : 0;
         const auto lastBlock = tracker.blockOf(stop - 1);
         const auto addRun = [&](std::uint64_t from, std::uint64_t to) {
@@ -2625,6 +2820,7 @@ void runCollectPrefetch() {
         }
         seen.clear();
         HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(lastBumpedEpoch.load(std::memory_order_acquire));
+        HostThreadSlot<std::uint64_t, CollectNeedSlot>::Set(0);
         HostThreadSlot<std::uint64_t, CollectSinceSlot>::Set(SteadyNanoseconds());
         for (const auto& [first, stop] : pending) {
             if (prefetch.bumps.load(std::memory_order_acquire) != bump) break;
@@ -2659,6 +2855,29 @@ Observation Observe(std::uint64_t address, std::size_t bytes) {
 std::uint64_t CollectWrites(std::uint64_t address, std::size_t bytes) {
     const auto observation = observe(address, bytes, true);
     return observation.status == Observation::Status::Complete ? observation.generation : 0;
+}
+
+void CollectWritesEach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::vector<std::size_t>& incomplete) {
+    incomplete.clear();
+    auto& tracker = Tracker();
+    constexpr std::uint64_t page = 4096;
+    const bool shared = collectMemoEnabled() && HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get() != 0;
+    const auto epoch = shared ? currentCollectEpoch() : 0;
+    const auto since = shared && sharedCollectWalks.load(std::memory_order_relaxed) ? HostThreadSlot<std::uint64_t, CollectSinceSlot>::Get() : 0;
+    std::uint64_t hits = 0;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto [address, bytes] = ranges[index];
+        if (shared && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address) {
+            const auto first = address & ~(page - 1);
+            const auto stop = (address + bytes + page - 1) & ~(page - 1);
+            if (stop > first && tracker.observedSince(first, stop, observationEpoch(epoch), since, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix())) {
+                ++hits;
+                continue;
+            }
+        }
+        if (observe(address, static_cast<std::size_t>(bytes), true).status != Observation::Status::Complete) incomplete.push_back(index);
+    }
+    if (hits != 0) collectMemoHits.fetch_add(hits, std::memory_order_relaxed);
 }
 
 std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes) {
@@ -2863,6 +3082,7 @@ void BumpCollectEpoch() {
     HostThreadSlot<std::uint64_t, CollectSinceSlot>::Set(SteadyNanoseconds());
     const auto epoch = nextCollectEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
     HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(epoch);
+    HostThreadSlot<std::uint64_t, CollectNeedSlot>::Set(0);
     auto last = lastBumpedEpoch.load(std::memory_order_relaxed);
     while (last < epoch && !lastBumpedEpoch.compare_exchange_weak(last, epoch, std::memory_order_release, std::memory_order_relaxed)) {}
     collectEpochBumps.fetch_add(1, std::memory_order_relaxed);
@@ -2889,7 +3109,30 @@ bool UnwatchChangesSince(std::uint64_t since, std::vector<std::pair<std::uint64_
 
 void AdoptLatestCollectEpoch() {
     const auto latest = lastBumpedEpoch.load(std::memory_order_acquire);
-    if (latest > HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get()) HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(latest);
+    if (latest > HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get()) {
+        HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(latest);
+        HostThreadSlot<std::uint64_t, CollectNeedSlot>::Set(0);
+    }
+}
+
+std::uint64_t LatestCollectEpoch() {
+    return lastBumpedEpoch.load(std::memory_order_acquire);
+}
+
+void FollowCollectEpoch(std::uint64_t epoch) {
+    if (!collectMemoEnabled()) return;
+    const auto own = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get();
+    HostThreadSlot<std::uint64_t, CollectNeedSlot>::Set(own != 0 && epoch != 0 && epoch < own ? epoch : 0);
+}
+
+std::uint64_t CollectNeedEpoch() {
+    if (!collectMemoEnabled()) return 0;
+    const auto own = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get();
+    return own != 0 ? observationEpoch(own) : 0;
+}
+
+std::uint64_t CollectMemoHits() {
+    return collectMemoHits.load(std::memory_order_relaxed);
 }
 
 std::uint64_t CollectEpochBumps() {
@@ -3224,6 +3467,45 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
 #endif
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> untouchedRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> untouched;
+#ifdef _WIN32
+    for (const auto& [begin, end] : spans) {
+        GuestArena::GuestArenaKnownZero_nid_no_patch(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(end - begin), [](void* context, std::uintptr_t from, std::uintptr_t to) { static_cast<std::vector<std::pair<std::uint64_t, std::uint64_t>>*>(context)->emplace_back(from, to); }, &untouched);
+    }
+#else
+    static_cast<void>(spans);
+#endif
+    return untouched;
+}
+
+void noteFirstTouches(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, std::uint64_t before, std::span<const std::pair<std::uint64_t, std::uint64_t>> untouched) {
+    if (untouched.empty()) return;
+    std::map<std::uint64_t, std::uint32_t> blocks;
+    std::uint64_t pages = 0;
+    for (const auto& [begin, end] : untouched) {
+        for (auto page = begin; page < end; page += WritePageBytes) blocks[tracker.blockOf(page)] |= 1u << (page % WriteBlockBytes / WritePageBytes);
+        pages += (end - begin) / WritePageBytes;
+    }
+    std::size_t stamped = 0;
+    for (const auto& [block, touched] : blocks) {
+        const auto stamp = tracker.stampOf(block);
+        const auto stored = tracker.cpuStoredPages.find(block);
+        if (stamp <= before || stored == tracker.cpuStoredPages.end()) continue;
+        bool written = false;
+        for (std::size_t page = 0; page < stored->second.pages.size(); ++page) written = written || (stored->second.pages[page] > before && (touched >> page & 1u) == 0);
+        if (written) continue;
+        tracker.firstTouchStamps[block] = stamp;
+        ++stamped;
+    }
+    static std::atomic<std::uint64_t> imports{0};
+    static std::atomic<std::uint64_t> allPages{0};
+    const auto count = imports.fetch_add(1, std::memory_order_relaxed) + 1u;
+    const auto total = allPages.fetch_add(pages, std::memory_order_relaxed) + pages;
+    if (!std::has_single_bit(count)) return;
+    std::fprintf(stderr, "[first-touch] #%llu: the import of 0x%llx+0x%llx was the first to read %llu pages, so %zu 64 KiB blocks that nobody wrote count as written by the CPU; %llu pages so far\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(first), static_cast<unsigned long long>(stop - first), static_cast<unsigned long long>(pages), stamped, static_cast<unsigned long long>(total));
+}
+
 bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function<bool()>& import, bool staysWatched, bool importMayWriteGuest) {
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return import();
     if (!staysWatched) {
@@ -3275,6 +3557,8 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
     std::vector<std::uint64_t> hashes(static_cast<std::size_t>((stop - first) / page), 0);
     for (const auto& [begin, end] : spans) CheckRange(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin), 1, false);
     std::vector<std::uint8_t> unknown(hashes.size(), 0);
+    const auto untouched = untouchedRanges(spans);
+    const std::uint64_t before = tracker.generation;
     HashPages(first, spans, hashes, unknown);
     const auto failWalk = importWalkFailureForTest.load(std::memory_order_acquire);
     const auto failSpan = importWalkFailureSpanForTest.load(std::memory_order_acquire);
@@ -3292,6 +3576,7 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
         leaving.push_back(span);
         return true;
     });
+    noteFirstTouches(tracker, first, stop, before, untouched);
     leave(leaving);
     if (!runImport()) return false;
     bumpSubscriptions(first, stop - first, WriteBumpSource::Import);
@@ -3344,6 +3629,23 @@ bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t 
     return rewatched;
 }
 
+bool OnlyFirstTouchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || generation == 0) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || !tracker.covers(address, bytes)) return false;
+    bool touched = false;
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
+        const auto stamp = tracker.stampOf(block);
+        if (stamp <= generation) continue;
+        const auto found = tracker.firstTouchStamps.find(block);
+        if (found == tracker.firstTouchStamps.end() || found->second != stamp) return false;
+        touched = true;
+    }
+    return touched;
+}
+
 bool Rewatched(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
@@ -3388,20 +3690,22 @@ bool Watched(std::uint64_t address, std::size_t bytes) {
     return tracker.watched && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address && tracker.covers(address, bytes);
 }
 
-std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool deduplicated) {
     Pages().initialize();
     auto* subscription = new WriteSubscription;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> watched;
     constexpr std::uint64_t page = 4096;
     for (const auto& [begin, end] : ranges) {
         if (end <= begin) continue;
-        for (auto block = begin / IndexBlockBytes; block <= (end - 1) / IndexBlockBytes; ++block) subscription->blocks.push_back(block);
+        subscription->blockRanges.push_back({begin / IndexBlockBytes, (end - 1) / IndexBlockBytes});
         const auto first = begin & ~(page - 1);
         const auto stop = (end + page - 1) & ~(page - 1);
         if (Watched(first, static_cast<std::size_t>(stop - first))) watched.emplace_back(first, stop);
     }
-    std::sort(subscription->blocks.begin(), subscription->blocks.end());
-    subscription->blocks.erase(std::unique(subscription->blocks.begin(), subscription->blocks.end()), subscription->blocks.end());
+    mergeRanges(subscription->blockRanges);
+    subscription->deduplicated = deduplicated;
+    std::uint64_t subscribedBlocks = 0;
+    for (const auto& range : subscription->blockRanges) subscribedBlocks += range.last - range.first + 1;
     std::sort(watched.begin(), watched.end());
     for (const auto& range : watched) {
         auto& spans = subscription->spans;
@@ -3417,11 +3721,11 @@ std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std
     auto& index = Index();
     {
         std::lock_guard lock(index.mutex);
-        for (const auto block : subscription->blocks) index.byBlock[block].push_back(subscription);
+        for (const auto& range : subscription->blockRanges) addSegments(index, subscription, range);
         index.live.fetch_add(1, std::memory_order_acq_rel);
     }
     index.subscriptions.fetch_add(1, std::memory_order_relaxed);
-    index.blocks.fetch_add(subscription->blocks.size(), std::memory_order_relaxed);
+    index.blocks.fetch_add(subscribedBlocks, std::memory_order_relaxed);
     return std::shared_ptr<WriteSubscription>(subscription, &releaseSubscription);
 }
 
@@ -3710,6 +4014,23 @@ bool DriverStoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t ge
     return tracker.driverStoredOver(address, address + bytes, generation);
 }
 
+void DriverStoredOverEach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<const std::uint64_t> generations, std::span<std::uint8_t> stored) {
+    require(ranges.size() == generations.size() && ranges.size() == stored.size(), "driver store query sizes differ");
+    if (ranges.empty()) return;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto [begin, end] = ranges[index];
+        const auto generation = generations[index];
+        if (!tracker.watched || generation == 0 || end <= begin || !tracker.covers(begin, static_cast<std::size_t>(end - begin))) {
+            stored[index] = 1;
+            continue;
+        }
+        stored[index] = tracker.newestUnstampedStamp(begin, end) > generation || tracker.driverStoredOver(begin, end, generation) ? 1 : 0;
+    }
+}
+
 bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
     if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
@@ -3932,7 +4253,7 @@ namespace {
 // Per-thread GpuMutex wait accounting (APS5_PROFILE_DRAW): a queue worker tags its thread, other
 // threads (the presenter) report untagged.
 constexpr std::size_t GpuLockSiteCount = static_cast<std::size_t>(GpuLockSite::Count);
-constexpr const char* GpuLockSiteNames[GpuLockSiteCount] = {"other", "dispatch", "indirect", "draw", "hook", "wait", "label", "flush", "present", "fill", "copy", "end", "try"};
+constexpr const char* GpuLockSiteNames[GpuLockSiteCount] = {"other", "dispatch", "indirect", "draw", "hook", "wait", "label", "flush", "present", "fill", "copy", "end", "try", "indirect-args", "cold-indirect", "lease-read"};
 
 // Hold-side holder matrix: nanoseconds held per (holder thread, site), added by EndHold. Column 0
 // is every untagged thread (the presenter, game threads); the queue workers take a column each on
@@ -4267,6 +4588,11 @@ void TagGpuLockSite(GpuLockSite site) {
     LockStats().nextSite = site;
 }
 
+void RetagGpuHold(GpuLockSite site) {
+    if (!GpuHoldProfiled() || GpuMutex().DepthOnThisThread() == 0) return;
+    LockStats().holdSite = static_cast<std::size_t>(site);
+}
+
 void MarkPresenterThread() {
     LockStats().holderColumn = PresenterColumn;
 }
@@ -4330,6 +4656,10 @@ std::atomic<void (*)()> queuedWriteSubmitter{nullptr};
 void PrepareHostRead(std::uintptr_t address, std::size_t bytes) {
     if (const auto guard = readGuard.load(std::memory_order_acquire)) guard(address, bytes);
     FlushGpuWrites(address, bytes);
+}
+
+void openTrappedReads(std::uint64_t address, std::size_t bytes) {
+    if (bytes > WritePageBytes) static_cast<void>(GuestWriteWatch::GuestWriteWatchOpenTrappedReads_nid_postfix(static_cast<std::uintptr_t>(address), bytes));
 }
 }
 
@@ -4555,6 +4885,7 @@ void Read(std::uint64_t address, std::span<std::byte> destination, std::size_t a
     const TimedAccess timed(CounterRead, destination.size());
     CountReadCaller(__builtin_return_address(0));
     const auto* source = reinterpret_cast<const void*>(address);
+    openTrappedReads(address, destination.size());
     try {
         CheckRange(source, destination.size(), alignment);
     } catch (const std::runtime_error&) {
@@ -4805,6 +5136,7 @@ void ReadCommitted(std::uint64_t address, std::span<std::byte> destination) {
     FlushGpuWrites(address, destination.size());
     const TimedAccess timed(CounterRead, destination.size());
     CountReadCaller(__builtin_return_address(0));
+    openTrappedReads(address, destination.size());
     copyCommitted(address, destination);
 }
 
@@ -4813,6 +5145,7 @@ void ReadCommittedUnsynced(std::uint64_t address, std::span<std::byte> destinati
     GuardRead(address, destination.size());
     const TimedAccess timed(CounterRead, destination.size());
     CountReadCaller(__builtin_return_address(0));
+    openTrappedReads(address, destination.size());
     copyCommitted(address, destination);
 }
 

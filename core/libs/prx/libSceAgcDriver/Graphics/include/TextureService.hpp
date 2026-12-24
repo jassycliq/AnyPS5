@@ -22,7 +22,9 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -69,6 +71,7 @@ struct BindlessResolution {
     std::uint64_t generation = 0;
     bool perUse = false;
     bool dcc = false;
+    const void* follows = nullptr;
 };
 
 class BindlessResolver {
@@ -91,11 +94,29 @@ public:
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
+    virtual std::size_t Arm(std::uint64_t address, std::size_t bytes) {
+        static_cast<void>(address);
+        static_cast<void>(bytes);
+        return 0;
+    }
+    virtual bool Armed(std::uint64_t address, std::size_t bytes) {
+        static_cast<void>(address);
+        static_cast<void>(bytes);
+        return false;
+    }
+    virtual bool Watched(std::uint64_t address, std::size_t bytes) {
+        static_cast<void>(address);
+        static_cast<void>(bytes);
+        return false;
+    }
 };
+
+enum class HeapNotice : std::uint32_t { Title, Host, Cpu, Driver, Device, Release, Mapping, Shared, Count };
 
 class TextureService {
 public:
     static constexpr std::uint64_t PageBytes = 4096u;
+    static constexpr std::uint64_t NoticeBlockBytes = 65536u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
 
     struct Options {
@@ -105,8 +126,13 @@ public:
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
+        std::uint64_t idlePresents = 8u;
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
+        bool lateBinding = false;
+        bool sweepWatched = false;
+        bool lateLines = false;
+        std::uint64_t lateLinePeriodNanoseconds = 10'000'000'000ull;
     };
 
     struct Counts {
@@ -137,6 +163,9 @@ public:
         std::uint64_t unmapped = 0;
         std::uint64_t evicted = 0;
         std::uint64_t fullEvictions = 0;
+        std::uint64_t reMissed = 0;
+        std::uint64_t useScans = 0;
+        std::uint64_t useScanNanoseconds = 0;
         std::uint64_t serves = 0;
         std::uint64_t serveNanoseconds = 0;
         std::uint64_t presentWaits = 0;
@@ -162,6 +191,28 @@ public:
         std::uint64_t earlyPrepared = 0;
         std::uint64_t earlyUsed = 0;
         std::uint64_t earlyDropped = 0;
+        std::uint64_t followEntries = 0;
+        std::uint64_t snapshotEntries = 0;
+        std::uint64_t sweptEntries = 0;
+        std::uint64_t oldEntries = 0;
+        std::uint64_t oldPerUse = 0;
+        std::uint64_t oldShared = 0;
+        std::uint64_t oldOther = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(HeapNotice::Count)> notices{};
+        std::uint64_t noticesDirtied = 0;
+        std::uint64_t noticesFollowed = 0;
+        std::uint64_t dirtyBlocks = 0;
+        std::uint64_t noticesFiltered = 0;
+        std::uint64_t reproved = 0;
+        std::uint64_t reproveNanoseconds = 0;
+        std::uint64_t oldChecked = 0;
+        std::uint64_t armed = 0;
+        std::uint64_t armNanoseconds = 0;
+        std::uint64_t sweeps = 0;
+        std::uint64_t sweepNanoseconds = 0;
+        std::uint64_t maxServeNanoseconds = 0;
+        std::uint64_t unwaitedPresents = 0;
+        std::uint64_t lateLines = 0;
         std::uint64_t keptRecent = 0;
     };
 
@@ -171,6 +222,22 @@ public:
     TextureService& operator=(const TextureService&) = delete;
 
     static Options OptionsFromEnvironment(std::uint64_t defaultBudgetBytes);
+    static void PushNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image = nullptr);
+    static void NoteDeviceWrite(std::uint64_t begin, std::uint64_t end, const void* image);
+    static std::uint64_t ReprovedTotal();
+    static const TextureService* NoticeOwner();
+    void ReleaseNotices();
+    bool LateBinding() const { return options.lateBinding; }
+    class StoreBack {
+    public:
+        explicit StoreBack(const void* image);
+        ~StoreBack();
+        StoreBack(const StoreBack&) = delete;
+        StoreBack& operator=(const StoreBack&) = delete;
+
+    private:
+        const void* previous;
+    };
 
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
@@ -192,6 +259,12 @@ public:
     std::optional<std::string> Rejection(std::uint32_t fault) const;
     Counts Totals() const;
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);
+    std::optional<std::string> TakeLateBindingLine(std::uint64_t nowNanoseconds);
+    void NotePresent(Recorder& recorder);
+    std::uint64_t Frame() const {
+        std::lock_guard lock(mutex);
+        return frame;
+    }
 
 private:
     enum class TableState { Queued, Reading, Prepared, Done };
@@ -218,6 +291,7 @@ private:
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
     };
+    enum class Binding : std::uint8_t { Old, Follows, Snapshot };
     struct TableReadJob {
         std::uint64_t id;
         std::uint64_t ticket;
@@ -229,6 +303,9 @@ private:
         DeviceImageValue value;
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
+        Binding binding = Binding::Old;
+        bool swept = false;
+        bool dirty = false;
         std::uint64_t createdFrame = 0;
     };
     struct SlotRef {
@@ -243,11 +320,17 @@ private:
         std::size_t operator()(const DeviceImageKeys::Key& key) const noexcept;
     };
     using Lock = std::unique_lock<std::mutex>;
+    struct UseScan {
+        std::vector<std::tuple<std::uint64_t, std::uint64_t, BindlessTableRegistration>> tables;
+        std::unordered_set<DeviceImageKeys::Key, KeyHash> candidates;
+        std::unordered_map<DeviceImageKeys::Key, std::pair<std::uint64_t, std::uint64_t>, KeyHash> used;
+    };
 
     void workerLoop();
     TableReadJob beginRead(Tracked& tracked);
     bool readTable(TableReadJob& job);
     bool failRead(const TableReadJob& job);
+    bool readWords(const BindlessTableRegistration& registration, std::vector<std::uint32_t>& words);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
@@ -265,19 +348,33 @@ private:
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent);
+    UseScan collectScan(std::uint64_t idleBefore) const;
+    void runScan(UseScan& scan);
+    void applyScan(const UseScan& scan);
+    std::uint64_t idleBoundary(Recorder& recorder) const;
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     void commitMisses(Recorder& recorder, Lock& lock, bool background);
-    std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
+    std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses);
     void stageMisses(Lock& lock);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void checkRefusalMapping(Recorder& recorder);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
+    Binding classify(const BindlessResolution& resolution, bool& swept);
+    void armFor(std::uint64_t address, std::uint64_t bytes);
+    void index(const DeviceImageKeys::Key& key, const Entry& entry);
+    void unindex(const DeviceImageKeys::Key& key, const Entry& entry);
+    void countBinding(const Entry& entry, bool add);
+    void rebind(const DeviceImageKeys::Key& key, Entry& entry);
+    void drainNotices();
+    void applyNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image);
+    void reproveDirty(Recorder& recorder, Lock& lock);
+    void sweep(Lock& lock);
     void hostBytes(Counts& counts) const;
 
     BindlessTable& table;
@@ -318,6 +415,14 @@ private:
     std::uint64_t frame = 0;
     std::uint64_t seenSerial = 0;
     std::uint64_t serveSerial = 0;
+    std::deque<std::uint64_t> presentSerials;
+    std::unordered_map<DeviceImageKeys::Key, std::uint64_t, KeyHash> evictedAt;
+    std::optional<UseScan> scanWanted;
+    std::optional<UseScan> scanDone;
+    bool scanning = false;
+    std::uint64_t scanFrame = 0;
+    std::uint64_t scanInterval = 0;
+    std::uint64_t scanPinned = 0;
     Counts totals;
     Counts reported;
     std::uint64_t reportedOldPath = 0;
@@ -325,6 +430,14 @@ private:
     std::uint64_t earlyMapping = 0;
     bool stopping = false;
     bool takingMisses = false;
+    std::unordered_map<std::uint64_t, std::vector<const DeviceImageKeys::Key*>> byBlock;
+    std::vector<DeviceImageKeys::Key> dirtyKeys;
+    std::multimap<std::uint64_t, std::uint64_t> sweptSet;
+    std::uint64_t lastSweepBumps = ~std::uint64_t{0};
+    std::uint64_t lateLineAt = 0;
+    Counts lateReported;
+    std::array<std::uint64_t, 5> trapReported{};
+    std::uint64_t lateMissesReported = 0;
     std::thread worker;
 };
 

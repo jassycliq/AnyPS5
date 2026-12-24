@@ -52,6 +52,7 @@ constexpr wchar_t SharedGenerationsMode[] = L"--compared-shared-generations";
 constexpr wchar_t CpuWritePinMode[] = L"--cpu-write-pin";
 constexpr wchar_t FreshViewMode[] = L"--fresh-view";
 constexpr wchar_t OwnStoreImagesMode[] = L"--own-store-images";
+constexpr wchar_t MapperWindowMode[] = L"--mapper-window";
 #endif
 
 void Require(bool condition, const std::string& message) {
@@ -81,6 +82,54 @@ bool CheckMetadataCommit() {
     PROCESS_MEMORY_COUNTERS_EX queried{};
     Require(K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&queried), sizeof(queried)), "cannot measure private commit after empty-range queries");
     Require(queried.PrivateUsage < after.PrivateUsage + (4u << 20u), "queries allocated untouched tracking leaves");
+    return true;
+}
+
+bool CheckMapperWindow() {
+    constexpr std::uintptr_t LeafBytes = std::uintptr_t{1} << 32;
+    std::uintptr_t window = 0;
+    std::size_t windowBytes = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&window, &windowBytes, &error);
+    if (window == 0 || windowBytes < 4 * LeafBytes) return false;
+    std::uintptr_t arena = 0;
+    std::size_t arenaBytes = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&arena, &arenaBytes);
+    const auto boundary = window + 2 * LeafBytes;
+    const auto base = boundary - Block;
+    constexpr std::size_t bytes = 4 * Block;
+    auto* memory = reinterpret_cast<std::uint8_t*>(base);
+    GuestArena::GuestArenaCommit_nid_postfix(memory, bytes, PAGE_READWRITE, bytes);
+    struct Reset {
+        void* memory;
+        ~Reset() { GuestArena::GuestArenaReset_nid_postfix(memory, bytes); }
+    } reset{memory};
+    std::memset(memory, 0x11, bytes);
+    Require(Watched(base, bytes), "a committed mapper window range is not write watched");
+    Require(!Watched(arena + arenaBytes, Block) && !Watched(window - Block, Block) && !Watched(window + windowBytes, Block), "a range outside both windows is write watched");
+    BumpCollectEpoch();
+    const auto collected = CollectWrites(base, bytes);
+    Require(collected != 0, "the mapper window range was not collected");
+    MarkWritten(boundary, 4);
+    Require(UnchangedSince(base, Block, collected) && !UnchangedSince(base, bytes, collected), "a driver store in the mapper window did not stamp exactly its block");
+    Require(UnchangedSinceCollected(boundary, Block, collected), "a driver store in the mapper window became a CPU store");
+    static_cast<volatile std::uint8_t*>(memory)[0] = 0x22;
+    CollectWritesUncached(base, bytes);
+    Require(!UnchangedSinceCollected(base, Block, collected), "a CPU store in the mapper window was missed");
+    Require(UnchangedSinceCollected(boundary, 3 * Block, collected), "a CPU store in the mapper window stamped other blocks");
+    Require(NewestStamp(base, Block) >= collected, "the mapper window block has no newer stamp");
+    Unwatch(base, Block);
+    Require(!Watched(base, Block) && Watched(boundary, 3 * Block), "Unwatch in the mapper window left the wrong blocks watched");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> back{{{base, base + Block}}};
+    Rewatch(back);
+    Require(Watched(base, bytes), "Rewatch in the mapper window did not restore the block");
+    std::array<std::byte, 256> same{};
+    same.fill(std::byte{0x11});
+    Require(CompareMapped(boundary + Block, same) == Compare::Equal, "CompareMapped in the mapper window");
+    Require(CompareMapped(boundary + 8 * Block, same) == Compare::Unmapped, "a reserved mapper window page compared as mapped");
+    std::array<std::uint64_t, 1> words{};
+    Require(GuestArena::GuestArenaArmOwned_nid_no_patch(boundary + Block, 64, words.data(), words.size(), 1), "owned proofs refuse the mapper window");
+    std::cout << "mapper window write tracking passed\n";
     return true;
 }
 
@@ -213,6 +262,11 @@ void CheckDriverStoredOver() {
     std::array<std::uint8_t, 64> unwatched{};
     const auto outside = reinterpret_cast<std::uint64_t>(unwatched.data());
     if (!Watched(outside, unwatched.size())) Require(DriverStoredOver(outside, unwatched.size(), TrackerGeneration()), "a range outside the write watch reads as not stored over by the driver");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 4> ranges{{{base + 0x100, base + 0x108}, {base + 0x200, base + 0x208}, {base + 0x100, base + 0x108}, {base + 0x200, base + 0x208}}};
+    const std::array<std::uint64_t, 4> generations{synced, synced, stamped, 0};
+    std::array<std::uint8_t, 4> each{};
+    DriverStoredOverEach(ranges, generations, each);
+    Require(each[0] == 1 && each[1] == 0 && each[2] == 0 && each[3] == 1, "DriverStoredOverEach differs from DriverStoredOver");
 }
 
 void CheckStoredOverUsesPageEvidence() {
@@ -3552,6 +3606,9 @@ int main(int argc, char** argv) {
         if (std::wstring_view(GetCommandLineW()).ends_with(OwnStoreImagesMode)) {
             CheckOwnStoreImages();
             return 0;
+        }
+        if (std::wstring_view(GetCommandLineW()).ends_with(MapperWindowMode)) {
+            return CheckMapperWindow() ? 0 : 77;
         }
 #endif
         CheckSharedBlock();

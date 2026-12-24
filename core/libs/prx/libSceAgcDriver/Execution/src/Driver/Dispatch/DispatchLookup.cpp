@@ -14,6 +14,14 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
         const auto found = dispatchCache.find(key);
         std::shared_ptr<DispatchEntry> entry = found != dispatchCache.end() ? found->second : nullptr;
         if (entry == nullptr) ++entryCounters.absent;
+        if (profile) {
+            if (entry == nullptr) {
+                if (dispatchKeysEvicted.contains(key)) ++entryCounters.absentEvicted;
+                else if (dispatchProgramsSeen.contains(address)) ++entryCounters.absentKeyChanged;
+                else ++entryCounters.absentNewProgram;
+            }
+            traceInsert(dispatchProgramsSeen, address);
+        }
         if (validateUnlocked) cacheLock.unlock();
         phaseTiming.Phase(PhaseLookup);
         if (entry != nullptr) {

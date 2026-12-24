@@ -37,6 +37,11 @@ inline bool QueryBatchesNeedFence(VkDriverId driver) {
 class Buffer;
 class DeviceBuffer;
 
+struct KeptPixelCell {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+};
+
 class CommandState {
 public:
     enum Slot : std::uint32_t {
@@ -187,6 +192,10 @@ public:
     VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy);
     void OpenBatch() { ensureOpen(); }
     bool RunOpen() const { return open != nullptr && open->deferredDispatchQueue != 0; }
+    // Whether every command of the open batch already has its trailing barrier: no render pass and
+    // no deferred dispatch run is open (true without an open batch). Stores the open batch made into
+    // a heap mirror are then ordered before any later GPU use, as a submitted batch's are.
+    bool OpenWorkBarriered() const { return open == nullptr || (!open->renderPass.open && open->deferredDispatchQueue == 0); }
     void AfterRun(std::function<void(Recorder&)> work);
     bool CloseRunOwing(const void* owner);
     struct OverlapStatistics {
@@ -326,6 +335,25 @@ public:
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    // The writable heap mirrors an address-storing program may store into (GuestBufferMemory::
+    // addAddressStoreSpans): noted like any written range, but marked as stores into the mirror
+    // itself, so a mirror refresh can tell them from writes that reach guest memory some other way.
+    static constexpr std::int16_t MirrorSpanValue = -3;
+    void NotePendingMirrorSpans(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    // What a heap mirror refresh of [address, address + bytes) finds pending there: nothing; only
+    // mirror spans of batches already submitted; a mirror span of the open batch; or anything else
+    // (a written V#, a store reach, a label, a queued store or label).
+    enum class MirrorWrites { None, SubmittedSpans, OpenSpans, Other };
+    MirrorWrites MirrorWritesIn(std::uint64_t address, std::size_t bytes) const;
+    // The ranges noted lately (written ranges, labels, queued stores and sample dumps, as noted), in
+    // a ring of RecentNoteRing entries: a reader that took RecentNoteCount() at some point learns
+    // whether anything noted since then overlaps its sorted, merged [begin, end) spans (Lost: the
+    // ring no longer reaches back that far, so it must assume an overlap). `mirrorSpans` false
+    // skips the notes of NotePendingMirrorSpans (stores into a heap mirror itself).
+    enum class RecentNotes { None, Hit, Lost };
+    static constexpr std::size_t RecentNoteRing = 16384;
+    std::uint64_t RecentNoteCount() const;
+    RecentNotes RecentNotesSince(std::uint64_t since, std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool mirrorSpans) const;
     struct WriteSource {
         std::uint64_t program = 0;
         std::uint32_t queue = 0;
@@ -421,6 +449,9 @@ public:
         std::uint64_t rangeBegin;
         std::uint64_t rangeEnd;
         std::size_t batchesToFinish;
+        // Whether a written V#'s note overlaps the access in the target batch; false means only an
+        // address-based build's store reach (every range its stores could touch) overlapped it.
+        bool exactStore = false;
         bool reachOnly = false;
         WriteSource writer;
         std::uint64_t reachBytes = 0;
@@ -467,6 +498,22 @@ public:
     void FinishUpTo(std::uint64_t serial);
     // Submits and waits for every batch, running completions in order.
     void Sync();
+    // Unless APS5_NO_UNLOCKED_PACKET_SYNC is set: Sync() for the wait a draw or dispatch makes at its very end (the
+    // "address-based" source), with the GPU wait made WITHOUT the GpuMutex when the caller's
+    // acquisition is the outermost one on this thread and the device has a timeline (as
+    // SyncThrough's unlocked wait does); the completions run under it again. Anything else (the
+    // switch off, a nested acquisition, a completion action, no timeline) syncs as Sync() does.
+    // Returns false when the recorder was torn down while the mutex was free: the caller must not
+    // touch it again (every completion ran in its teardown).
+    bool SyncUnlockedIfOutermost();
+    // Unless APS5_NO_UNLOCKED_SITE_SYNC is set: FinishUpTo with the GPU wait made WITHOUT the GpuMutex when the
+    // caller's acquisition is the outermost one on this thread (as SyncUnlockedIfOutermost); the
+    // open batch is submitted first when it is the target. Returns false when the recorder was torn
+    // down while the mutex was free (the caller must not touch it again).
+    bool FinishUpToUnlockedIfOutermost(std::uint64_t serial);
+    static bool UnlockedSiteSync();
+    // Off with APS5_NO_UNLOCKED_RESOURCE_SYNC (CompletePendingCpuWrites' wait, see Recorder.cpp).
+    static bool UnlockedResourceSync();
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
     bool CountsSamplesInSegments() const { return segmentMode(); }
@@ -480,6 +527,7 @@ public:
     std::uint64_t SamplesTotal();
     bool DumpSamples(VkDeviceAddress target, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
     void NoteSampledDraw(VkCommandBuffer commands);
+    bool NoteUncountedDraw(VkCommandBuffer commands);
     void NoteDrawTraceToken(std::uint64_t token) noexcept;
     void NoteFaultToken(AgcDriver::FaultToken token) noexcept;
     bool QueuesSampleDumps() const;
@@ -488,6 +536,10 @@ public:
     bool CanHoldSampledDraws(std::uint32_t resumes) const;
     void HoldSampledDraws();
     void ResumeSampledDraws();
+    KeptPixelCell CellForCountedDraw(VkCommandBuffer commands);
+    bool SegmentActive() const { return open != nullptr && open->segmentActive; }
+    bool CellsAvailable() const { return segmentMode(); }
+    static void NoteInexactSampledDraw(const std::string& state);
     void RecordUncounted(const std::function<void(CommandState&)>& record);
     CommandState& GraphicsState();
     struct SampleDumpStatistics {
@@ -497,6 +549,8 @@ public:
         std::uint64_t segments;
         std::uint64_t folds;
         std::uint64_t capacityFolds;
+        std::uint64_t keptPixelCells;
+        std::uint64_t inexactDraws;
     };
     static SampleDumpStatistics SampleDumpCounts();
     struct QueuedWrite {
@@ -660,6 +714,10 @@ public:
     // validation instead of one per run, and every test sees the same snapshot (design13 R1's p0).
     using WriteRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     static std::shared_ptr<const WriteRanges> PendingWriteSnapshot();
+    std::shared_ptr<const WriteRanges> PendingWriteCover() const;
+    static bool DefaultFlushHook();
+    static std::span<const std::pair<std::uint64_t, std::uint64_t>> ThreadQueuedLabelRanges();
+    static std::uint64_t ThreadHookActions();
     static bool SnapshotOverlaps(const WriteRanges* snapshot, std::uint64_t address, std::size_t bytes);
     // A label behind pending completions (CPU write-backs the label must not precede): stored to
     // guest memory by a completion action appended to the open batch, or to the newest in-flight
@@ -879,6 +937,9 @@ private:
         VkQueryPool handle;
         std::uint32_t slot = 0;
         std::uint64_t batch = 0;
+        VkBuffer cellBuffer = VK_NULL_HANDLE;
+        VkDeviceSize cellOffset = 0;
+        const std::byte* cellHost = nullptr;
     };
     static_assert(std::is_nothrow_move_constructible_v<SampleSegment> && std::is_nothrow_move_assignable_v<SampleSegment>);
     struct Batch {
@@ -943,6 +1004,10 @@ private:
         std::uint32_t segmentNext = 0;
         std::uint32_t segmentSlot = 0;
         bool segmentActive = false;
+        std::shared_ptr<Buffer> keptCells;
+        std::uint32_t keptCellNext = 0;
+        KeptPixelCell keptCell;
+        bool keptCellLive = false;
         std::uint32_t queuedDumps = 0;
         std::vector<std::uint64_t> timedKeys;
         std::vector<std::uint64_t> timedBytes;
@@ -1081,6 +1146,7 @@ private:
     std::uint64_t sampleBatches = 0;
     bool countingSamples = false;
     bool sampledDrawsHeld = false;
+    int keptCellMemory = 0;
     int meshArgumentState = 0;
     VkPipelineLayout meshArgumentLayout = VK_NULL_HANDLE;
     VkPipeline meshArgumentPipeline = VK_NULL_HANDLE;
@@ -1189,6 +1255,15 @@ private:
     // Whether a write-back noted after `sequence` overlapped [begin, end); true when the ring no
     // longer reaches back to `sequence` (conservative: the store runs as before).
     bool writtenBackSince(std::uint64_t sequence, std::uint64_t begin, std::uint64_t end);
+    struct RecentNote {
+        std::uint64_t begin;
+        std::uint64_t end;
+        bool mirrorSpan;
+    };
+    void noteRecent(std::uint64_t begin, std::uint64_t end, bool mirrorSpan = false);
+    mutable AgcDriver::Mutex recentMutex;
+    std::vector<RecentNote> recentNotes;
+    std::uint64_t recentNoteCount = 0;
     AgcDriver::Mutex writtenBackMutex;
     std::deque<std::array<std::uint64_t, 3>> writtenBack;
     std::uint64_t writtenBackSequence = 0;

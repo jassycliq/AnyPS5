@@ -119,6 +119,24 @@ public:
 private:
     const ShaderRecompiler::ImageOverwriteDispatch* previous;
 };
+// The direct dispatch being recorded on this thread, for the store bounds of its written buffers
+// (ShaderRecompiler::BufferStoreRange): set by the dispatch packet around its synchronous work and
+// by its queued item, and used only by a recorded dispatch of the same program and grid.
+struct StoreBoundDispatch {
+    std::uint64_t program = 0;
+    ShaderRecompiler::ImageOverwriteDispatch facts{};
+};
+const StoreBoundDispatch*& CurrentStoreBoundDispatch();
+class StoreBoundDispatchScope {
+public:
+    explicit StoreBoundDispatchScope(const StoreBoundDispatch* dispatch) : previous(CurrentStoreBoundDispatch()) { CurrentStoreBoundDispatch() = dispatch; }
+    ~StoreBoundDispatchScope() { CurrentStoreBoundDispatch() = previous; }
+    StoreBoundDispatchScope(const StoreBoundDispatchScope&) = delete;
+    StoreBoundDispatchScope& operator=(const StoreBoundDispatchScope&) = delete;
+
+private:
+    const StoreBoundDispatch* previous;
+};
 std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, const GuestTextureResource& resource, std::uint32_t firstLayer, std::uint32_t layerCount);
 // Whether `image` is still the storage cache's image of its surface (what CachedStorageSurface
 // would return); a true answer counts as a use for the cache's eviction order, as a lookup would.
@@ -392,7 +410,20 @@ public:
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
-    void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr, const CompiledShader* compute = nullptr);
+    // storeKey names the use for the store-reach narrowing when program is 0 (a draw's
+    // DrawStoreKey, given only when the draw registers a completion that learns it).
+    // storeFacts: the direct dispatch this use records, when its grid and user data are known; the
+    // pending-write notes of written elements with proved store bounds then cover only the bytes
+    // the dispatch can store (see storeBounds).
+    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint64_t storeKey = 0, const DrawBindings* bindings = nullptr, const ShaderRecompiler::ImageOverwriteDispatch* storeFacts = nullptr, const CompiledShader* compute = nullptr);
+    // After CheckFaults or WriteBackBuffers of a dispatch of program: teaches the store-reach
+    // narrowing (APS5_NARROW_STORE_REACH) what that use stored.
+    void LearnStoreReach(std::uint64_t program) const;
+    // A draw's key for the store-reach narrowing: its stage programs folded into one value with
+    // the top bit set (never a program address), or 0 when it has none.
+    std::uint64_t DrawStoreKey() const;
+    // A keyed use that registered no completion after all: its key keeps full reach from now on.
+    void AbandonStoreReach(std::uint64_t key) const;
     void RequireStorageDccKeysWritable() const;
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
@@ -407,7 +438,6 @@ public:
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true) const;
     void MovedRunAccesses(const DrawBindings& bindings, std::vector<std::array<std::uint64_t, 3>>& out) const;
     bool HoldsLease() const { return guestMemory.HoldsLease(); }
-    bool StorePages() const;
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
@@ -447,6 +477,14 @@ public:
     void NoteReadImages(std::unordered_map<const StorageTexture*, ImageReaders>& images, bool unused) const;
     bool ReadsImageRange(std::uint64_t address, std::size_t bytes) const;
     bool HasCachedStorageImages() const;
+    struct StoredSurfaces {
+        std::size_t images = 0;
+        std::size_t buffers = 0;
+        GuestTextureResource image{};
+        std::pair<std::uint64_t, std::uint64_t> buffer{};
+        bool readBack = false;
+    };
+    StoredSurfaces Stores() const;
     bool HoldsReleasedTexture() const;
     std::uint32_t TableElements() const { return tableElements[0] + tableElements[1]; }
     const std::vector<std::uint32_t>& LayoutKey() const { return layoutKey; }
@@ -553,7 +591,7 @@ public:
     // milliseconds (zero when not profiling), so the draw path can total them separately from
     // dispatches. bindingsMs covers the binding plan (stage A) and the image lookups (stage B);
     // prepareMs/completeMs are the two stages' totals.
-    enum class BuildPhase : std::size_t { Bindings, Precollect, Upload, Descriptors, StageA, Images, Bda, StageB, Count };
+    enum class BuildPhase : std::size_t { Bindings, Precollect, Upload, Descriptors, StageA, Images, Bda, ImageTables, StageB, Count };
     struct BuildTiming {
         double bindingsMs = 0;
         double uploadMs = 0;
@@ -891,6 +929,16 @@ private:
     // Guest buffer elements bound read-only: each use of this object skips that many pending-write
     // notes (counted in MarkGpuWrites for the [buffers] line).
     std::size_t readOnlyBuffers = 0;
+    // Written guest buffer elements whose stores the recompiler bounded (bufferStoreBounds), with
+    // the V#'s base, bound size and stride; swizzled and ADD_TID V#s are left out.
+    struct StoreBoundElement {
+        std::uint64_t address = 0;
+        std::size_t size = 0;
+        std::uint32_t stride = 0;
+        ShaderRecompiler::BufferStoreBound proof{};
+    };
+    std::vector<StoreBoundElement> storeBounds;
+    bool narrowProvenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, const ShaderRecompiler::ImageOverwriteDispatch& facts, std::vector<std::pair<std::uint64_t, std::uint64_t>>& narrowed) const;
     std::chrono::steady_clock::time_point lastFullWalk = std::chrono::steady_clock::now();
     std::uint64_t walkImportGeneration = HostImportSetGeneration();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writeOnlyRanges;
@@ -981,6 +1029,8 @@ private:
     // The compute constructor's shader and captured regions: the caller's objects, valid only until
     // the build (Complete() for a deferred one) is done, and reset then (forgetDeferredInputs).
     CompiledShader deferredCompute{};
+    // The programs of the build's stages, each once, for DrawStoreKey.
+    std::vector<std::uint64_t> stagePrograms;
     std::span<const GuestMemorySnapshot> deferredSnapshots;
     // The deferred build is address-based: everything runs in Complete().
     bool lockedBuild = false;
@@ -991,6 +1041,7 @@ private:
     bool unlockedPrepare = false;
     bool completed = false;
     std::chrono::steady_clock::time_point phaseStart;
+    std::string profiledShaders;
 };
 
 // Built ShaderResources by the content the build consumed (see ShaderResources::ContentKey), so a

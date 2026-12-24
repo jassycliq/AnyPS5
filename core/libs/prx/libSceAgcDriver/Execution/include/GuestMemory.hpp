@@ -139,17 +139,27 @@ void SetFreshCollectHook(FreshCollectHook hook);
 #endif
 bool Watched(std::uint64_t address, std::size_t bytes);
 bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool OnlyFirstTouchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool Rewatched(std::uint64_t address, std::size_t bytes);
 void RewatchedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> since, std::span<std::uint8_t> rewatched);
 std::uint64_t CollectWrites(std::uint64_t address, std::size_t bytes);
+void CollectWritesEach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::vector<std::size_t>& incomplete);
 struct WriteSubscription;
+// An inclusive range of 64 KiB write index blocks (WriteBlockOf).
+struct BlockRange {
+    std::uint64_t first;
+    std::uint64_t last;
+    bool operator==(const BlockRange&) const = default;
+};
 bool WriteIndexEnabled();
-std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool deduplicated = false);
 std::uint64_t SubscriptionGeneration(const WriteSubscription& subscription);
 std::span<const std::pair<std::uint64_t, std::uint64_t>> SubscriptionSpans(const WriteSubscription& subscription);
 bool SweepSubscription(const WriteSubscription& subscription);
-bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t generation, std::vector<std::uint64_t>& blocks, std::vector<std::uint64_t>& lookupBlocks);
+// The blocks bumped (plain and by lookup sources) after `generation`, as sorted, merged block ranges.
+bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t generation, std::vector<BlockRange>& blocks, std::vector<BlockRange>& lookupBlocks);
 void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t generation);
+std::uint64_t RestartSubscription(WriteSubscription& subscription);
 std::uint64_t WriteBlockOf(std::uint64_t address);
 void NoteGpuPending(std::uint64_t address, std::size_t bytes);
 void NoteTextureReleased(std::uint64_t address);
@@ -166,6 +176,8 @@ struct WriteIndexStats {
     std::array<std::uint64_t, static_cast<std::size_t>(WriteBumpSource::Count)> bySource{};
 };
 WriteIndexStats WriteIndexCounted();
+using WriteNoticeListener = void (*)(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source);
+void SetWriteNoticeListener(WriteNoticeListener listener);
 void ResetWriteIndexCounts();
 bool UnchangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // UnchangedSince for several ranges under one tracker lock: true only when every one holds.
@@ -203,6 +215,10 @@ void ChangedComparedPages(std::uint64_t address, std::size_t bytes, std::vector<
 void SetComparedDecisionHookForTest(void (*hook)());
 bool StoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool DriverStoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+// DriverStoredOver for many ranges under one tracker lock: stored[i] is 1 when the driver stored into
+// ranges[i] after generations[i] (a TrackerGeneration value), by a stamped store or by an unstamped one
+// in the range's slot, and 1 whenever nothing is known (no write watch, generation 0, outside it).
+void DriverStoredOverEach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<const std::uint64_t> generations, std::span<std::uint8_t> stored);
 bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // Collect epoch: within one epoch a range already collected is not walked again, CollectWrites
@@ -228,7 +244,20 @@ bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, 
 // A thread that never bumps (the presenter, game threads inside the flush hook) gets a fresh epoch
 // for every collect: nothing is reused without an ordering point. APS5_PACKET_EPOCH=1 makes the
 // workers bump before every packet as before. CollectEpochBumps counts the bumps ([guestmem] line).
+// A thread that does a queue's work after that queue's ordering point (a draw committer or finisher)
+// bumps its own epoch and then calls FollowCollectEpoch with the newest epoch any thread had bumped
+// when the queue's ordering point was noted (LatestCollectEpoch, read after the note's token was
+// taken): every walk started at or after that epoch started after the ordering point, so it answers
+// the thread's collects as it would the worker's. The thread's own epoch stays unique and keeps
+// keying its private memos; the floor only lowers what the shared walk record must reach, and the
+// thread's next bump or adoption clears it. CollectNeedEpoch is that lowered epoch (or the thread's
+// own epoch, 0 without one), for callers that keep their own per-epoch records. CollectMemoHits
+// counts collects answered without a walk.
 void BumpCollectEpoch();
+void FollowCollectEpoch(std::uint64_t epoch);
+std::uint64_t LatestCollectEpoch();
+std::uint64_t CollectNeedEpoch();
+std::uint64_t CollectMemoHits();
 void BumpCollectEpochSince(std::uint64_t since);
 void RaiseCollectSince(std::uint64_t since);
 void ShareCollectWalks(bool share);
@@ -350,8 +379,11 @@ std::uint32_t GpuLockThreadTag();
 // as acquisitions; the hold they start is timed under "try". Holds are timed per site as well (the
 // outermost acquisition of a thread until its unlock; APS5_NO_HOLD_PROFILE=1 turns that off), so
 // the line shows who holds the mutex, not only who waits for it.
-enum class GpuLockSite : std::uint8_t { Other = 0, Dispatch, Indirect, Draw, Hook, Wait, Label, Flush, Present, Fill, Copy, End, Try, Count };
+enum class GpuLockSite : std::uint8_t { Other = 0, Dispatch, Indirect, Draw, Hook, Wait, Label, Flush, Present, Fill, Copy, End, Try, IndirectArgs, ColdIndirect, LeaseRead, Count };
 void TagGpuLockSite(GpuLockSite site);
+// The calling thread's current outermost hold is counted under `site` from its start: for a hold
+// that was released and retaken around a wait (tagged Wait) and then carries on with its own work.
+void RetagGpuHold(GpuLockSite site);
 // A GPU wait (a fence or timeline wait that found its work unfinished) made while the calling
 // thread holds GpuMutex: counted on the thread's [lock] line as 'locked GPU waits' (APS5_PROFILE_DRAW).
 void NoteLockedGpuWait(double ms);

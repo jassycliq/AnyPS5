@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DrawStatistics.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
@@ -402,9 +403,35 @@ bool EmptyIndirectSkip() {
 
 void FinishLeaseWritesBeforeRead() {
     if (!Graphics::LeaseWritesMayBePending()) return;
-    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::LeaseRead);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
-    Graphics::FinishLeaseWrites();
+    if (Graphics::Recorder::UnlockedSiteSync()) static_cast<void>(Graphics::FinishLeaseWritesUnlockedIfOutermost());
+    else Graphics::FinishLeaseWrites();
+}
+
+// Unless APS5_NO_INDIRECT_LEASE_PREWAIT is set, an indirect draw whose variant has finished writing
+// leases under the draw's hold (its CPU record read in prepareDraw) finishes them first thing in that
+// hold, while it is the thread's outermost one and no draw state is built yet, with the GPU mutex
+// released for the wait (unless APS5_NO_UNLOCKED_SITE_SYNC is set). Leases noted while it was free
+// are finished in a second pass; the hold then runs on into the draw, so no other thread can note
+// one between the finish and the read.
+bool indirectLeasePrewait() {
+    return !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoIndirectLeasePrewait);
+}
+
+void prewaitIndirectLeases(const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages) {
+    if (!indirectLeasePrewait() || !Graphics::Recorder::UnlockedSiteSync()) return;
+    if (!drawParameters.indirect || drawParameters.indirect->capturedRecords || stages.empty() || stages.front().program == nullptr) return;
+    if (GuestMemory::GpuMutex().DepthOnThisThread() != 1 || !Graphics::LeaseWritesMayBePending()) return;
+    if (!Graphics::IndirectLeaseWaitLikely(stages.front().program->variantId)) return;
+    const auto start = std::chrono::steady_clock::now();
+    for (int pass = 0; pass < 2 && Graphics::LeaseWritesMayBePending(); ++pass) {
+        // False: the recorder was torn down while the mutex was free (its completions all ran).
+        if (!Graphics::FinishLeaseWritesUnlockedIfOutermost()) break;
+    }
+    // The retaken hold is the draw's own from here.
+    GuestMemory::RetagGpuHold(GuestMemory::GpuLockSite::Draw);
+    Graphics::CountIndirectLeasePrewait(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 }
 
 struct CpuIndirectProgramsStorage {};
@@ -492,6 +519,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         gpuLock.lock();
         timing.Mark("gpu_mutex_wait");
         phaseTiming.Phase(DrawRowLockWait);
+        PrewaitLabelReadback(GuestMemory::GpuLockSite::Draw, false);
         if (device == nullptr) device = std::make_shared<VulkanDevice>();
         localDevice = device;
 
@@ -1219,7 +1247,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         }
         try {
             require(result.pushConstants.size() <= pushBudget, "stage push constants exceed the pipeline push constant block");
-            stages.push_back({program.binary.stage, &result, result.pushConstants.empty() ? 0u : pushCursorBytes, stageCaptures[i].registeredViews.get()});
+            stages.push_back({program.binary.stage, &result, result.pushConstants.empty() ? 0u : pushCursorBytes, stageCaptures[i].registeredViews.get(), program.binary.codeAddress});
             pushCursorBytes += static_cast<std::uint32_t>(result.pushConstants.size());
         } catch (...) {
             TraceMaterializationFailure(trace.token, submission, packetOffset, "push-constant-validation", completedSubdraws, std::current_exception());
@@ -1386,6 +1414,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         gpuLock.lock();
         timing.Mark("gpu_mutex_wait");
         phaseTiming.Phase(DrawRowLockWait);
+        PrewaitLabelReadback(GuestMemory::GpuLockSite::Draw, false);
 
         if (auto current = device.Load(); current != nullptr && current != localDevice) {
             static std::atomic<std::uint64_t> replaced{0};
@@ -1804,6 +1833,10 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
     if (localDevice != nullptr && !earlyTestsModule) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    // Before the device is read: the early finishes may release the mutex. The label one first, so
+    // no lease can be noted while the mutex is free between the lease finish and the draw.
+    PrewaitLabelReadback(GuestMemory::GpuLockSite::Draw, false);
+    prewaitIndirectLeases(drawParameters, stages);
     if (auto current = device.Load(); current != nullptr && current != localDevice) localDevice = std::move(current);
     struct SubmitDue {
         Driver& driver;

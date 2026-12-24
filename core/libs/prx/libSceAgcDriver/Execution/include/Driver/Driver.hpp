@@ -70,6 +70,8 @@ class Driver {
 public:
     static Driver& Get();
     static std::uint64_t GpuMapImportThreads();
+    friend bool DescribeGuestAddress(std::uint64_t address, std::uint64_t value, char* out, std::size_t capacity) noexcept;
+    friend void DescribeDriverState(char* out, std::size_t capacity) noexcept;
     ~Driver();
     void Shutdown();
     void WaitIdle();
@@ -168,6 +170,7 @@ public:
     static std::uint64_t DrawCacheEntryLimit(std::uint64_t budget, const char* configured);
     static ShaderMemory::PendingWrite QueryPendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
     std::shared_ptr<const ShaderRegistry> RegisteredShaders();
+    std::uint64_t RegisteredProgramContent(std::uint64_t address);
     static void SetCaptureCheckHook(void (*hook)());
     static void SetDrawEntryHook(void (*hook)());
     static void NotePendingWaitForTest(std::span<const std::uint32_t> packet);
@@ -251,7 +254,7 @@ private:
     static std::uint64_t variantBytes(const DispatchVariant& variant);
     void accountVariant(const DispatchVariant& variant, bool added);
     void eraseDispatchEntry(std::unordered_map<std::uint64_t, std::shared_ptr<DispatchEntry>>::iterator it);
-    void storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVariant> fresh, const std::shared_ptr<DispatchEntry>& missedEntry, std::shared_ptr<DispatchVariant>& attachVariant);
+    void storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVariant> fresh, const std::shared_ptr<DispatchEntry>& missedEntry, std::shared_ptr<DispatchVariant>& attachVariant, bool profile = false);
     void classifyDiffering(std::uint64_t program, std::uint64_t key, const DispatchVariant& old, const DispatchVariant& fresh, const ShaderRecompiler::ResourceCapture* capture, EntryCounters& counters);
     void reportDispatchCache(EntryCounters& counters);
     void lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering);
@@ -596,6 +599,7 @@ private:
     CapturedChunkTable drawCacheChunks;
     std::unordered_map<std::uint64_t, std::uint64_t> drawShapes;
     std::unordered_set<std::uint64_t> traceShapes, traceKeysSeen, traceKeysEvicted;
+    std::unordered_set<std::uint64_t> dispatchKeysEvicted, dispatchProgramsSeen;
     std::list<std::uint64_t> drawOrder;
     std::unordered_map<std::uint64_t, std::shared_ptr<const DrawRelocation>> drawRelocations;
     std::unordered_map<std::uint64_t, std::uint64_t> drawAliases;

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -270,11 +271,54 @@ void CheckThreads() {
     munmap(base, bytes);
 }
 
+
+thread_local bool bypassing = false;
+
+std::uint64_t FaultOpens() {
+    std::uint64_t opened = 0;
+    GuestWriteWatchReadTrapOpens_nid_postfix(&opened, nullptr);
+    return opened;
+}
+
+void CheckSpan() {
+    GuestWriteWatchSetReadTrapBypass_nid_postfix(+[] { return bypassing; });
+    Region region(8);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(1), 2 * region.page), "a read-write range was not trapped");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(4), region.page), "a read-write page was not trapped");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(6), region.page), "a read-write page was not trapped");
+    Require(GuestWriteWatchOpenTrappedReads_nid_postfix(region.Address(), 6 * region.page) == 0, "a thread that may not bypass the traps opened trapped pages");
+    Require(Protection(region.base + region.page) == PROT_NONE && resolved.load() == 0, "a refused span open changed a trapped page");
+    const auto faults = FaultOpens();
+    std::size_t opened = 0;
+    std::thread reader([&] {
+        bypassing = true;
+        opened = GuestWriteWatchOpenTrappedReads_nid_postfix(region.Address() + 5, 5 * region.page - 10);
+        std::uint64_t sum = 0;
+        for (std::size_t at = 0; at < 5 * region.page; at += 64) sum += static_cast<volatile std::uint8_t*>(region.base)[at];
+        Require(sum == 0x11ull * (5 * region.page / 64), "a read of the opened span did not see the bytes under the traps");
+        Require(GuestWriteWatchOpenTrappedReads_nid_postfix(region.Address(), 5 * region.page) == 0, "an open span was opened again");
+    });
+    reader.join();
+    Require(opened == 3, "the span open did not open exactly its three trapped pages");
+    Require(FaultOpens() == faults, "a read of an opened span still faulted page by page");
+    Require(resolved.load() == 0, "opening a span for a bypassing thread ran the resolver");
+    for (std::size_t page = 0; page < 6; ++page) Require(Protection(region.base + page * region.page) == (PROT_READ | PROT_WRITE), "a page of the opened span stayed trapped");
+    Require(Protection(region.base + 6 * region.page) == PROT_NONE, "the span open took a trapped page past its end");
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trapped;
+    GuestWriteWatchReadTraps_nid_postfix(region.Address(), region.bytes, +[](void* context, std::uintptr_t begin, std::uintptr_t end) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end); }, &trapped);
+    Require(trapped.size() == 1 && trapped[0].first == region.Address(6) && trapped[0].second == region.Address(7), "the span open did not leave exactly the page past its end reported as trapped");
+    Require(region.ReadFromThread(6 * region.page + 1) == Stored, "a read of the page past the span did not see the resolver's store");
+    Require(resolved.load() == 1, "the trap past the span was not resolved exactly once");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(1), 2 * region.page);
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(4), region.page);
+    Require(Protection(region.base + region.page) == (PROT_READ | PROT_WRITE) && resolved.load() == 1, "releasing opened traps changed their pages or ran the resolver");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, trapped, generation, untrapped or remap");
+        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, trapped, generation, untrapped, remap or span");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -296,6 +340,7 @@ int main(int argc, char** argv) {
         else if (mode == "generation") CheckGeneration();
         else if (mode == "untrapped") CheckUntrapped();
         else if (mode == "remap") CheckRemap();
+        else if (mode == "span") CheckSpan();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {

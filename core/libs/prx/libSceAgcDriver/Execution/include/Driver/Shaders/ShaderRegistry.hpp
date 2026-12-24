@@ -329,6 +329,31 @@ bool VertexWorkgroupRequired(const QueueState& queue, const ShaderRegistry& regi
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnostics(const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::ShaderPreparationContext* preparation = nullptr);
 
+// The fixed-field checks a shader binary must pass before it is registered: header magic and
+// version, a header no smaller than its fixed fields, and a nonzero code size in whole words.
+void RequireShaderFields(const Shader& fields);
+// The registration snapshot of a shader binary placed at its code address: `fields` are its fixed
+// fields, its header_size header bytes are at `header` and its shader_size code bytes at
+// fields.code. Both are copied; the caller has checked they are readable.
+ShaderSnapshot SnapshotOfPlacedShader(const Shader& fields, const void* header);
+// The static register state a registered shader carries, decoded from its snapshot's header.
+std::shared_ptr<const RegisteredShaderState> DecodeRegistration(const ShaderSnapshot& snapshot);
+// The registration snapshot of a stored shader image: its fixed header with self-relative pointers
+// and a null code pointer, then its code at header_size. The image is placed in host memory as
+// sceAgcCreateShader places a binary, so the snapshot and its registered state are the ones
+// registering it would give, at a host code address. Throws on a malformed image.
+ShaderSnapshot SnapshotOfShaderImage(std::span<const std::byte> image);
+// The translation requests registering a shader prepares, planned without the title: the base
+// request and its second variant. The requests view a copy of the snapshot and the plan, both held
+// by `owner`, so they stay valid while `owner` lives. With no requests, `refusal` says why registration would prepare nothing and
+// `deferred` whether registration would defer it to the shader's first use.
+struct RegistrationRequests {
+    std::shared_ptr<const void> owner;
+    std::vector<ShaderRecompiler::RecompileRequest> requests;
+    std::string refusal;
+    bool deferred = false;
+};
+RegistrationRequests PlanRegistrationRequests(const ShaderSnapshot& snapshot, const VulkanDevice& device);
 std::uint64_t NullPixelProgramAddress();
 ShaderSnapshot PrepareNullPixelProgram(const VulkanDevice& device);
 std::uint64_t DepthCopyPixelProgramAddress(bool multisampled);
@@ -350,7 +375,9 @@ void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program = 0
 void SubmitUrgentLibraryPrebuild(std::function<void()> task);
 bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
-void SubmitComputePrebuild(std::function<void()> task);
+// An urgent build goes to the front of the prebuild queue: something is waiting on it now.
+void SubmitComputePrebuild(std::function<void()> task, bool urgent = false);
+bool TrySubmitComputePrebuild(std::function<void()> task);
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();
 unsigned RegistrationPreparationThreads();

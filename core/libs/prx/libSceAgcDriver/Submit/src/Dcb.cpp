@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libkernel/Pthread/include/WaitNotes.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -158,20 +159,24 @@ std::uint32_t APS5_VABI sceAgcDriverWaitUntilSafeForRendering(std::uint32_t** co
 }
 
 int APS5_VABI sceAgcDriverSubmitDcb(const Packet* packet) {
+    LibkernelNoteGuestCall_nid_no_patch("sceAgcDriverSubmitDcb");
     AgcDriver::Submit(packet, 0);
     return 0;
 }
 
 int APS5_VABI sceAgcDriverSubmitMultiDcbs(std::uint32_t* const* dcbGpuAddrs, const std::uint32_t* dcbSizesInDwords, std::uint32_t count) {
+    LibkernelNoteGuestCall_nid_no_patch("sceAgcDriverSubmitMultiDcbs");
     return AgcDriver::SubmitMany(dcbGpuAddrs, dcbSizesInDwords, count, 0);
 }
 
 int APS5_VABI sceAgcDriverAgrSubmitDcb(const Packet* packet) {
+    LibkernelNoteGuestCall_nid_no_patch("sceAgcDriverAgrSubmitDcb");
     AgcDriver::Submit(packet, 0);
     return 0;
 }
 
 int APS5_VABI sceAgcDriverAgrSubmitMultiDcbs(std::uint32_t* const* dcbGpuAddrs, const std::uint32_t* dcbSizesInDwords, std::uint32_t count) {
+    LibkernelNoteGuestCall_nid_no_patch("sceAgcDriverAgrSubmitMultiDcbs");
     return AgcDriver::SubmitMany(dcbGpuAddrs, dcbSizesInDwords, count, 0);
 }
 

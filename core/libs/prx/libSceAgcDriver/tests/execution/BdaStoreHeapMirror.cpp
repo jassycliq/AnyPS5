@@ -567,27 +567,36 @@ void ZeroStoreTests(AgcDriver::VulkanDevice& device) {
 }
 
 void StorePagesOutsideMutexTest(AgcDriver::VulkanDevice& device) {
-    GuestHeap heap(true);
-    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
-    const auto userData = AddressData(heap.Address() + StoreOffset);
-    const auto result = Compile(device, StoreCode, userData);
-    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(StoreCode.data()));
-    const auto start = AgcDriver::VulkanDevice::ComputePipelineCounts();
-    auto prepared = device.PrepareDispatch(result, {}, Threads, address);
-    Require(prepared != nullptr, "BDA store heap mirror: the store dispatch was not prepared outside the GPU mutex");
-    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
-    StderrCapture log;
+    auto paged = AgcDriver::VulkanDevice::ComputePipelineCounts();
     {
-        std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        device.Dispatch(result, 1, 1, 1, {}, address, std::move(prepared));
+        GuestHeap heap(true);
+        const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+        const auto userData = AddressData(heap.Address() + StoreOffset);
+        const auto result = Compile(device, StoreCode, userData);
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(StoreCode.data()));
+        const auto start = AgcDriver::VulkanDevice::ComputePipelineCounts();
+        auto prepared = device.PrepareDispatch(result, {}, Threads, address);
+        Require(prepared != nullptr, "BDA store heap mirror: the store dispatch was not prepared outside the GPU mutex");
+        const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+        StderrCapture log;
+        {
+            std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
+            device.Dispatch(result, 1, 1, 1, {}, address, std::move(prepared));
+        }
+        device.WaitIdle();
+        const auto text = log.Finish();
+        const auto after = AgcDriver::VulkanDevice::ComputePipelineCounts();
+        RequireAccepted(text, "a prepared store into a heap mirror recorded under the GPU mutex");
+        for (std::uint32_t thread = 0; thread < Threads; ++thread) Require(heap.Load(StoreOffset + thread * sizeof(std::uint32_t)) == Stored(thread), "BDA store heap mirror: the prepared store of thread " + std::to_string(thread) + " did not reach guest memory");
+        Require(after.created - start.created == 1, "BDA store heap mirror: the prepared store built " + std::to_string(after.created - start.created) + " compute pipelines, expected one that also serves its store pages");
+        Require(after.underGpuMutex == before.underGpuMutex, "BDA store heap mirror: recording a prepared store into a heap mirror created " + std::to_string(after.underGpuMutex - before.underGpuMutex) + " compute pipeline(s) under the GPU mutex");
+        paged = after;
     }
-    device.WaitIdle();
-    const auto text = log.Finish();
-    const auto after = AgcDriver::VulkanDevice::ComputePipelineCounts();
-    RequireAccepted(text, "a prepared store into a heap mirror recorded under the GPU mutex");
-    for (std::uint32_t thread = 0; thread < Threads; ++thread) Require(heap.Load(StoreOffset + thread * sizeof(std::uint32_t)) == Stored(thread), "BDA store heap mirror: the prepared store of thread " + std::to_string(thread) + " did not reach guest memory");
-    Require(after.created - start.created >= 2, "BDA store heap mirror: the prepared store built " + std::to_string(after.created - start.created) + " compute pipeline(s), expected its own and its store-page variant");
-    Require(after.underGpuMutex == before.underGpuMutex, "BDA store heap mirror: recording a prepared store into a heap mirror created " + std::to_string(after.underGpuMutex - before.underGpuMutex) + " compute pipeline(s) under the GPU mutex");
+    const OutputBlock plain;
+    RequireAccepted(Run(device, StoreCode, AddressData(reinterpret_cast<std::uintptr_t>(plain.Data()))), "the same store with no heap mirror and so no store pages");
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) Require(plain.Data()[thread] == Stored(thread), "BDA store heap mirror: the store of thread " + std::to_string(thread) + " without store pages left " + Hex(plain.Data()[thread]));
+    const auto unpaged = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(unpaged.created == paged.created, "BDA store heap mirror: the store without store pages built " + std::to_string(unpaged.created - paged.created) + " more compute pipelines, expected the pipeline that served the store pages");
 }
 
 void StorePageTests(AgcDriver::VulkanDevice& device) {

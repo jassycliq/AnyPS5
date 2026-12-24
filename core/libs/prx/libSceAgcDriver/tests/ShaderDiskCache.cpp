@@ -12,11 +12,14 @@
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "Optimization/SrtWalker/SrtTape.hpp"
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <spirv-tools/libspirv.hpp>
+#include "ForeignCacheEntryFixture.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +39,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <new>
+#include <unordered_map>
 #include <vector>
 #include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
@@ -48,8 +53,126 @@
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include "prx/libc/include/General.hpp"
 #endif
+
+namespace {
+
+template<typename T>
+struct LedgerAllocator {
+    using value_type = T;
+    LedgerAllocator() = default;
+    template<typename U>
+    LedgerAllocator(const LedgerAllocator<U>&) noexcept {}
+    T* allocate(std::size_t count) {
+        if (auto* memory = static_cast<T*>(std::malloc(count * sizeof(T)))) return memory;
+        throw std::bad_alloc();
+    }
+    void deallocate(T* memory, std::size_t) noexcept { std::free(memory); }
+    friend bool operator==(const LedgerAllocator&, const LedgerAllocator&) noexcept { return true; }
+};
+
+using AllocationLedger = std::unordered_map<const void*, std::size_t, std::hash<const void*>, std::equal_to<const void*>, LedgerAllocator<std::pair<const void* const, std::size_t>>>;
+
+thread_local AllocationLedger* allocationLedger = nullptr;
+
+void* recordAllocation(void* memory, std::size_t bytes) {
+    if (memory == nullptr) throw std::bad_alloc();
+    if (allocationLedger != nullptr) allocationLedger->emplace(memory, bytes);
+    return memory;
+}
+
+void recordRelease(const void* memory) {
+    if (allocationLedger != nullptr) allocationLedger->erase(memory);
+}
+
+void* allocateAligned(std::size_t bytes, std::size_t alignment) {
+#ifdef _WIN32
+    return _aligned_malloc(bytes, alignment);
+#else
+    return std::aligned_alloc(alignment, (bytes + alignment - 1u) / alignment * alignment);
+#endif
+}
+
+void releaseAligned(void* memory) {
+#ifdef _WIN32
+    _aligned_free(memory);
+#else
+    std::free(memory);
+#endif
+}
+
+template<typename TStep>
+std::uint64_t retainedBytes(TStep&& step) {
+    AllocationLedger ledger;
+    allocationLedger = &ledger;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    try {
+        step();
+    } catch (...) {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        allocationLedger = nullptr;
+        throw;
+    }
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    allocationLedger = nullptr;
+    std::uint64_t bytes = 0;
+    for (const auto& [memory, size] : ledger) bytes += size;
+    return bytes;
+}
+
+}
+
+void* operator new(std::size_t bytes) {
+    return recordAllocation(std::malloc(bytes == 0u ? 1u : bytes), bytes);
+}
+
+void* operator new[](std::size_t bytes) {
+    return ::operator new(bytes);
+}
+
+void* operator new(std::size_t bytes, std::align_val_t alignment) {
+    return recordAllocation(allocateAligned(bytes == 0u ? 1u : bytes, static_cast<std::size_t>(alignment)), bytes);
+}
+
+void* operator new[](std::size_t bytes, std::align_val_t alignment) {
+    return ::operator new(bytes, alignment);
+}
+
+void operator delete(void* memory) noexcept {
+    recordRelease(memory);
+    std::free(memory);
+}
+
+void operator delete[](void* memory) noexcept {
+    ::operator delete(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    ::operator delete(memory);
+}
+
+void operator delete[](void* memory, std::size_t) noexcept {
+    ::operator delete(memory);
+}
+
+void operator delete(void* memory, std::align_val_t) noexcept {
+    recordRelease(memory);
+    releaseAligned(memory);
+}
+
+void operator delete[](void* memory, std::align_val_t alignment) noexcept {
+    ::operator delete(memory, alignment);
+}
+
+void operator delete(void* memory, std::size_t, std::align_val_t alignment) noexcept {
+    ::operator delete(memory, alignment);
+}
+
+void operator delete[](void* memory, std::size_t, std::align_val_t alignment) noexcept {
+    ::operator delete(memory, alignment);
+}
 
 namespace {
 
@@ -158,7 +281,7 @@ void removeCacheDirectory(const std::filesystem::path& directory) {
 }
 
 bool sameBinding(const DescriptorBinding& left, const DescriptorBinding& right) {
-    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageMips == right.imageMips && left.imageSamplers == right.imageSamplers;
+    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageMips == right.imageMips && left.bufferStoreBounds == right.bufferStoreBounds && left.imageSamplers == right.imageSamplers;
 }
 
 bool sameBindings(const std::vector<DescriptorBinding>& left, const std::vector<DescriptorBinding>& right) {
@@ -274,6 +397,13 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
     auto& overwrite = binding.imageOverwrites.emplace_back();
     overwrite.proved = true;
     overwrite.axes[0].tile = 8;
+    binding.bufferStoreBounds.resize(6);
+    binding.bufferStoreBounds[3].proved = true;
+    binding.bufferStoreBounds[3].termCount = 2;
+    binding.bufferStoreBounds[3].terms[0].index = {.group = {64, 0, 0}, .uniform = 2, .minLane = 0, .endLane = 63};
+    binding.bufferStoreBounds[3].terms[0].byte = {.group = {0, -4, 0}, .minLane = 8, .endLane = 24};
+    binding.bufferStoreBounds[3].terms[1].byte = {.uniform = 5, .minLane = -16, .endLane = static_cast<std::int64_t>(seed)};
+    binding.bufferStoreBounds[3].ranges[1] = {.groupAxis = 1, .scale = 64, .minLane = -1, .maxLane = 63, .bits = 20};
     return binding;
 }
 
@@ -322,7 +452,7 @@ RecompileResult sampleResult() {
     result.poisonedSrtReads = 3;
     result.shaderDataUserWords = {2u, 0xffffffffu, 9u};
     result.barycentricEmulation = {true, false, true};
-    result.meshBarycentrics = MeshBarycentricLayout{{true, true, false}, {FragmentParameter{0, 2, false, true}, FragmentParameter{3, 3, false, false}}};
+    result.meshBarycentrics = MeshBarycentricLayout{{true, true, false, true}, {FragmentParameter{0, 2, false, true}, FragmentParameter{3, 3, false, false}}};
     result.variantId = 99;
     result.imageTablePoison = {{{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}, 8u, 2u, 6u}, {{9u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}, 4u, 0xffffffffu, 19u}};
     result.imageTableRanges = {{0x1000u, 0x200u}, {0x5000000000ull, 48u}};
@@ -376,6 +506,10 @@ CompiledVariant sampleVariant() {
     buffer.typedAlignment = 2u;
     buffer.baseFormattedReads = true;
     buffer.baseReadZeroMasks = {{2u, 0x00ff0000u}, {5u, 0xffffu}};
+    buffer.storeBound.proved = true;
+    buffer.storeBound.termCount = 1;
+    buffer.storeBound.terms[0].index = {.group = {1, 0, 0}, .minLane = 0, .endLane = 63};
+    buffer.storeBound.terms[0].byte = {.uniform = 4, .minLane = 0, .endLane = 16};
     info.info.buffers = {buffer, BufferResource{}};
     ImageResource image{};
     image.source = 5;
@@ -1615,10 +1749,280 @@ void verifyAcrossProcesses(const std::filesystem::path& self) {
 }
 
 void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
-    setEnvironment("APS5_KEEP_SPECIALIZED_MIB", "64");
-    const auto status = RunSelf(self, "--load");
-    clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
-    require(status == 0, "changing APS5_KEEP_SPECIALIZED_MIB invalidated the disk cache");
+    const std::pair<const char*, const char*> switches[] = {{"APS5_KEEP_SPECIALIZED_MIB", "64"}, {"APS5_NO_BINDLESS_FACTS", "1"}, {"APS5_NO_MASKED_RESULT_MEMO", "1"}, {"APS5_VERIFY_BINDLESS_FACTS", "1"}, {"APS5_VERIFY_MASKED_RESULT_MEMO", "1"}};
+    for (const auto& [name, value] : switches) {
+        setEnvironment(name, value);
+        const auto status = RunSelf(self, "--load");
+        clearEnvironment(name);
+        require(status == 0, std::string("changing ") + name + " invalidated the disk cache");
+    }
+}
+
+std::vector<std::filesystem::path> specializedEntries() {
+    constexpr std::string_view tag = "specialized-spirv";
+    constexpr std::size_t headerBytes = 48;
+    std::vector<std::filesystem::path> entries;
+    for (const auto& item : std::filesystem::directory_iterator(ShaderDiskCache::EntryDirectory())) {
+        if (!item.is_regular_file()) continue;
+        std::vector<std::byte> file;
+        if (!ReadWholeFile(item.path(), file) || file.size() < headerBytes + tag.size()) continue;
+        std::uint64_t keyBytes = 0;
+        std::memcpy(&keyBytes, file.data() + 16, sizeof(keyBytes));
+        if (keyBytes >= tag.size() && std::memcmp(file.data() + headerBytes, tag.data(), tag.size()) == 0) entries.push_back(item.path());
+    }
+    return entries;
+}
+
+void requireRecordedMatches(const RecompileResult& atUse, const RecompileResult& recorded, const std::string& what) {
+    require(recorded.spirv.ContentHash() == atUse.spirv.ContentHash() && std::ranges::equal(recorded.spirv.Words(), atUse.spirv.Words()), what + ": the recorded specialization gave other SPIR-V than the dispatch");
+    require(recorded.specialization == atUse.specialization, what + ": the recorded specialization gave other pipeline constants than the dispatch");
+    require(recorded.hostSubgroupSize == atUse.hostSubgroupSize && recorded.fullSubgroups == atUse.fullSubgroups && recorded.workgroupMemoryDwords == atUse.workgroupMemoryDwords && recorded.scratchPoolSlotDwords == atUse.scratchPoolSlotDwords && recorded.splitStateLanes == atUse.splitStateLanes && recorded.bindlessHeap == atUse.bindlessHeap && recorded.dispatchThreadLimit == atUse.dispatchThreadLimit, what + ": the recorded specialization gave another subgroup, workgroup memory or pipeline shape than the dispatch");
+    require(RecordedBindingsOf(recorded) == RecordedBindingsOf(atUse) && recorded.pushConstants.size() == atUse.pushConstants.size(), what + ": the recorded specialization gave another binding shape or push size than the dispatch");
+    require(recorded.Identity() == atUse.Identity(), what + ": the recorded specialization gave another pipeline identity than the dispatch");
+    require(recorded.moduleSpecialization != nullptr && *recorded.moduleSpecialization == *atUse.moduleSpecialization, what + ": the recorded specialization does not name the constants it was specialized with");
+}
+
+// A specialized entry's key names only the constants its base module declares, out of the result's list.
+bool namesConstantsOf(std::span<const PipelineSpecializationConstant> key, const ModuleSpecialization& module) {
+    return std::ranges::all_of(key, [&](const PipelineSpecializationConstant& constant) { return std::ranges::find(module.constants, constant) != module.constants.end(); });
+}
+
+std::optional<std::uint32_t> firstPreparedSpecId(std::span<const std::uint32_t> words) {
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || count > words.size() - cursor) return std::nullopt;
+        if ((words[cursor] & 0xffffu) == 71u && count == 4u && words[cursor + 2u] == 1u) {
+            const auto id = words[cursor + 3u];
+            if (!PipelineSpecialization::IsDispatchSupplied(id) && !PipelineSpecialization::IsAtomicLockTable(id)) return id;
+        }
+        cursor += count;
+    }
+    return std::nullopt;
+}
+
+int runRecordedSpecialization() {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-recorded-specialization-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    ComputeRequest bound(true);
+    ComputeRequest unbound(true);
+    unbound.userData = {0u, 0u, 0u, 0u};
+    std::optional<RecompileResult> boundUse;
+    for (auto* fixture : {&bound, &unbound}) {
+        const std::string what = fixture == &bound ? "a bound buffer" : "a null buffer";
+        const auto atUse = Recompile(fixture->request);
+        require(atUse.moduleSpecialization != nullptr && atUse.specializationId != 0u, what + ": the dispatch's result does not name the constants its module was specialized with");
+        const auto handle = PrepareShader(fixture->request);
+        require(handle != nullptr && handle->artifact != nullptr, what + ": the program was not prepared");
+        const RecordedSpecialization recorded{atUse.moduleSpecialization, RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())};
+        const auto materialized = MaterializeRecordedSpecialization(fixture->request, *handle, recorded);
+        require(materialized.refusal == RecordedRefusal::None && materialized.result != nullptr, what + ": the recorded specialization was refused");
+        requireRecordedMatches(atUse, *materialized.result, what);
+        if (fixture == &bound) boundUse = atUse;
+    }
+    const auto handle = PrepareShader(bound.request);
+    const auto& atUse = *boundUse;
+    const auto refusal = [&](const RecompileRequest& request, RecordedSpecialization recorded) {
+        return MaterializeRecordedSpecialization(request, *handle, recorded).refusal;
+    };
+    if (const auto declared = firstPreparedSpecId(handle->artifact->artifact.spirv.Words())) {
+        auto dropped = *atUse.moduleSpecialization;
+        std::erase_if(dropped.constants, [&](const PipelineSpecializationConstant& constant) { return constant.id == *declared; });
+        require(refusal(bound.request, {std::make_shared<const ModuleSpecialization>(dropped), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::SpecializationIds, "a record without a value for a declared specialization ID was not refused by its IDs");
+    }
+    auto extra = *atUse.moduleSpecialization;
+    extra.constants.push_back({0x7ffffff0u, 1u});
+    const auto extended = MaterializeRecordedSpecialization(bound.request, *handle, {std::make_shared<const ModuleSpecialization>(extra), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())});
+    require(extended.refusal == RecordedRefusal::None && extended.result != nullptr && extended.result->spirv.ContentHash() == atUse.spirv.ContentHash(), "a record with a value for an ID the module does not declare was refused or gave other SPIR-V");
+    auto moved = RecordedBindingsOf(atUse);
+    require(!moved.empty(), "the bound buffer fixture has no binding");
+    moved.front().binding += 1000u;
+    require(refusal(bound.request, {atUse.moduleSpecialization, moved, static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::BindingShape, "a record with another binding number was not refused by its shape");
+    require(refusal(bound.request, {atUse.moduleSpecialization, RecordedBindingsOf(atUse), atUse.pushConstants.empty() ? 4u : 0u}) == RecordedRefusal::PushConstants, "a record with another push constant use was not refused by its push constants");
+    auto vertex = bound.request;
+    vertex.shader.stage = ShaderStage::Vertex;
+    require(refusal(vertex, {atUse.moduleSpecialization, RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::NotCompute, "a graphics request was not refused");
+    const auto& zero = atUse.moduleSpecialization->classes;
+    require(zero.size() == ShaderVertexStageInfo::MaxResources && std::ranges::all_of(zero, [](std::uint32_t value) { return value == 0u; }), "the dispatch's compute module was not specialized with one zero class per resource");
+    ShaderDiskCache::Flush();
+    const auto storedBefore = specializedEntries().size();
+    auto unseen = *atUse.moduleSpecialization;
+    unseen.constants.push_back({0x7ffffff1u, 1u});
+    auto marked = unseen;
+    marked.classes.front() = 1u;
+    require(refusal(bound.request, {std::make_shared<const ModuleSpecialization>(marked), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::Classes, "a record with a class no compute dispatch passes was not refused by its classes");
+    auto shorter = unseen;
+    shorter.classes.pop_back();
+    require(refusal(bound.request, {std::make_shared<const ModuleSpecialization>(shorter), RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())}) == RecordedRefusal::Classes, "a record with fewer classes than resources was not refused by its classes");
+    ShaderDiskCache::Flush();
+    require(specializedEntries().size() == storedBefore, "a record refused by its classes stored a module");
+    ShaderDiskCache::Flush();
+    removeCacheDirectory(directory);
+    std::cout << "a recorded specialization materializes the dispatch's module, constants and binding shape, and missing IDs, other shapes, other push use, classes other than the compute zero classes and graphics stages are refused\n";
+    return 0;
+}
+
+constexpr std::uint32_t NullSlotSize = 8;
+constexpr std::uint32_t NullSlotFormat32SInt = 21;
+constexpr std::uint32_t NullSlotFormat2101010UInt = 48;
+constexpr std::uint32_t NullSlotSwizzleX111 = 0x24cu;
+constexpr std::uint32_t NullSlotIdentitySwizzle = 0xfacu;
+constexpr std::uint32_t NullSlotSwizzleOnes = 0x249u;
+constexpr std::uint32_t NullSlotOneX = 0x31014fa9u;
+
+enum class NullSlotUse : std::uint32_t { Present, AbsentBuffer, AbsentImage };
+constexpr std::array NullSlotUses{NullSlotUse::Present, NullSlotUse::AbsentBuffer, NullSlotUse::AbsentImage};
+
+const char* nullSlotUseName(NullSlotUse use) {
+    switch (use) {
+        case NullSlotUse::Present: return "both present";
+        case NullSlotUse::AbsentBuffer: return "absent buffer";
+        case NullSlotUse::AbsentImage: return "absent image";
+    }
+    return "unknown";
+}
+
+constexpr std::array<std::uint32_t, 22> nullSlotProgram(std::uint32_t loaded, std::uint32_t formatted) {
+    return {
+        0x34060086u, 0x7e2802ffu, 0x3ef00000u, 0x7e2a02ffu, 0x3f300000u, 0xf09c0f08u, 0x00610a14u, 0x362c0087u,
+        0x7e2e0280u, 0xf0000f08u, 0x00040016u | (loaded << 8u), 0xe0002000u, 0x80060000u | (formatted << 8u), 0xbf8c3f70u,
+        0xe0781000u, 0x80000a03u, 0xe0781010u, 0x80000003u | (loaded << 8u), 0xe0701020u, 0x80000003u | (formatted << 8u), 0xbf810000u, 0xbf810000u,
+    };
+}
+
+alignas(256) constexpr auto NullSlotPresentProgram = nullSlotProgram(24u, 28u);
+alignas(256) constexpr auto NullSlotAbsentBufferProgram = nullSlotProgram(14u, 18u);
+alignas(256) constexpr auto NullSlotAbsentImageProgram = nullSlotProgram(30u, 34u);
+
+std::span<const std::uint32_t> nullSlotProgramOf(NullSlotUse use) {
+    switch (use) {
+        case NullSlotUse::Present: return NullSlotPresentProgram;
+        case NullSlotUse::AbsentBuffer: return NullSlotAbsentBufferProgram;
+        case NullSlotUse::AbsentImage: return NullSlotAbsentImageProgram;
+    }
+    return {};
+}
+
+struct NullSlotDispatch {
+    std::vector<std::uint32_t> userData = std::vector<std::uint32_t>(28, 0u);
+    std::vector<std::uint32_t> capabilities;
+    std::array<std::string_view, 6> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_16bit_storage", "SPV_KHR_storage_buffer_storage_class", "SPV_EXT_descriptor_indexing", "SPV_KHR_shader_clock"};
+    std::array<MemoryRegion, 1> memory{};
+    RecompileRequest request{};
+
+    explicit NullSlotDispatch(NullSlotUse use) {
+        const auto buffer = [](std::uint64_t address, std::uint32_t bytes) { return std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu}; };
+        const auto texture = [](std::uint64_t address, std::uint32_t format, std::uint32_t swizzle) {
+            return std::array<std::uint32_t, 8>{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((NullSlotSize - 1u) & 3u) << 30u), ((NullSlotSize - 1u) >> 2u) | ((NullSlotSize - 1u) << 14u), swizzle | (9u << 28u), 0u, 0u, 0u, 0u};
+        };
+        const auto output = buffer(0x10000000u, 2048u);
+        const auto integers = texture(0x10010000u, NullSlotFormat32SInt, NullSlotSwizzleX111);
+        auto packed = texture(0x10020000u, NullSlotFormat2101010UInt, NullSlotIdentitySwizzle);
+        auto input = buffer(0x10030000u, 32u);
+        input[1] |= 4u << 16u;
+        input[3] = NullSlotOneX;
+        if (use == NullSlotUse::AbsentImage) packed = {0u, 0u, 0u, NullSlotSwizzleOnes, 0u, 0u, 0u, 0u};
+        if (use == NullSlotUse::AbsentBuffer) input = {0u, 4u << 16u, 0u, NullSlotOneX};
+        const std::array<std::uint32_t, 4> sampler{0x00000092u, 0x00fff000u, 0x00500000u, 0u};
+        std::ranges::copy(output, userData.begin());
+        std::ranges::copy(integers, userData.begin() + 4);
+        std::ranges::copy(sampler, userData.begin() + 12);
+        std::ranges::copy(packed, userData.begin() + 16);
+        std::ranges::copy(input, userData.begin() + 24);
+        for (std::uint32_t value = 0; value < 80u; ++value) capabilities.push_back(value);
+        for (std::uint32_t value = 4400u; value < 6500u; ++value) capabilities.push_back(value);
+        const auto code = nullSlotProgramOf(use);
+        memory[0] = {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)};
+        request.shader = {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}};
+        request.context.waveSize = 32;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = userData;
+        request.context.compute = ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+        request.context.memory = memory;
+        request.target.vulkanVersion = 0x00403000u;
+        request.target.spirvVersion = 0x00010600u;
+        request.target.subgroupSize = 32;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.bdaAbiVersion = 1u;
+        request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+        request.target.maxWorkgroupInvocations = 1024u;
+        request.target.maxWorkgroupSharedMemoryBytes = 49152u;
+        request.layout = {0, 0, 0, 128};
+        request.useCache = true;
+    }
+};
+
+// What a build that numbered its constants before RecordedSpecialization::layout recorded for a use: 128
+// descriptor slots per binding kind, and image modes counted without the converted signed formats.
+RecordedSpecialization earlierLayoutRecord(NullSlotUse use) {
+    const auto bufferWord3 = use == NullSlotUse::AbsentBuffer ? 0u : NullSlotOneX;
+    const auto packedMode = use == NullSlotUse::AbsentImage ? 0u : 16u;
+    ModuleSpecialization module;
+    module.classes.assign(ShaderVertexStageInfo::MaxResources, 0u);
+    module.constants = {
+        {57536u, 0u}, {58688u, 0u}, {57728u, 0u}, {1u, bufferWord3}, {6u, 0u}, {7u, 0u}, {1024u, 6u}, {8448u, 0u},
+        {58049u, 0u}, {1029u, packedMode}, {8449u, 0u}, {16512u, 0u}, {16513u, 0u}, {8257u, 1u}, {16768u, 0u}, {16769u, 0u},
+        {8259u, 1u}, {16896u, 0u}, {16897u, 0u}, {8260u, 1u}, {17280u, 0u}, {8263u, 1u}, {17408u, 0u}, {17409u, 0u},
+        {8264u, 1u}, {17664u, 0u}, {17665u, 0u}, {8266u, 1u}, {17792u, 0u}, {17793u, 0u}, {8267u, 1u}, {18176u, 0u},
+        {8270u, 1u}, {18304u, 0u}, {18305u, 0u}, {8271u, 1u}, {18560u, 0u}, {18561u, 0u}, {8273u, 1u}, {18688u, 0u},
+        {18689u, 0u}, {8274u, 1u}, {19072u, 0u}, {8277u, 1u}, {23680u, 0u}, {23681u, 0u}, {8313u, 1u}, {8237u, 0u},
+        {8238u, 0xffffffffu}, {8188u, 0u},
+    };
+    RecordedSpecialization record;
+    record.module = std::make_shared<const ModuleSpecialization>(std::move(module));
+    record.bindings = {
+        {0u, 0u, DescriptorKind::StorageBuffer, DescriptorRole::GuestBuffers, 2u},
+        {0u, use == NullSlotUse::AbsentImage ? 3u : 10u, DescriptorKind::SampledImage, DescriptorRole::GuestImages, 1u},
+        {0u, 17u, DescriptorKind::SampledImage, DescriptorRole::GuestImages, 1u},
+        {0u, 57u, DescriptorKind::Sampler, DescriptorRole::GuestSamplers, 1u},
+    };
+    record.pushConstantBytes = 124u;
+    record.layout = 0u;
+    return record;
+}
+
+int runRecordedEarlierLayout() {
+    using namespace PipelineSpecialization;
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
+    for (const auto use : NullSlotUses) {
+        const std::string what = std::string("an earlier build's record, ") + nullSlotUseName(use);
+        NullSlotDispatch dispatch(use);
+        // An earlier build specialized any null V# as one of zeros, so its record stands for that V#; this
+        // build keys a null V# on its own fields.
+        if (use == NullSlotUse::AbsentBuffer) std::fill_n(dispatch.userData.begin() + 24, 4u, 0u);
+        const auto atUse = Recompile(dispatch.request);
+        require(atUse.moduleSpecialization != nullptr, what + ": the dispatch's result does not name the constants its module was specialized with");
+        const auto handle = PrepareShader(dispatch.request);
+        require(handle != nullptr && handle->artifact != nullptr, what + ": the program was not prepared");
+        const auto record = earlierLayoutRecord(use);
+        require(record.module->constants != atUse.moduleSpecialization->constants, what + ": it is numbered as this build's, so nothing is converted");
+        const auto converted = MaterializeRecordedSpecialization(dispatch.request, *handle, record);
+        require(converted.refusal == RecordedRefusal::None && converted.result != nullptr, what + ": it was refused");
+        require(converted.renumbered, what + ": it was not renumbered");
+        requireRecordedMatches(atUse, *converted.result, what);
+
+        // An older build that did not record the half-border and cube face limit constants gave them 0.
+        auto older = *record.module;
+        const auto dropped = std::erase_if(older.constants, [](const PipelineSpecializationConstant& constant) {
+            return constant.id - HalfBorderUnnormalizedBase < ShaderInfo::MaxSamplers || constant.id - CubeFaceLimitBase < ShaderInfo::MaxImages;
+        });
+        require(dropped != 0u, what + ": it holds no half-border or cube face limit constant");
+        auto sparse = record;
+        sparse.module = std::make_shared<const ModuleSpecialization>(std::move(older));
+        const auto filled = MaterializeRecordedSpecialization(dispatch.request, *handle, sparse);
+        require(filled.refusal == RecordedRefusal::None && filled.result != nullptr, what + ": it was refused without its half-border and cube face limit constants");
+        require(filled.filledIds == converted.filledIds + dropped, what + ": " + std::to_string(filled.filledIds) + " constants were given 0, not " + std::to_string(converted.filledIds + dropped));
+        requireRecordedMatches(atUse, *filled.result, what + " without its half-border and cube face limit constants");
+
+        const auto current = MaterializeRecordedSpecialization(dispatch.request, *handle, {atUse.moduleSpecialization, RecordedBindingsOf(atUse), static_cast<std::uint32_t>(atUse.pushConstants.size())});
+        require(current.refusal == RecordedRefusal::None && current.result != nullptr && !current.renumbered && current.filledIds == 0u, what + ": this build's own record was renumbered or refused");
+        requireRecordedMatches(atUse, *current.result, std::string("this build's own record, ") + nullSlotUseName(use));
+    }
+    std::cout << "a record an earlier build numbered differently materializes the module and pipeline the dispatch uses\n";
+    return 0;
 }
 
 struct ClockRequest {
@@ -1649,6 +2053,184 @@ struct ClockRequest {
         request.layout.pushConstantSizeBytes = 128;
     }
 };
+
+std::vector<std::filesystem::path> cacheEntries() {
+    std::vector<std::filesystem::path> entries;
+    for (const auto& item : std::filesystem::directory_iterator(ShaderDiskCache::EntryDirectory())) {
+        if (item.is_regular_file() && item.path().extension() == ".bin" && item.path().stem().string().size() == 32u) entries.push_back(item.path());
+    }
+    return entries;
+}
+
+void requireComputeRoundTrip(const RecompileRequest& request, const std::string& what) {
+    std::vector<std::uint64_t> words;
+    RecompileCacheKey::Build(request, words);
+    const auto parsed = RecompileCacheKey::ParseCompute(words, request.shader.code, request.target, request.layout);
+    require(parsed != nullptr, what + ": the compute key did not parse back into its request");
+    std::vector<std::uint64_t> rebuilt;
+    RecompileCacheKey::Build(parsed->request, rebuilt);
+    require(rebuilt == words && parsed->request.context.userData.size() == request.context.userData.size() && std::ranges::all_of(parsed->request.context.userData, [](std::uint32_t word) { return word == 0u; }), what + ": the parsed request does not build the key it came from with zero user data");
+    require(parsed->request.shader.codeAddress == 0u && parsed->request.context.memory.size() == 1u && parsed->request.context.memory[0].bytes.size() == request.shader.code.size_bytes() && parsed->request.layout.pushConstantSizeBytes == request.layout.pushConstantSizeBytes, what + ": the parsed request does not hold its code at address 0 or lost its layout");
+}
+
+int runKeyParsers() {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-key-parsers-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    ComputeRequest plain(true);
+    requireComputeRoundTrip(plain.request, "a plain compute request");
+    ComputeRequest shaped(true);
+    shaped.request.context.floatMode = ShaderFloatMode{3u, true, true, false};
+    shaped.request.context.compute->partialThreads = {1u, 1u, 1u};
+    shaped.request.context.compute->groupIdEnable = {true, false, true};
+    shaped.request.context.convertedSamples = true;
+    const std::vector<std::uint32_t> fallbacks{0x40u, 0x80u};
+    const std::vector<std::uint32_t> splitState{3u, 7u, 11u};
+    shaped.request.context.linkedCallFallbacks = fallbacks;
+    shaped.request.context.splitState = splitState;
+    requireComputeRoundTrip(shaped.request, "a compute request with float mode, partial groups, fallbacks and split state");
+    std::vector<std::uint64_t> words;
+    RecompileCacheKey::Build(plain.request, words);
+    for (const auto marker : {std::uint64_t{0x6e616e73757070ull}, std::uint64_t{0x6c6f6f7067756172ull}}) {
+        auto marked = words;
+        marked.insert(marked.begin() + 4, marker);
+        require(RecompileCacheKey::ParseCompute(marked, plain.request.shader.code, plain.request.target, plain.request.layout) == nullptr, "a compute key with a runtime state marker was parsed");
+    }
+    auto otherTarget = plain.request.target;
+    otherTarget.subgroupSize = 64u;
+    require(RecompileCacheKey::ParseCompute(words, plain.request.shader.code, otherTarget, plain.request.layout) == nullptr, "a compute key was parsed against another target");
+    auto otherCode = plain.code;
+    otherCode.back() ^= 1u;
+    require(RecompileCacheKey::ParseCompute(words, otherCode, plain.request.target, plain.request.layout) == nullptr, "a compute key was parsed against other code");
+    ClockRequest fragment;
+    std::vector<std::uint64_t> fragmentWords;
+    RecompileCacheKey::Build(fragment.request, fragmentWords);
+    require(RecompileCacheKey::ParseCompute(fragmentWords, fragment.request.shader.code, fragment.request.target, fragment.request.layout) == nullptr, "a fragment key was parsed as a compute request");
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(plain.request, 32u, key);
+    const auto variant = ShaderDiskCache::ParseVariantKey(key);
+    require(variant.has_value() && variant->sourceVersion == ShaderDiskCache::SourceVersion() && variant->request == words && std::ranges::equal(variant->code, plain.request.shader.code) && variant->hostSubgroupSize == 32u, "a variant key did not parse into its request words, code and subgroup size");
+    require(variant->layout.descriptorSet == plain.request.layout.descriptorSet && variant->layout.firstBinding == plain.request.layout.firstBinding && variant->layout.pushConstantOffsetBytes == plain.request.layout.pushConstantOffsetBytes && variant->layout.pushConstantSizeBytes == plain.request.layout.pushConstantSizeBytes, "a variant key did not parse into its binding layout");
+    std::vector<std::byte> planKey;
+    ShaderDiskCache::BuildPlanKey(plain.request, 32u, planKey);
+    require(!ShaderDiskCache::ParseVariantKey(planKey).has_value(), "a resource plan key was parsed as a variant key");
+    const auto atUse = Recompile(plain.request);
+    require(atUse.moduleSpecialization != nullptr, "the compute fixture's result does not name its specialization");
+    const auto handle = PrepareShader(plain.request);
+    ShaderDiskCache::Flush();
+    bool sawVariant = false;
+    bool sawSpecialized = false;
+    for (const auto& path : cacheEntries()) {
+        const auto header = ShaderDiskCache::ReadForeignEntry(path, false);
+        require(header.has_value() && header->payload.empty() && header->payloadBytes != 0u && header->sourceVersion == ShaderDiskCache::SourceVersion(), "an entry's header and key were not read on their own");
+        if (const auto fields = ParseSpecializedCacheKey(header->key)) {
+            if (!namesConstantsOf(fields->constants, *atUse.moduleSpecialization)) continue;
+            require(fields->classes == atUse.moduleSpecialization->classes && fields->base == GetPreparedArtifact(*handle).spirv.ContentHash(), "the specialized entry's key does not name the base module and classes the result was specialized from");
+            const auto whole = ShaderDiskCache::ReadForeignEntry(path, true);
+            require(whole.has_value() && whole->payload.size() == atUse.spirv.size() * sizeof(std::uint32_t) && std::memcmp(whole->payload.data(), atUse.spirv.data(), whole->payload.size()) == 0, "the specialized entry does not hold the result's module");
+            sawSpecialized = true;
+            continue;
+        }
+        const auto parsed = ShaderDiskCache::ParseVariantKey(header->key);
+        if (!parsed.has_value() || parsed->request.size() < 2u || parsed->request[1] != static_cast<std::uint64_t>(ShaderStage::Compute) || !std::ranges::equal(parsed->code, plain.request.shader.code)) continue;
+        std::vector<std::byte> file;
+        require(ReadWholeFile(path, file), "cannot read the variant entry");
+        const std::uint64_t foreign = ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+        std::memcpy(file.data() + 8, &foreign, sizeof(foreign));
+        const auto copy = directory / "foreign" / path.filename();
+        require(WriteFileAtomically(copy, file), "cannot write the variant entry as another version's");
+        const auto entry = ShaderDiskCache::ReadForeignEntry(copy, true);
+        require(entry.has_value() && entry->sourceVersion == foreign && entry->key == header->key && !entry->payload.empty(), "an entry of another source version was not read");
+        const auto content = ShaderDiskCache::ForeignArtifactContent(entry->payload);
+        require(content.has_value() && *content == GetPreparedArtifact(*handle).spirv.ContentHash(), "the variant entry's artifact is not the prepared module");
+        file.back() ^= std::byte{1};
+        require(WriteFileAtomically(copy, file), "cannot corrupt the copied variant entry");
+        require(!ShaderDiskCache::ReadForeignEntry(copy, true).has_value() && ShaderDiskCache::ReadForeignEntry(copy, false).has_value(), "a corrupt payload was read with its entry, or its intact key was not");
+        sawVariant = true;
+    }
+    require(sawVariant && sawSpecialized, "the compute fixture did not store a variant entry and a specialized entry");
+    removeCacheDirectory(directory);
+    std::cout << "compute cache keys, variant keys and entries of another source version parse back into their requests, modules and specializations\n";
+    return 0;
+}
+
+int runForeignFormats() {
+    namespace Fixture = ForeignCacheEntryFixture;
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-foreign-formats-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    ComputeRequest plain(true);
+    const auto atUse = Recompile(plain.request);
+    require(atUse.moduleSpecialization != nullptr, "the compute fixture's result does not name its specialization");
+    const auto handle = PrepareShader(plain.request);
+    const auto& prepared = GetPreparedArtifact(*handle).spirv;
+    const auto content = prepared.ContentHash();
+    ShaderDiskCache::Flush();
+    std::optional<Fixture::Entry> variant;
+    std::optional<ShaderDiskCache::VariantKeyFields> variantFields;
+    std::optional<Fixture::Entry> specialized;
+    for (const auto& path : cacheEntries()) {
+        std::vector<std::byte> file;
+        require(ReadWholeFile(path, file), "cannot read a cache entry");
+        auto entry = Fixture::Decode(file);
+        require(entry.has_value() && entry->format == ShaderDiskCache::FormatVersion && entry->sourceVersion == ShaderDiskCache::SourceVersion() && Fixture::Encode(*entry) == file, "the hand encoding of the entry header, key, padding and payload is not the writer's");
+        if (const auto fields = ParseSpecializedCacheKey(entry->key)) {
+            if (fields->base == content && namesConstantsOf(fields->constants, *atUse.moduleSpecialization)) specialized = std::move(entry);
+            continue;
+        }
+        auto fields = ShaderDiskCache::ParseVariantKey(entry->key);
+        if (!fields.has_value() || !std::ranges::equal(fields->code, plain.request.shader.code)) continue;
+        variant = std::move(entry);
+        variantFields = std::move(fields);
+    }
+    require(variant.has_value() && specialized.has_value(), "the compute fixture did not store a variant entry and a specialized entry");
+    const auto cutTail = Fixture::ModuleWithCutTail(variant->payload);
+    require(!cutTail.empty(), "the variant entry has no artifact tail after its SPIR-V");
+    CompiledVariant decoded;
+    require(ShaderDiskCache::DecodeEntry(Fixture::Encode({ShaderDiskCache::FormatVersion, ShaderDiskCache::SourceVersion(), variant->key, variant->payload}), variant->key, decoded) == ShaderDiskCache::LoadStatus::Loaded, "the hand-encoded current entry does not load");
+    require(ShaderDiskCache::DecodeEntry(Fixture::Encode({ShaderDiskCache::FormatVersion, ShaderDiskCache::SourceVersion(), variant->key, cutTail}), variant->key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an artifact whose tail was cut short decodes");
+    const std::vector<std::byte> tail{std::byte{1}, std::byte{2}, std::byte{3}};
+    require(ShaderDiskCache::ForeignArtifactContent(Fixture::ArtifactModule(RuntimeAbi::Version, prepared.Words(), {})) == content, "a bare runtime ABI version and SPIR-V did not give their module");
+    require(!ShaderDiskCache::ForeignArtifactContent(Fixture::ArtifactModule(RuntimeAbi::Version + 1u, prepared.Words(), tail)).has_value(), "an artifact of another runtime ABI gave its module");
+    require(!ShaderDiskCache::ForeignArtifactContent(Fixture::ArtifactModule(RuntimeAbi::Version, {}, tail)).has_value(), "an artifact without SPIR-V gave a module");
+    auto cut = Fixture::ArtifactModule(RuntimeAbi::Version, prepared.Words(), {});
+    cut.pop_back();
+    require(!ShaderDiskCache::ForeignArtifactContent(cut).has_value(), "an artifact whose SPIR-V was cut short gave a module");
+    const auto foreign = ShaderDiskCache::SourceVersion() ^ 0x5a5a5a5a5a5a5a5aull;
+    for (const auto format : {ShaderDiskCache::FormatVersion - 1u, ShaderDiskCache::FormatVersion, ShaderDiskCache::FormatVersion + 1u}) {
+        const auto what = "an entry of format " + std::to_string(format);
+        auto key = variant->key;
+        Fixture::SetKeyFormat(key, format);
+        const auto file = Fixture::Encode({format, foreign, key, cutTail});
+        const auto path = directory / "foreign" / ("variant-" + std::to_string(format) + ".bin");
+        require(WriteFileAtomically(path, file), "cannot write " + what);
+        const auto specializedFile = Fixture::Encode({format, foreign, specialized->key, specialized->payload});
+        const auto specializedPath = directory / "foreign" / ("specialized-" + std::to_string(format) + ".bin");
+        require(WriteFileAtomically(specializedPath, specializedFile), "cannot write a specialized " + what);
+        const auto header = ShaderDiskCache::ReadForeignEntry(path, false);
+        const auto whole = ShaderDiskCache::ReadForeignEntry(path, true);
+        const auto fields = ShaderDiskCache::ParseVariantKey(key);
+        const auto specializedWhole = ShaderDiskCache::ReadForeignEntry(specializedPath, true);
+        if (!ShaderDiskCache::ReadableForeignFormat(format)) {
+            require(!header.has_value() && !whole.has_value() && !fields.has_value() && !specializedWhole.has_value() && !ShaderDiskCache::ReadForeignEntry(specializedPath, false).has_value(), what + " was read");
+            continue;
+        }
+        require(header.has_value() && header->format == format && header->sourceVersion == foreign && header->key == key && header->payloadBytes == cutTail.size() && header->payload.empty(), what + ": its header and key were not read");
+        require(whole.has_value() && whole->format == format && whole->payload == cutTail, what + ": its payload was not read");
+        require(fields.has_value() && fields->format == format && fields->sourceVersion == variantFields->sourceVersion && fields->request == variantFields->request && fields->code == variantFields->code && fields->hostSubgroupSize == variantFields->hostSubgroupSize, what + ": its variant key did not parse into the request it was written for");
+        require(ShaderDiskCache::ForeignArtifactContent(whole->payload) == content, what + ": the SPIR-V of an artifact whose tail does not decode was not read");
+        require(specializedWhole.has_value() && specializedWhole->format == format && specializedWhole->key == specialized->key && specializedWhole->payload == specialized->payload, "a specialized " + what + " was not read");
+        require(ShaderDiskCache::DecodeEntry(file, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + " of another source version loads for use");
+        require(ShaderDiskCache::DecodeEntry(Fixture::Encode({format, ShaderDiskCache::SourceVersion(), key, variant->payload}), key, decoded) == ShaderDiskCache::LoadStatus::Loaded, what + " of this source version does not load");
+    }
+    removeCacheDirectory(directory);
+    std::cout << "entries of format " << ShaderDiskCache::FormatVersion << " of another source version give their headers, keys and leading SPIR-V to the foreign readers and do not load for use, and other formats are refused\n";
+    return 0;
+}
 
 std::string emissionFailure(const RecompileRequest& request) {
     try {
@@ -1733,7 +2315,6 @@ void verifyTraceSwitchKeepsKey(const std::filesystem::path& self) {
 void verifySpecializationConstantNames() {
     using namespace PipelineSpecialization;
     require(SpecializationConstantName(MeshLayerCount) == "mesh-layer-count", "the mesh layer count constant was not named");
-    require(SpecializationConstantName(StorePages) == "store-pages", "the store-pages constant was traced as " + SpecializationConstantName(StorePages));
     require(SpecializationConstantName(GatherImageShapeBase + 1u) == "gather-image-shape[1]", "a gather image shape constant was not named");
     require(SpecializationConstantName(StorageReadBase + 1u) == "storage-read[1]", "a storage read constant was traced as " + SpecializationConstantName(StorageReadBase + 1u));
     require(SpecializationConstantName(NormalizedImageBase) == "normalized-image[0]", "a normalized image constant was not named");
@@ -1815,6 +2396,8 @@ void verifyBufferAlignmentSpecialization() {
         }
         return atomics;
     };
+    // A raw DWORD store addresses its dword aligned down (upstream #16415), so neither a static
+    // nor a run-time base misalignment splits it into partial-word updates.
     require(countAtomics(aligned) == 0u, "aligned DWORD store retained unaligned atomic updates");
     for (std::uint32_t offset = 1; offset < 4u; ++offset) {
         request.userData[0] = 0x10000000u + offset;
@@ -3160,6 +3743,111 @@ void verifyPlanReport() {
     require(later.evictions == 0u && later.reloads == 0u, "plan report: the interval after two overlapping reporters is not empty");
 }
 
+void verifyPlanMemory() {
+    require(sizeof(IrValue) <= 136u, "plan memory: a plan value takes " + std::to_string(sizeof(IrValue)) + " bytes, more than the 136 a packed value needs");
+    std::shared_ptr<const SrtTapeSlot> slot;
+    const auto sharedOwner = retainedBytes([&] { slot = std::make_shared<const SrtTapeSlot>(); }) - sizeof(SrtTapeSlot);
+    IrBlock left(1u);
+    IrBlock right(2u);
+    IrValueArena values;
+    const auto operandBytes = retainedBytes([&] {
+        values.Reserve(3u);
+        auto& value = *values.Create(IrOpcode::ReadConst, IrType::U32, 0u);
+        auto& user = *values.Create(IrOpcode::ReadConst, IrType::U32, 1u);
+        auto& phi = *values.Create(IrOpcode::Phi, IrType::U32, 2u);
+        for (std::uint32_t operand = 0; operand < 5u; ++operand) user.AddArgument(&value);
+        for (std::uint32_t operand = 0; operand < 5u; ++operand) phi.AddPhiOperand(operand % 2u == 0u ? &left : &right, &value);
+    });
+    std::uint64_t valueHeapBytes = 0;
+    for (const auto& value : values) valueHeapBytes += value.HeapBytes();
+    require(valueHeapBytes != 0u && valueHeapBytes + 3u * sizeof(IrValue) == operandBytes, "plan memory: three values count " + std::to_string(valueHeapBytes) + " heap bytes for operands, uses and phi blocks that hold " + std::to_string(operandBytes - 3u * sizeof(IrValue)));
+    std::vector<std::pair<std::string, std::vector<std::byte>>> payloads;
+    payloads.emplace_back("hand-built plan", encodedPlan(handBuiltPlan()));
+    auto described = handBuiltPlan();
+    described.descriptorSources[0].requiredBlocks = {0u, 2u};
+    StageInput input;
+    input.debugName = "a stage input whose debug name outgrows a short string";
+    StageOutput longOutput;
+    longOutput.debugName = "a stage output whose debug name outgrows a short string";
+    StageOutput shortOutput;
+    shortOutput.index = 1u;
+    shortOutput.debugName = "short";
+    described.info.inputs = {input};
+    described.info.outputs = {longOutput, shortOutput};
+    payloads.emplace_back("hand-built plan with required blocks and stage names", encodedPlan(described));
+    for (auto& fixture : planFixtures()) payloads.emplace_back(fixture.name, encodedPlan(*GetResourcePlan(fixture.Request(false))));
+    std::size_t modes = 0;
+    std::size_t arguments = 0;
+    std::size_t nodes = 0;
+    std::uint64_t held = 0;
+    for (const auto& [name, bytes] : payloads) {
+        IrResourcePlan warm;
+        require(ShaderDiskCache::DecodePlan(bytes, warm), name + ": the plan does not decode");
+        static_cast<void>(Detail::SrtTape::For(warm));
+        std::shared_ptr<const IrResourcePlan> plan;
+        const auto planBytes = retainedBytes([&] {
+            IrResourcePlan decoded;
+            static_cast<void>(ShaderDiskCache::DecodePlan(bytes, decoded));
+            plan = std::make_shared<const IrResourcePlan>(std::move(decoded));
+        });
+        require(encodedPlan(*plan) == bytes, name + ": the plan changed in a round trip");
+        require(plan->info.runtimeImageModes.size() == plan->info.images.size(), name + ": the decoded plan has no runtime modes for each image");
+        for (std::size_t image = 0; image < plan->info.images.size(); ++image) {
+            const auto& imageModes = plan->info.runtimeImageModes[image];
+            require(imageModes.Modes().capacity() == imageModes.size(), name + ": an image's runtime modes hold " + std::to_string(imageModes.Modes().capacity() - imageModes.size()) + " unused entries");
+            require(imageModes == ResourceMaterializer::RuntimeImageModes(plan->info.images[image]), name + ": an image's runtime modes differ from the modes of its resource");
+            modes += imageModes.size();
+        }
+        require(plan->compact.arguments.capacity() == plan->compact.arguments.size(), name + ": the compact plan's arguments hold " + std::to_string(plan->compact.arguments.capacity() - plan->compact.arguments.size()) + " unused entries");
+        arguments += plan->compact.arguments.size();
+        const auto counted = ResourcePlanBytes(*plan);
+        require(counted + 2u * sharedOwner == planBytes, name + ": the plan budget counts " + std::to_string(counted) + " bytes for a decoded plan that holds " + std::to_string(planBytes - 2u * sharedOwner));
+        const Detail::SrtTape* tape = nullptr;
+        const auto tapeBytes = retainedBytes([&] { tape = Detail::SrtTape::For(*plan); });
+        const auto countedTape = ResourcePlanBytes(*plan) - counted;
+        if (tape == nullptr) {
+            require(countedTape == 0u && tapeBytes == 0u, name + ": a plan without an SRT tape changed its counted bytes by " + std::to_string(countedTape) + " or held " + std::to_string(tapeBytes) + " bytes for it");
+        } else {
+            require(tape->NodeCapacity() == tape->Nodes(), name + ": the SRT tape holds " + std::to_string(tape->NodeCapacity() - tape->Nodes()) + " unused nodes");
+            require(countedTape == tape->Bytes() && countedTape + sharedOwner == tapeBytes, name + ": the plan budget counts " + std::to_string(countedTape) + " bytes for an SRT tape that holds " + std::to_string(tapeBytes - sharedOwner));
+            nodes += tape->Nodes();
+        }
+        held += planBytes + tapeBytes;
+    }
+    require(modes != 0u && arguments != 0u && nodes != 0u, "plan memory: the fixtures hold no runtime image modes, compact arguments or tape nodes");
+
+    SetResourcePlanBudget(0u);
+    auto fixture = planFixtures().front();
+    fixture.waveSize = 32u;
+    fixture.code.insert(fixture.code.begin(), 0xbf80000cu);
+    fixture.codeAddress += 0x70000u;
+    const auto request = fixture.Request(true);
+    const auto before = ResourcePlanTotals();
+    auto plan = GetResourcePlan(request);
+    const auto loaded = ResourcePlanTotals();
+    require(loaded.heldPlans == before.heldPlans + 1u && loaded.heldBytes - before.heldBytes == ResourcePlanBytes(*plan), "plan memory budget: a held plan was not counted at its bytes");
+    const auto* tape = Detail::SrtTape::For(*plan);
+    require(tape != nullptr && ResourcePlanTotals().heldBytes == loaded.heldBytes, "plan memory budget: compiling the SRT tape changed the held bytes before the plan was used");
+    static_cast<void>(GetResourcePlan(request));
+    const auto used = ResourcePlanTotals();
+    require(used.heldBytes - loaded.heldBytes == tape->Bytes() && used.heldBytes - before.heldBytes == ResourcePlanBytes(*plan), "plan memory budget: the compiled SRT tape was not counted when its plan was used");
+    static_cast<void>(GetResourcePlan(request));
+    require(ResourcePlanTotals().heldBytes == used.heldBytes, "plan memory budget: the SRT tape was counted twice");
+    ShaderDiskCache::Flush();
+    plan.reset();
+    SetResourcePlanBudget(1u);
+    const auto evicted = ResourcePlanTotals();
+    require(evicted.evictions == used.evictions + 1u && evicted.heldPlans == before.heldPlans && evicted.heldBytes == before.heldBytes, "plan memory budget: evicting the plan did not release every byte it counted");
+    SetResourcePlanBudget(0u);
+    const auto reloaded = GetResourcePlan(request);
+    const auto reloadedTotals = ResourcePlanTotals();
+    require(reloadedTotals.reloads == evicted.reloads + 1u && Detail::SrtTape::Compiled(*reloaded) == nullptr && reloadedTotals.heldBytes - before.heldBytes == ResourcePlanBytes(*reloaded), "plan memory budget: the reloaded plan was not counted at its bytes");
+    const auto* reloadedTape = Detail::SrtTape::For(*reloaded);
+    static_cast<void>(GetResourcePlan(request));
+    require(reloadedTape != nullptr && ResourcePlanTotals().heldBytes - reloadedTotals.heldBytes == reloadedTape->Bytes(), "plan memory budget: the reloaded plan's SRT tape was not counted when the plan was used");
+    std::cout << "plan memory: " << payloads.size() << " decoded plans hold " << held << " bytes with " << modes << " runtime image modes, " << arguments << " compact arguments and " << nodes << " tape nodes, all counted\n";
+}
+
 void verifyPlanKey() {
     auto fixtures = planFixtures();
     auto& fixture = fixtures[1];
@@ -3410,7 +4098,7 @@ void verifyCachedImageComponents(bool warm) {
                 require(data != result->bindings.end() && words.empty(), "missing storage data");
                 words.assign(data->guestDescriptor.begin(), data->guestDescriptor.end());
             }
-            const auto expected = swizzle | ((selector == 1 ? 192u : selector == 0 ? 64u : 0u) << 12);
+            const auto expected = swizzle | ((selector == 1 ? 192u : selector == 0 ? 64u : 0u) << 12) | RuntimeAbi::SampledImageNormalizedBit;
             require(result->shaderDataDwords == 18 && words.size() == 18 && words.at(17) == expected,
                     "cached dispatch lost its image component word at dword 17");
         }
@@ -3460,6 +4148,318 @@ void verifyNanSpeculationKey() {
     require(ShaderDiskCache::SourceVersionFor(off, true) != version(base), "enabling speculation does not change the cache version");
 }
 
+// Rebuilding requests from variant keys (RecompileCacheKey::ParseRequest), the pinned key layout,
+// and translating for the cache without the title (TranslateForCache) byte for byte as the title
+// writes its entries.
+struct ExportRequest {
+    std::vector<std::uint32_t> code{0x7e020204u, 0xf800180fu, 0x01010101u, 0xbf810000u};
+    std::array<std::uint32_t, 4> userData{0x10000000u, 0x00000000u, 0x40u, 0x00027facu};
+    std::array<std::uint32_t, 4> capabilities{1u, 11u, 5347u, 4448u};
+    std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    RecompileRequest request{};
+
+    ExportRequest() {
+        ShaderPixelStageInfo pixel{};
+        pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+        pixel.hasPerspectiveCenterVgpr = true;
+        pixel.targetOutputMode[0] = 9u;
+        pixel.targetExportMapping.fill(0xe4u);
+        request.shader = {ShaderStage::Fragment, 0x31000u, code, 0, {}};
+        request.context.waveSize = 64;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = userData;
+        request.context.pixel = pixel;
+        request.graphics.emplace();
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 32;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.bdaAbiVersion = 1u;
+        request.layout.pushConstantSizeBytes = 128;
+    }
+};
+
+void requireRebuilt(const RecompileRequest& request, const RequestTargets& targets, const std::string& what) {
+    std::vector<std::uint64_t> words;
+    RecompileCacheKey::Build(request, words);
+    const char* refusal = nullptr;
+    const auto parsed = RecompileCacheKey::ParseRequest(words, request.shader.code, request.shader.codeAddress, targets, request.layout, &refusal);
+    require(parsed != nullptr, what + " was not rebuilt from its key: " + (refusal != nullptr ? refusal : "no reason"));
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(request, HostSubgroupSizeOf(request), key);
+    require(ShaderDiskCache::RebuildsKey(parsed->request, key), what + ": the rebuilt request does not build the disk key");
+    require(parsed->request.shader.codeAddress == request.shader.codeAddress && parsed->request.shader.stage == request.shader.stage, what + ": the rebuilt request lost its address or stage");
+}
+
+void requireRefused(const RecompileRequest& request, const RequestTargets& targets, const std::string& what, std::string_view reason, std::span<const std::uint64_t> words = {}) {
+    std::vector<std::uint64_t> built;
+    if (words.empty()) {
+        RecompileCacheKey::Build(request, built);
+        words = built;
+    }
+    const char* refusal = nullptr;
+    const auto parsed = RecompileCacheKey::ParseRequest(words, request.shader.code, request.shader.codeAddress, targets, request.layout, &refusal);
+    require(parsed == nullptr, what + " was rebuilt from its key");
+    require(refusal != nullptr && std::string_view(refusal) == reason, what + " was refused for another reason: " + (refusal != nullptr ? refusal : "none"));
+}
+
+std::uint64_t layoutHash(std::span<const std::uint64_t> words) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto word : words) {
+        for (std::size_t shift = 0; shift < 64; shift += 8) hash = (hash ^ ((word >> shift) & 0xffu)) * 0x100000001b3ull;
+    }
+    return hash;
+}
+
+void verifyRequestRebuild() {
+    ComputeRequest compute(true);
+    ExportRequest fragment;
+    const RequestTargets targets{&fragment.request.target, &compute.request.target, &compute.request.target};
+    requireRebuilt(compute.request, targets, "a plain compute request");
+    ComputeRequest shaped(true);
+    shaped.request.context.floatMode = ShaderFloatMode{3u, true, true, false};
+    shaped.request.context.compute->partialThreads = {1u, 1u, 1u};
+    shaped.request.context.compute->groupIdEnable = {true, false, true};
+    shaped.request.context.convertedSamples = true;
+    shaped.request.context.layerRowSamples = true;
+    const std::vector<std::uint32_t> fallbacks{0x40u, 0x80u};
+    const std::vector<std::uint32_t> splitState{3u, 7u, 11u};
+    shaped.request.context.linkedCallFallbacks = fallbacks;
+    shaped.request.context.splitState = splitState;
+    requireRebuilt(shaped.request, targets, "a compute request with float mode, partial groups, sample flags, fallbacks and split state");
+    ComputeRequest wave32(true);
+    wave32.request.context.waveSize = 32;
+    auto target32 = compute.request.target;
+    target32.subgroupSize = 64u;
+    const RequestTargets split{&fragment.request.target, &target32, &compute.request.target};
+    requireRebuilt(wave32.request, RequestTargets{&fragment.request.target, &wave32.request.target, &compute.request.target}, "a wave32 compute request");
+    requireRefused(wave32.request, split, "a wave32 compute request against another wave32 target", "the key does not rebuild");
+
+    requireRebuilt(fragment.request, targets, "a fragment request");
+    ExportRequest merged;
+    auto& pixel = *merged.request.context.pixel;
+    pixel.depthExportEnable = true;
+    pixel.depthExportMin = 0.25f;
+    pixel.depthExportMax = 0.75f;
+    pixel.interpolatorCount = 3u;
+    pixel.interpolatorSettings[1] = 0x21u;
+    pixel.quadSampleMask = {0x1u, 0x3u, 0x7u, 0xfu};
+    pixel.sampleLocations[5] = 0x7u;
+    TargetMerge plain;
+    plain.target = 0u;
+    plain.mask = 0xfu;
+    plain.samples = 1u;
+    plain.packing = ColorExportPacking::None;
+    TargetMerge blended = plain;
+    blended.target = 2u;
+    blended.mask = 0xf00u;
+    blended.blend.enabled = true;
+    blended.blend.colorSource = 6u;
+    blended.blend.colorDestination = 7u;
+    blended.blend.writeMask = 0xfu;
+    blended.blend.constants = {1u, 2u, 3u, 4u};
+    pixel.targetMerges = {plain, blended, plain};
+    pixel.targetMerges[2].target = 5u;
+    requireRebuilt(merged.request, targets, "a fragment request with depth export and a blending merge between two that do not blend");
+    ExportRequest meshPath;
+    meshPath.request.graphics->mesh = MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
+    meshPath.request.graphics->emulateBarycentrics = true;
+    requireRebuilt(meshPath.request, targets, "a fragment request on the mesh path with emulated barycentrics");
+
+    ExportRequest vertex;
+    vertex.request.shader.stage = ShaderStage::Vertex;
+    vertex.request.context.pixel.reset();
+    vertex.request.context.vertex.emplace();
+    auto& input = *vertex.request.context.vertex;
+    input.resourcesNum = 3u;
+    input.resources[0].fields = {0x10000u, 16u << 16u, 64u, (22u << 12u) | 0xfacu};
+    input.resources[1].fields = {0x20000u, 8u << 16u, 64u, (20u << 12u) | 0xfacu};
+    input.resources[2].fields = {0x30000u, 4u << 16u, 64u, (21u << 12u) | 0xfacu};
+    input.resourcesDst[0] = {0, 4, 0, 0u};
+    input.resourcesDst[1] = {4, 2, 1, 1u};
+    input.resourcesDst[2] = {6, 1, 2, 2u};
+    input.pointList = true;
+    input.pointSize = 2.0f;
+    requireRebuilt(vertex.request, targets, "a vertex request with float, unsigned and signed inputs");
+    input.fetchEmbedded = true;
+    requireRebuilt(vertex.request, targets, "a vertex request with embedded fetch");
+
+    ExportRequest mesh;
+    mesh.request.shader.stage = ShaderStage::Mesh;
+    mesh.request.context.pixel.reset();
+    mesh.request.graphics->mesh = MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u, 3u, 5u};
+    requireRebuilt(mesh.request, targets, "a mesh request with an output vertex count per primitive");
+    mesh.request.graphics->meshBarycentrics = MeshBarycentricLayout{{true, true, false}, {FragmentParameter{0, 2, false, true}, FragmentParameter{3, 3, false, false}}};
+    requireRebuilt(mesh.request, targets, "a mesh request with emulated barycentrics");
+    std::vector<std::uint64_t> withoutOffset;
+    RecompileCacheKey::Build(mesh.request, withoutOffset);
+    mesh.request.graphics->meshBarycentrics->emulation.smoothOffset = true;
+    std::vector<std::uint64_t> withOffset;
+    RecompileCacheKey::Build(mesh.request, withOffset);
+    require(withOffset != withoutOffset, "the key ignores the mesh barycentric offset");
+    requireRebuilt(mesh.request, targets, "a mesh request with the barycentric offset");
+    mesh.request.graphics->tessellation = TessellationConfiguration{3u, 3u, 1u, 2u, 2u};
+    requireRebuilt(mesh.request, targets, "a mesh request after tessellation");
+
+    for (const auto stage : {ShaderStage::TessellationControl, ShaderStage::TessellationEvaluation, ShaderStage::Local}) {
+        ExportRequest tessellated;
+        tessellated.request.shader.stage = stage;
+        tessellated.request.context.pixel.reset();
+        tessellated.request.graphics->tessellation = TessellationConfiguration{3u, 3u, 1u, 2u, 2u};
+        const std::string name = stage == ShaderStage::TessellationControl ? "TessellationControl" : stage == ShaderStage::TessellationEvaluation ? "TessellationEvaluation" : "Local";
+        requireRefused(tessellated.request, targets, "a " + name + " request", "stage " + name + " is not rebuilt");
+    }
+    std::vector<std::uint64_t> words;
+    RecompileCacheKey::Build(compute.request, words);
+    auto marked = words;
+    marked.insert(marked.begin() + 4, RecompileCacheKey::NanMarker);
+    requireRefused(compute.request, targets, "a compute key with the NaN-suppression marker", "runtime state", marked);
+    auto truncated = words;
+    truncated.pop_back();
+    requireRefused(compute.request, targets, "a truncated compute key", "the key does not rebuild", truncated);
+    auto longer = words;
+    longer.push_back(0u);
+    requireRefused(compute.request, targets, "a compute key with a word too many", "the key does not rebuild", longer);
+    auto otherCode = compute;
+    otherCode.code.back() ^= 1u;
+    otherCode.request.shader.code = otherCode.code;
+    requireRefused(otherCode.request, targets, "a compute key against other code", "the key does not hold this code", words);
+
+    // The key layout is pinned: a change to what the keys hold fails here until LayoutVersion is
+    // raised and these hashes are updated, which ends the import of every older version folder.
+    require(RecompileCacheKey::LayoutVersion == 3u, "RecompileCacheKey::LayoutVersion changed: update the pinned key hashes below with it");
+    std::vector<std::uint64_t> pinned;
+    for (const auto* request : {&compute.request, &shaped.request, &fragment.request, &merged.request, &vertex.request, &mesh.request}) {
+        std::vector<std::uint64_t> requestWords;
+        RecompileCacheKey::Build(*request, requestWords);
+        pinned.push_back(layoutHash(requestWords));
+    }
+    const std::array<std::uint64_t, 6> expected{0x9cdbf7b5f16bc344ull, 0x4140268d88058c91ull, 0x664d7671f834e853ull, 0xbfbff637ce421754ull, 0x17c5604e1d8722efull, 0x12d538553f36b12dull};
+    if (!std::ranges::equal(pinned, expected)) {
+        std::string hashes;
+        for (const auto hash : pinned) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "%s0x%016llxull", hashes.empty() ? "" : ", ", static_cast<unsigned long long>(hash));
+            hashes += text;
+        }
+        require(false, "the cache key layout changed (the requests now hash to " + hashes + "): raise RecompileCacheKey::LayoutVersion, which ends the import of version folders written under the old layout, and pin the new hashes");
+    }
+
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(compute.request, 32u, key);
+    auto foreign = key;
+    const std::uint32_t otherFormat = ShaderDiskCache::FormatVersion - 1u;
+    const std::uint64_t otherVersion = ShaderDiskCache::SourceVersion() ^ 0x77u;
+    std::memcpy(foreign.data() + 4, &otherFormat, sizeof(otherFormat));
+    std::memcpy(foreign.data() + 8, &otherVersion, sizeof(otherVersion));
+    require(ShaderDiskCache::VersionlessKey(foreign) == ShaderDiskCache::VersionlessKey(key) && ShaderDiskCache::VersionlessKey(key) != key, "a versionless key keeps its format or source version");
+    require(ShaderDiskCache::RebuildsKey(compute.request, foreign), "a key of another format and version is not rebuilt by its request");
+    auto otherSubgroup = key;
+    otherSubgroup[otherSubgroup.size() - 1u - 16u] ^= std::byte{1};
+    require(!ShaderDiskCache::RebuildsKey(compute.request, otherSubgroup), "a key with other trailing fields is rebuilt");
+}
+
+std::vector<std::byte> entryFile(std::span<const std::byte> key) {
+    std::vector<std::byte> file;
+    require(ReadWholeFile(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key), file), "no entry file " + ShaderDiskCache::EntryName(key));
+    return file;
+}
+
+void requireTranslatedLikeTitle(const RecompileRequest& request, std::uint64_t planAddress, const std::string& what) {
+    ShaderDiskCache::Flush();
+    const auto translated = TranslateForCache(request, planAddress, CacheTranslationMode::Compare);
+    require(translated.refused == nullptr && !translated.entry.empty(), what + ": nothing was translated");
+    require(translated.entry == entryFile(translated.key), what + ": the variant entry differs from the one the title wrote");
+    require(!translated.planWithheld && !translated.planEntry.empty(), what + ": no plan was translated");
+    require(translated.planEntry == entryFile(translated.planKey), what + ": the plan entry differs from the one the title wrote");
+}
+
+int runRetranslate() {
+    verifyRequestRebuild();
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-retranslate-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+
+    // The title translates a compute and a fragment program at first use; the offline translation of
+    // the same requests gives the same bytes.
+    ComputeRequest compute(true);
+    static_cast<void>(Recompile(compute.request));
+    requireTranslatedLikeTitle(compute.request, compute.request.shader.codeAddress, "a compute program");
+    ExportRequest fragment;
+    static_cast<void>(Recompile(fragment.request));
+    requireTranslatedLikeTitle(fragment.request, fragment.request.shader.codeAddress, "a fragment program");
+    // A second layout prepared as a layout pair, from the interface program of the first.
+    ExportRequest paired;
+    paired.request.layout.pushConstantSizeBytes = 64u;
+    ShaderPreparationContext preparation;
+    ExportRequest first;
+    static_cast<void>(PrepareShader(first.request, &preparation));
+    static_cast<void>(PrepareShader(paired.request, &preparation));
+    requireTranslatedLikeTitle(paired.request, first.request.shader.codeAddress, "a fragment layout prepared as a layout pair");
+
+    // The same code at a second address: its plan was built for the first requester and its
+    // variant for another layout is compiled from a program at its own address.
+    ComputeRequest planner(true);
+    planner.code.push_back(0xbf800000u);
+    planner.request.shader.code = planner.code;
+    static_cast<void>(ResolveSource(planner.request));
+    ComputeRequest moved(true);
+    moved.code = planner.code;
+    moved.request.shader.code = moved.code;
+    moved.request.shader.codeAddress = planner.request.shader.codeAddress + 0x4000u;
+    moved.request.layout.pushConstantSizeBytes = 64u;
+    const auto preparedBefore = AddressPreparations();
+    static_cast<void>(Recompile(moved.request));
+    require(AddressPreparations() == preparedBefore + 1u, "the program kept for the plan's first requester was compiled for a request at another address");
+    requireTranslatedLikeTitle(moved.request, planner.request.shader.codeAddress, "a variant at a second address of a program whose plan another address built");
+    ShaderDiskCache::Flush();
+    CompiledVariant loaded;
+    std::vector<std::byte> movedKey;
+    ShaderDiskCache::BuildKey(moved.request, HostSubgroupSizeOf(moved.request), movedKey);
+    require(ShaderDiskCache::Load(movedKey, loaded) && loaded.info.shaderHash == moved.request.shader.codeAddress, "the variant at the second address does not carry its own address");
+
+    // The plan is withheld when its address is not known.
+    const auto withheld = TranslateForCache(compute.request, 0u, CacheTranslationMode::Compare);
+    require(withheld.planWithheld && withheld.planEntry.empty() && !withheld.entry.empty(), "a plan was translated without its address");
+    ShaderDiskCache::Shutdown();
+    removeCacheDirectory(directory);
+    std::cout << "requests rebuild from their keys for every stage the keys hold, the key layout is pinned, and offline translation writes the title's bytes\n";
+    return 0;
+}
+
+int runRetranslateWrite() {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-retranslate-write-" + std::to_string(std::random_device{}()));
+    std::filesystem::remove_all(directory);
+    setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    ComputeRequest compute(true);
+    ExportRequest fragment;
+    const auto before = ShaderDiskCache::Totals();
+    for (const auto* request : {&compute.request, &fragment.request}) {
+        const auto written = TranslateForCache(*request, request->shader.codeAddress, CacheTranslationMode::Write);
+        require(written.refused == nullptr && !written.present && !written.planPresent && written.entryBytes != 0u && written.planBytes != 0u && written.entry.empty(), "an offline translation was not written or kept its bytes");
+        require(ShaderDiskCache::Contains(written.key) && ShaderDiskCache::Contains(written.planKey), "an offline translation's entries are not in the cache");
+        const auto again = TranslateForCache(*request, request->shader.codeAddress, CacheTranslationMode::Write);
+        require(again.present && again.planPresent && again.entryBytes == 0u, "an entry already in the cache was translated again");
+    }
+    const auto after = ShaderDiskCache::Totals();
+    require(after.writes == before.writes + 2u && after.planWrites == before.planWrites + 2u, "the offline writes were not counted");
+    const auto compiledCompute = Recompile(compute.request);
+    const auto compiledFragment = Recompile(fragment.request);
+    const auto loaded = ShaderDiskCache::Totals();
+    require(loaded.hits == after.hits + 2u && loaded.misses == after.misses && loaded.planHits >= after.planHits + 2u && loaded.writes == after.writes, "the title translated what the offline pass had written (hits " + std::to_string(loaded.hits - after.hits) + ", misses " + std::to_string(loaded.misses - after.misses) + ")");
+    ComputeRequest uncached(false);
+    requireSameResult(Recompile(uncached.request), compiledCompute, "an offline-translated compute entry against a fresh translation");
+    ShaderDiskCache::Shutdown();
+    removeCacheDirectory(directory);
+    std::cout << "offline translation writes entries the title loads\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--housekeeping-safety") {
@@ -3489,6 +4489,17 @@ int main(int argc, char** argv) {
             std::cout << "resource plan codec tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--plan-memory") {
+            const auto directory = std::filesystem::temp_directory_path() / ("aps5-plan-memory-" + std::to_string(std::random_device{}()));
+            std::filesystem::remove_all(directory);
+            setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+            setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+            verifyPlanMemory();
+            ShaderRecompiler::ShaderDiskCache::Flush();
+            removeCacheDirectory(directory);
+            std::cout << "resource plan memory tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--artifact-codec") {
             verifyResultRoundTrip();
             verifyEntryRoundTrip();
@@ -3514,6 +4525,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--load-prebuilt") return runPrebuiltLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
         if (argc == 3 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized(argv[2]);
+        if (argc == 2 && std::string_view(argv[1]) == "--recorded-specialization") return runRecordedSpecialization();
+        if (argc == 2 && std::string_view(argv[1]) == "--recorded-earlier-layout") return runRecordedEarlierLayout();
+        if (argc == 2 && std::string_view(argv[1]) == "--key-parsers") return runKeyParsers();
+        if (argc == 2 && std::string_view(argv[1]) == "--retranslate") return runRetranslate();
+        if (argc == 2 && std::string_view(argv[1]) == "--retranslate-write") return runRetranslateWrite();
+        if (argc == 2 && std::string_view(argv[1]) == "--foreign-formats") return runForeignFormats();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
         verifyTraceSwitchKeepsKey(ArgumentPath(argv, 0));

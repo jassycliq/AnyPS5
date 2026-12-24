@@ -29,6 +29,7 @@ private:
 [[nodiscard]] IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation);
 [[nodiscard]] std::uint64_t FrontEndBuilds();
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> GetResourcePlan(const RecompileRequest& request);
+[[nodiscard]] std::uint64_t ResourcePlanBytes(const IrResourcePlan& plan);
 
 struct ResourceCapture {
     std::shared_ptr<const IrResourcePlan> plan;
@@ -85,6 +86,41 @@ void BuildPreparedShaderKey(const RecompileRequest& request, std::vector<std::ui
 [[nodiscard]] const CompiledShaderArtifact& GetPreparedArtifact(const SourceHandle& handle);
 [[nodiscard]] std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest& request, const SourceHandle& handle);
 [[nodiscard]] std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle);
+struct RecordedBinding {
+    std::uint32_t descriptorSet = 0;
+    std::uint32_t binding = 0;
+    DescriptorKind kind{};
+    DescriptorRole role{};
+    std::uint32_t count = 0;
+    bool operator==(const RecordedBinding&) const = default;
+};
+// The numbering of the constants and image modes a recorded specialization uses. 0 is the numbering of the builds
+// before layouts were recorded (128 descriptor slots per binding kind, no unnormalized-scaled, gather-border or
+// descriptor-query constants, fewer image modes); such a record is renumbered before it is used.
+inline constexpr std::uint32_t RecordedConstantLayout = 1u;
+struct RecordedSpecialization {
+    std::shared_ptr<const ModuleSpecialization> module;
+    std::vector<RecordedBinding> bindings;
+    std::uint32_t pushConstantBytes = 0;
+    std::uint32_t layout = RecordedConstantLayout;
+};
+enum class RecordedRefusal : std::uint8_t {
+    None,
+    NotCompute,
+    SpecializationIds,
+    BindingShape,
+    PushConstants,
+    Classes
+};
+struct RecordedMaterialization {
+    std::shared_ptr<const RecompileResult> result;
+    RecordedRefusal refusal = RecordedRefusal::None;
+    // Set for a record of an earlier constant layout; filledIds counts the constants that build had no value for, given 0.
+    bool renumbered = false;
+    std::uint32_t filledIds = 0;
+};
+[[nodiscard]] std::vector<RecordedBinding> RecordedBindingsOf(const RecompileResult& result);
+[[nodiscard]] RecordedMaterialization MaterializeRecordedSpecialization(const RecompileRequest& request, const SourceHandle& handle, const RecordedSpecialization& recorded);
 [[nodiscard]] std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& request);
 void ReleaseUndrawnResourcePlan(const SourceHandle& handle);
 [[nodiscard]] std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime, const SourceHandle& handle);

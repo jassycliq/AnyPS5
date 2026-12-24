@@ -1,0 +1,12 @@
+if(BUILD_TESTING AND TARGET agc_driver_compute_prewarm_tests)
+    foreach(mode refused-at-use await-prewarming predict predict-current import import-format import-without-compute precompile milestones precompile-until-present busy-process replacement prewarm-failure precompile-busy precompile-order precompile-rekey precompile-target-field)
+        string(REPLACE "-" "_" name ${mode})
+        add_test(NAME agc_driver_compute_prewarm_${name} COMMAND agc_driver_compute_prewarm_tests --${mode})
+        set_tests_properties(agc_driver_compute_prewarm_${name} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+                FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+        if(WIN32)
+            set_tests_properties(agc_driver_compute_prewarm_${name} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+    set_tests_properties(agc_driver_compute_prewarm PROPERTIES TIMEOUT 120 FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+endif()

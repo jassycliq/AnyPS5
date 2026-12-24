@@ -132,7 +132,7 @@ TextureDetiler::TextureDetiler(const Context& context) : context(context) {
         pipelineLayoutInfo.pPushConstantRanges = &pushRange;
         Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &pipelineLayoutInfo, nullptr, &pipelineLayout), "vkCreatePipelineLayout");
         module = CreateShaderModule(context, TEXTURE_DETILE_SPV, sizeof(TEXTURE_DETILE_SPV), "vkCreateShaderModule");
-        std::array<VkDescriptorSetLayoutBinding, 4> depthBindings{};
+        std::array<VkDescriptorSetLayoutBinding, 5> depthBindings{};
         for (std::uint32_t index = 0; index < depthBindings.size(); ++index) {
             depthBindings[index].binding = index;
             depthBindings[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -215,6 +215,7 @@ void TextureDetiler::adopt(TextureDetiler& other) noexcept {
     depthConvertModule = std::exchange(other.depthConvertModule, VK_NULL_HANDLE);
     depthConvertPipeline = std::exchange(other.depthConvertPipeline, VK_NULL_HANDLE);
     depthConvertDescriptorSets = std::exchange(other.depthConvertDescriptorSets, {});
+    d24ClearTable = std::move(other.d24ClearTable);
     d16S8D24Lookup = std::move(other.d16S8D24Lookup);
 }
 
@@ -229,6 +230,7 @@ void TextureDetiler::release() noexcept {
     if (depthConvertModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, depthConvertModule, nullptr);
     if (depthConvertPipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, depthConvertPipelineLayout, nullptr);
     if (depthConvertDescriptorLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, depthConvertDescriptorLayout, nullptr);
+    d24ClearTable.reset();
     d16S8D24Lookup.reset();
     if (readbackPipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, readbackPipelineLayout, nullptr);
     if (readbackDescriptorLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, readbackDescriptorLayout, nullptr);
@@ -500,6 +502,7 @@ void TextureDetiler::DispatchDepthConvert(VkCommandBuffer commands, VkBuffer sou
         auto pipelineCacheLock = context.LockPipelineCacheForUse();
         Check(context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &createInfo, nullptr, &depthConvertPipeline), "vkCreateComputePipelines depth convert");
     }
+    const VkBuffer clearWords = mode == 0u && !useD16S8D24Lookup ? d24ClearWords() : VK_NULL_HANDLE;
     auto fault = std::make_shared<Buffer>(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     std::memset(fault->Bytes().data(), 0, 4);
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
@@ -514,19 +517,20 @@ void TextureDetiler::DispatchDepthConvert(VkCommandBuffer commands, VkBuffer sou
     const std::uint32_t groupsX = (pairCount + 7u) / 8u;
     const std::uint32_t groupsY = (rows + 7u) / 8u;
     Require(64u <= context.limits.maxComputeWorkGroupInvocations && groupsX <= context.limits.maxComputeWorkGroupCount[0] && groupsY <= context.limits.maxComputeWorkGroupCount[1], "a depth conversion exceeds the device's dispatch limits");
-    const auto set = allocateFrom(depthConvertDescriptorSets, depthConvertDescriptorLayout, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 * 4}}, "vkCreateDescriptorPool depth convert", "vkAllocateDescriptorSets depth convert", "vkResetDescriptorPool depth convert");
+    const auto set = allocateFrom(depthConvertDescriptorSets, depthConvertDescriptorLayout, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 * 5}}, "vkCreateDescriptorPool depth convert", "vkAllocateDescriptorSets depth convert", "vkResetDescriptorPool depth convert");
     const VkDescriptorBufferInfo sourceInfo{source, sourceDescriptorOffset, sourceRange};
     const VkDescriptorBufferInfo destinationInfo{destination, destinationDescriptorOffset, destinationRange};
     const VkDescriptorBufferInfo faultInfo{fault->Handle(), 0, 4};
+    const VkDescriptorBufferInfo clearInfo = clearWords != VK_NULL_HANDLE ? VkDescriptorBufferInfo{clearWords, 0, VkDeviceSize{65536u} * 4u} : faultInfo;
     const VkDescriptorBufferInfo lookupInfo = useD16S8D24Lookup ? VkDescriptorBufferInfo{d16S8D24Lookup->Handle(), 0, d16S8D24Lookup->Size()} : sourceInfo;
-    std::array<VkWriteDescriptorSet, 4> writes{};
+    std::array<VkWriteDescriptorSet, 5> writes{};
     for (std::uint32_t index = 0; index < writes.size(); ++index) {
         writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[index].dstSet = set;
         writes[index].dstBinding = index;
         writes[index].descriptorCount = 1;
         writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[index].pBufferInfo = index == 0 ? &sourceInfo : index == 1 ? &destinationInfo : index == 2 ? &faultInfo : &lookupInfo;
+        writes[index].pBufferInfo = index == 0 ? &sourceInfo : index == 1 ? &destinationInfo : index == 2 ? &faultInfo : index == 3 ? &clearInfo : &lookupInfo;
     }
     context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     registerValidation([fault] {
@@ -542,6 +546,92 @@ void TextureDetiler::DispatchDepthConvert(VkCommandBuffer commands, VkBuffer sou
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+}
+
+VkBuffer TextureDetiler::d24ClearWords() {
+    if (d24ClearTable != nullptr) return d24ClearTable->Handle();
+    GuestMemory::AssertGpuLockHeld("D16 to D24 clear words");
+    constexpr VkFormat format = VK_FORMAT_D24_UNORM_S8_UINT;
+    constexpr std::uint32_t values = 65536u;
+    VkFormatProperties properties{};
+    context.formatProperties(context.physical, format, &properties);
+    Require((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u, "a D16 to D24 depth conversion takes the words a clear stores, and this device has no D24_UNORM_S8_UINT depth images to clear");
+    const auto layers = std::bit_floor(std::clamp<std::uint32_t>(context.limits.maxImageArrayLayers, 1u, 256u));
+    auto table = std::make_unique<Buffer>(context, std::size_t{values} * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    struct Measurement {
+        const Context& context;
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        ~Measurement() {
+            if (fence) context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
+            if (commands) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
+            if (image) context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, image, nullptr);
+            if (memory) context.Function<PFN_vkFreeMemory>("vkFreeMemory")(context.device, memory, nullptr);
+        }
+    } measurement{context};
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {1, 1, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = layers;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &measurement.image), "vkCreateImage D16 to D24 clear words");
+    VkMemoryRequirements requirements{};
+    context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, measurement.image, &requirements);
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = requirements.size;
+    allocation.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    Check(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")(context.device, &allocation, nullptr, &measurement.memory), "vkAllocateMemory D16 to D24 clear words");
+    Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, measurement.image, measurement.memory, 0), "vkBindImageMemory D16 to D24 clear words");
+    VkCommandBufferAllocateInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    commandInfo.commandPool = context.pool;
+    commandInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    commandInfo.commandBufferCount = 1;
+    Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &commandInfo, &measurement.commands), "vkAllocateCommandBuffers D16 to D24 clear words");
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    Check(context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &measurement.fence), "vkCreateFence D16 to D24 clear words");
+    const auto commands = measurement.commands;
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    Check(context.Function<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commands, &begin), "vkBeginCommandBuffer D16 to D24 clear words");
+    VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toGeneral.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toGeneral.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    toGeneral.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toGeneral.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toGeneral.image = measurement.image;
+    toGeneral.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, layers};
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
+    const auto clear = context.Function<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage");
+    const auto copy = context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer");
+    for (std::uint32_t first = 0; first < values; first += layers) {
+        if (first != 0) RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+            const VkClearDepthStencilValue depth{static_cast<float>(first + layer) * (1.0f / 65535.0f), 0};
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, layer, 1};
+            clear(commands, measurement.image, VK_IMAGE_LAYOUT_GENERAL, &depth, 1, &range);
+        }
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const VkBufferImageCopy region{static_cast<VkDeviceSize>(first) * 4u, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, layers}, {0, 0, 0}, {1, 1, 1}};
+        copy(commands, measurement.image, VK_IMAGE_LAYOUT_GENERAL, table->Handle(), 1, &region);
+    }
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    Check(context.Function<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(commands), "vkEndCommandBuffer D16 to D24 clear words");
+    VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submission.commandBufferCount = 1;
+    submission.pCommandBuffers = &commands;
+    Check(context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, measurement.fence), "vkQueueSubmit D16 to D24 clear words");
+    Check(context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &measurement.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences D16 to D24 clear words");
+    d24ClearTable = std::move(table);
+    return d24ClearTable->Handle();
 }
 
 std::uint32_t TextureDetiler::CmaskErrors() {

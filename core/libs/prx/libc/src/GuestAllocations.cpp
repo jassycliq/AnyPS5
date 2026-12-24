@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <limits>
 #include <iterator>
 #include <map>
@@ -309,7 +310,7 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> waiting;
     int syncedRounds = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
-    std::vector<std::pair<std::uintptr_t, std::size_t>> untrapped;
+    std::vector<std::tuple<std::uintptr_t, std::size_t, bool>> untrapped;
     bool untracked = false;
     bool mapChanged = false;
 };
@@ -317,7 +318,8 @@ struct MutationState {
 bool resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::size_t bytes) {
 #ifdef _WIN32
     if (state == nullptr || bytes == 0 || !state->lock.owns_lock()) return false;
-    for (const auto& [covered, coveredBytes] : state->untrapped) {
+    for (const auto& [covered, coveredBytes, coveredHostWrite] : state->untrapped) {
+        static_cast<void>(coveredHostWrite);
         if (covered <= address && address + bytes <= covered + coveredBytes) return false;
     }
     auto begin = address;
@@ -330,9 +332,8 @@ bool resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
     }
     const auto pointer = reinterpret_cast<const void*>(begin);
     const auto span = static_cast<std::size_t>(end - begin);
-    bool released = false;
-    if (!GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(pointer, span)) {
-        released = true;
+    const bool hostWrite = !GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(pointer, span);
+    if (hostWrite) {
         state->lock.unlock();
         try {
             GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, span);
@@ -342,8 +343,8 @@ bool resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
         }
         state->lock.lock();
     }
-    state->untrapped.emplace_back(begin, span);
-    return released;
+    state->untrapped.emplace_back(begin, span, hostWrite);
+    return hostWrite;
 #else
     static_cast<void>(state);
     static_cast<void>(address);
@@ -390,7 +391,10 @@ void releaseWaiting(MutationState* state, std::span<const std::pair<std::uintptr
 
 void endUntrapped(MutationState* state) noexcept {
 #ifdef _WIN32
-    for (const auto& [address, bytes] : state->untrapped) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(reinterpret_cast<const void*>(address), bytes);
+    for (const auto& [address, bytes, hostWrite] : state->untrapped) {
+        if (hostWrite) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(reinterpret_cast<const void*>(address), bytes);
+        else GuestWriteWatch::GuestWriteWatchEndUntrappedAccess_nid_postfix(reinterpret_cast<const void*>(address), bytes);
+    }
 #else
     static_cast<void>(state);
 #endif

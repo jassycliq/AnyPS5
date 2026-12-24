@@ -4,58 +4,6 @@
 
 using namespace ShaderRegs;
 
-bool GetProgramAddressRegisterOffset(std::uint8_t type, std::uint32_t& loOffset) {
-    switch (static_cast<ShaderBinaryType>(type)) {
-        case ShaderBinaryType::Cs: loOffset = COMPUTE_PGM_LO; return true;
-        case ShaderBinaryType::Ps: loOffset = SPI_SHADER_PGM_LO_PS; return true;
-        case ShaderBinaryType::Gs: loOffset = SPI_SHADER_PGM_LO_ES; return true;
-        case ShaderBinaryType::Hs: loOffset = SPI_SHADER_PGM_LO_LS; return true;
-        case ShaderBinaryType::GsBack: loOffset = SPI_SHADER_PGM_LO_GS; return true;
-        case ShaderBinaryType::HsBack: loOffset = SPI_SHADER_PGM_LO_HS; return true;
-        case ShaderBinaryType::GsFront:
-        case ShaderBinaryType::HsFront:
-        case ShaderBinaryType::Fs:
-            return false;
-        default:
-            throw std::runtime_error(std::string(__func__) + ": invalid shader binary type");
-    }
-}
-
-int PatchProgramAddressRegister(ShaderRegister* regs, std::uint32_t numRegs, std::uint8_t type, std::uint64_t base, std::uint64_t previousBase) {
-    std::uint32_t loOffset = 0;
-    if (!GetProgramAddressRegisterOffset(type, loOffset)) {
-        return 0;
-    }
-    if (regs == nullptr || numRegs == 0) {
-        throw std::runtime_error("sceAgcCreateShader: sh_registers missing for shader type requiring program address patch");
-    }
-    for (std::uint32_t i = 0; i < numRegs; ++i) {
-        if (regs[i].offset != loOffset) {
-            continue;
-        }
-        const std::uint32_t hiIndex = i + 1u;
-        if (hiIndex >= numRegs || regs[hiIndex].offset != loOffset + 1u) {
-            throw std::runtime_error("sceAgcCreateShader: shader program address hi register missing");
-        }
-        const std::uint64_t patched =
-            (static_cast<std::uint64_t>(regs[i].value) << 8u) |
-            ((static_cast<std::uint64_t>(regs[hiIndex].value) & 0xFFu) << 40u);
-        if (patched < previousBase) {
-            throw std::runtime_error(std::string(__func__) + ": shader program address below the previous code address");
-        }
-        const std::uint64_t shaderOffset = patched - previousBase;
-        if (base > 0xffffffffffffull || shaderOffset > 0xffffffffffffull - base) {
-            throw std::runtime_error(std::string(__func__) + ": shader program address overflow");
-        }
-        const std::uint64_t addr = base + shaderOffset;
-        regs[i].value = static_cast<std::uint32_t>((addr >> 8u) & 0xFFFFFFFFu);
-        regs[hiIndex].value &= 0xFFFFFF00u;
-        regs[hiIndex].value |= static_cast<std::uint32_t>((addr >> 40u) & 0xFFu);
-        return 0;
-    }
-    throw std::runtime_error("sceAgcCreateShader: shader program address lo register not found");
-}
-
 std::uint32_t GraphicsPrimTypeToGsOut(std::uint32_t primType) {
     switch (static_cast<PrimitiveType>(primType)) {
         case PrimitiveType::PointList:

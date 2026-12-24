@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_wait_notes_tests ${LIBS_INCLUDE_DIR}/tests/GuestWaitNotes.cpp)
+    target_include_directories(guest_wait_notes_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_wait_notes_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_wait_notes_tests)
+    add_test(NAME guest_wait_notes COMMAND guest_wait_notes_tests)
+    set_tests_properties(guest_wait_notes PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_wait_notes PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()

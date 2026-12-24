@@ -9,6 +9,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "VulkanTestDevice.hpp"
 #include "FixtureDeviceSelection.hpp"
+#include "ClearedDepthWords.hpp"
 #include <SDL_loadso.h>
 #include <vector>
 #include <algorithm>
@@ -34,6 +35,7 @@ alignas(4096) std::array<std::uint8_t, BlockBytes * 2> Storage{};
 alignas(4096) std::array<std::uint8_t, BlockBytes * 3> UploadStorage{};
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format8Uint = 5;
+constexpr std::uint32_t Format16Unorm = 7;
 
 class Device {
 public:
@@ -455,6 +457,129 @@ void RunRoundTrips(Context context, std::uint8_t* block) {
     SetDepthTransferPasses(true);
 }
 
+VkPhysicalDevice RealPhysical = VK_NULL_HANDLE;
+PFN_vkGetPhysicalDeviceFormatProperties RealFormatProperties = nullptr;
+PFN_vkGetPhysicalDeviceImageFormatProperties RealImageFormatProperties = nullptr;
+VkFormat HiddenHostFormat = VK_FORMAT_UNDEFINED;
+
+VKAPI_ATTR void VKAPI_CALL FormatPropertiesForcingHost(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
+    RealFormatProperties(RealPhysical, format, properties);
+    if (format == VK_FORMAT_D16_UNORM_S8_UINT || format == HiddenHostFormat) *properties = {};
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormatProperties(VkPhysicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties) {
+    return RealImageFormatProperties(RealPhysical, format, type, tiling, usage, flags, properties);
+}
+
+constexpr std::uint32_t D16Side = 256;
+constexpr std::size_t D16BlockBytes = 4 * BlockBytes;
+alignas(4096) std::array<std::uint8_t, D16BlockBytes + BlockBytes> D16Storage{};
+
+std::uint16_t D16Pattern(std::size_t texel) {
+    return static_cast<std::uint16_t>((texel * 2654435761u) & 0xffffu);
+}
+
+void RunD16RoundTrip(Context context, std::uint8_t* block, VkFormat expectedHost, const char* mode) {
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    const auto submit = [&](Recorder& recorder) {
+        recorder.Submit();
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    };
+    const auto hostFormat = HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT);
+    Require(expectedHost == VK_FORMAT_UNDEFINED || hostFormat == expectedHost, std::string(mode) + ": the forced host format was not selected for D16_UNORM_S8_UINT");
+    const auto cleared = ClearedDepthWords(context, hostFormat);
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto plane = PlaneResource(address, Format16Unorm, D16Side);
+    const auto geometry = DescribeSurface(plane);
+    const std::size_t pitch = geometry.mips.at(0).pitchBytes;
+    Require(pitch >= D16Side * 2 && geometry.guestBytes <= D16BlockBytes / 2, "the D16 round trip's plane does not fit below its stencil plane");
+    const auto at = [&](std::size_t texel) { return block + texel / D16Side * pitch + texel % D16Side * 2; };
+    constexpr std::size_t texels = std::size_t{D16Side} * D16Side;
+    for (std::size_t texel = 0; texel < texels; ++texel) {
+        const auto value = D16Pattern(texel);
+        std::memcpy(at(texel), &value, 2);
+    }
+    const DepthTarget target{address, address + D16BlockBytes / 2, {D16Side, D16Side}, VK_FORMAT_D16_UNORM_S8_UINT, 0.25f, 7};
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the D16 round trip's depth surface was not created");
+    const auto stored = StorageTexture::Create(context, *context.detiler, plane, 0);
+    submit(recorder);
+    Require(DepthSurfaceStoreBack(context, *stored), "the D16 round trip's storage image was not stored into the depth surface");
+    submit(recorder);
+    const std::uint32_t mask = hostFormat == VK_FORMAT_D24_UNORM_S8_UINT ? 0x00ffffffu : 0xffffffffu;
+    const auto storedWords = DepthPlaneWordsForTest(context, target);
+    Require(storedWords.size() == texels, "the D16 round trip read back the wrong number of depth words");
+    // D16S8 stored back into a D24 host image takes the device's raster rounding (the lookup
+    // PrepareD16S8D24Lookup builds), so an EQUAL draw at the same depth passes. A clear may round
+    // a code one D24 step the other way, so on D24 a word may sit one step from the cleared word;
+    // on D32 the store matches the clear exactly.
+    const bool rasterRounded = hostFormat == VK_FORMAT_D24_UNORM_S8_UINT;
+    std::size_t differing = 0;
+    std::size_t oneStep = 0;
+    std::size_t firstDiffering = texels;
+    for (std::size_t texel = 0; texel < texels; ++texel) {
+        const auto stored = storedWords[texel] & mask;
+        const auto clearedWord = cleared[D16Pattern(texel)] & mask;
+        if (stored == clearedWord) continue;
+        if (rasterRounded && (stored + 1u == clearedWord || clearedWord + 1u == stored)) {
+            ++oneStep;
+            continue;
+        }
+        if (differing++ == 0) firstDiffering = texel;
+    }
+    if (differing != 0) {
+        const auto value = D16Pattern(firstDiffering);
+        char text[320];
+        std::snprintf(text, sizeof(text), "%s: %zu of 65536 D16 values were stored as a depth word %s a clear to them stores; D16 value %u was stored as 0x%08x, but a clear to that value stores 0x%08x", mode, differing, rasterRounded ? "more than one D24 step from what" : "other than what", static_cast<unsigned>(value), static_cast<unsigned>(storedWords[firstDiffering] & mask), static_cast<unsigned>(cleared[value] & mask));
+        throw std::runtime_error(text);
+    }
+    if (rasterRounded) std::printf("%s: %zu of 65536 D16 values stored one D24 step from the cleared word (raster rounding)\n", mode, oneStep);
+    constexpr std::uint16_t sentinel = 0xa5a5u;
+    for (std::size_t offset = 0; offset + 2 <= geometry.guestBytes; offset += 2) std::memcpy(block + offset, &sentinel, 2);
+    auto layered = plane;
+    layered.dimension = TextureDimension::k2DArray;
+    const auto read = DepthSurfaceStorage(context, {}, layered, 0);
+    Require(read != nullptr, "the D16 round trip's depth plane has no storage image");
+    submit(recorder);
+    read->MarkDirty();
+    read->WriteBack();
+    submit(recorder);
+    for (std::size_t texel = 0; texel < texels; ++texel) {
+        std::uint16_t value = 0;
+        std::memcpy(&value, at(texel), 2);
+        if (value == D16Pattern(texel)) continue;
+        char text[192];
+        std::snprintf(text, sizeof(text), "%s: D16 texel %zu came back as 0x%04x instead of 0x%04x", mode, texel, static_cast<unsigned>(value), static_cast<unsigned>(D16Pattern(texel)));
+        throw std::runtime_error(text);
+    }
+    ClearDepthSurfaces(context.device);
+    std::printf("D16 depth plane round trip (%s, host vk format %d): all 65536 values come back, and each is stored as a clear to it stores\n", mode, static_cast<int>(hostFormat));
+}
+
+void RunD16RoundTrips(Context context, std::uint8_t* block) {
+    RealPhysical = context.physical;
+    RealFormatProperties = context.formatProperties;
+    RealImageFormatProperties = context.imageFormatProperties;
+    if (HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT) != VK_FORMAT_D16_UNORM_S8_UINT) RunD16RoundTrip(context, block, VK_FORMAT_UNDEFINED, "default host format");
+    const auto forced = [&](VkFormat host, VkFormat hidden, std::uintptr_t physical, const char* mode) {
+        VkFormatProperties properties{};
+        RealFormatProperties(RealPhysical, host, &properties);
+        if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u) {
+            std::printf("D16 depth plane round trip (%s) skipped: vk format %d is not a depth attachment format here\n", mode, static_cast<int>(host));
+            return;
+        }
+        HiddenHostFormat = hidden;
+        auto copy = context;
+        copy.physical = reinterpret_cast<VkPhysicalDevice>(physical);
+        copy.memoryProperties2 = nullptr;
+        copy.formatProperties = FormatPropertiesForcingHost;
+        copy.imageFormatProperties = ForwardImageFormatProperties;
+        RunD16RoundTrip(copy, block, host, mode);
+    };
+    forced(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, 0xD2416u, "forced D24S8 host format");
+    forced(VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT, 0xD3216u, "forced D32S8 host format");
+}
+
 bool RunLayeredUpload(Context context, std::uint8_t* block) {
     context.depthUploadImage = true;
     context.maintenance8 = false;
@@ -525,6 +650,11 @@ int main(int argc, char** argv) {
             RunPairings(context, block);
             ClearDepthSurfaces(context.device);
             RunRoundTrips(context, block);
+            ClearDepthSurfaces(context.device);
+            auto* d16Block = D16Storage.data() + (BlockBytes - reinterpret_cast<std::uintptr_t>(D16Storage.data()) % BlockBytes) % BlockBytes;
+            GuestAllocations::Mutation().Add(d16Block, D16BlockBytes, true, true, true);
+            RunD16RoundTrips(context, d16Block);
+            GuestAllocations::Mutation().Remove(d16Block);
         }
         auto* upload = UploadStorage.data() + (BlockBytes - reinterpret_cast<std::uintptr_t>(UploadStorage.data()) % BlockBytes) % BlockBytes;
         GuestAllocations::Mutation().Add(upload, BlockBytes * 2, true, true, true);

@@ -9,6 +9,7 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BusyCheckCounts.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/CommandCheckpoints.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DrawStageTimingKeys.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
@@ -176,6 +177,11 @@ void CountThreadSync(int source, double ms) {
     it->waitedMs[source] += ms;
 }
 
+void TraceGpuWait(const char* scope, int source, std::chrono::steady_clock::time_point begin, std::chrono::steady_clock::time_point end) {
+    static constexpr std::array<const char*, 5> Sources{"idle", "pending write", "recorded store", "address-based", "other"};
+    if (auto* trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr) trace->Add(scope, Sources[source >= 0 && source < 5 ? static_cast<std::size_t>(source) : 4], begin, end);
+}
+
 std::string ThreadSyncReport() {
     static const char* const names[5] = {"idle", "pending-write", "recorded-store", "address-based", "other"};
     std::string report;
@@ -220,7 +226,9 @@ constexpr std::uint32_t DumpFoldCapacity = 1024;
 constexpr std::uint32_t SampleDumpBytes = 15 * 16 + 8;
 constexpr VkDeviceSize DumpListOffset = 16 + 8 * SegmentFoldCapacity;
 constexpr std::uint32_t SampleDumpPushBytes = 40;
-std::atomic<std::uint64_t> dumpsQueued{0}, dumpsQueuedInPass{0}, dumpsAtOnce{0}, segmentsClosed{0}, dumpFolds{0}, capacityFolds{0};
+std::atomic<std::uint64_t> dumpsQueued{0}, dumpsQueuedInPass{0}, dumpsAtOnce{0}, segmentsClosed{0}, dumpFolds{0}, capacityFolds{0}, keptPixelCells{0}, inexactDraws{0};
+std::atomic<bool> inexactDrawReported{false};
+constexpr std::uint32_t KeptCellsPerBlock = 64;
 
 struct SamplePoolCache {
     VkDevice device;
@@ -309,6 +317,29 @@ bool HookLockedWait() {
     return locked;
 }
 
+// The wait a draw or dispatch makes at its end runs without the GpuMutex
+// (Recorder::SyncUnlockedIfOutermost); APS5_NO_UNLOCKED_PACKET_SYNC makes it a full Sync() under it.
+bool unlockedPacketSync() {
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoUnlockedPacketSync);
+}
+
+// Finishing the lease batches before a CPU read of indirect arguments
+// (Recorder::FinishUpToUnlockedIfOutermost) waits without the GpuMutex when the caller's
+// acquisition is the outermost one on this thread; the callers check the recorder again after it.
+// APS5_NO_UNLOCKED_SITE_SYNC keeps that wait under the GpuMutex.
+bool unlockedSiteSync() {
+    static const bool enabled = std::getenv("APS5_NO_UNLOCKED_SITE_SYNC") == nullptr;
+    return enabled;
+}
+
+// The targeted wait for a copied writer's or a completion label's batch before a resource is read
+// (CompletePendingCpuWrites) goes through SyncThrough's unlocked wait, while no pass or dispatch
+// run of the open batch is open. Its callers are in the middle of gathering a draw's resources,
+// which another thread can then change: a switch of its own, APS5_NO_UNLOCKED_RESOURCE_SYNC.
+bool unlockedResourceSync() {
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoUnlockedResourceSync);
+}
+
 // APS5_HOOK_FULL_SYNC=1: the flush hook's recorded-store wait is a full Sync() under the GpuMutex
 // (every batch in flight) as before, instead of SyncThrough's targeted, unlocked wait (H1).
 bool HookFullSync() {
@@ -355,6 +386,25 @@ struct HoldCounters {
     std::uint64_t hookUnlockedTornDown = 0;
     // Genuine nested hooks (depth >= 2 outside a completion action) that had to wait locked.
     std::uint64_t hookLockedWaits = 0;
+    // SyncUnlockedIfOutermost (APS5_NO_UNLOCKED_PACKET_SYNC): the end-of-packet waits made with the
+    // mutex released (GPU wait, relock wait, those that found the recorder torn down), the ones
+    // with nothing unsignaled left after the submit, and the ones that stayed locked by reason.
+    std::uint64_t packetUnlockedWaits = 0;
+    double packetUnlockedWaitMs = 0;
+    double packetRelockMs = 0;
+    std::uint64_t packetTornDown = 0;
+    std::uint64_t packetSignaled = 0;
+    std::uint64_t packetLockedOff = 0;
+    std::uint64_t packetLockedNested = 0;
+    std::uint64_t packetLockedOther = 0;
+    // FinishUpToUnlockedIfOutermost (APS5_NO_UNLOCKED_SITE_SYNC): as the end-of-packet counters.
+    std::uint64_t siteUnlockedWaits = 0;
+    double siteUnlockedWaitMs = 0;
+    double siteRelockMs = 0;
+    std::uint64_t siteTornDown = 0;
+    std::uint64_t siteSignaled = 0;
+    std::uint64_t siteLockedOff = 0;
+    std::uint64_t siteLockedNested = 0;
 };
 HoldCounters holdCounters;
 
@@ -742,6 +792,12 @@ bool ThreadSnapshotOverlaps(std::uint64_t address, std::size_t bytes) {
 
 struct ClearAccessesTag {};
 using ClearAccesses = HostThreadSlot<std::uint64_t, ClearAccessesTag>;
+struct HookActionsTag {};
+using HookActions = HostThreadSlot<std::uint64_t, HookActionsTag>;
+
+void noteHookAction() {
+    HookActions::Set(HookActions::Get() + 1);
+}
 
 bool ClearAccess(std::uint64_t address, std::size_t bytes) {
     return StorageTexture::PendingClearOnThread(address, bytes) && LiveUnitsClear(address, bytes) && !ThreadSnapshotOverlaps(address, bytes);
@@ -807,6 +863,10 @@ struct HookSyncOutcomes {
 struct HookSyncTotals {
     std::uint64_t count = 0;
     HookSyncOutcomes outcomes;
+    // Syncs whose target was the open batch (its work not submitted when the access came), and
+    // syncs that waited with the GpuMutex held (a nested acquisition, or APS5_HOOK_LOCKED_WAIT).
+    std::uint64_t openTargets = 0;
+    std::uint64_t lockedWaits = 0;
     std::uint64_t rangeBytes = 0;
     std::uint64_t accessBytes = 0;
     double waitedMs = 0;
@@ -856,6 +916,15 @@ struct HookSyncStats {
     double waitedMs = 0;
     std::array<std::uint64_t, SizeBuckets> rangeBuckets{};
     std::array<std::uint64_t, SizeBuckets> accessBuckets{};
+    // Split by what the access hit: a written V#'s note, or only a store reach. unrun counts the
+    // syncs whose bytes came out unchanged although the target had not run (not needed).
+    struct ByNote {
+        std::uint64_t count = 0, unrun = 0;
+        double waitedMs = 0;
+    };
+    ByNote exactNotes, reachNotes;
+    // Noted ranges by wait, to name the ranges the time goes to (begin, end of the noted range).
+    std::map<std::pair<std::uint64_t, std::uint64_t>, ByNote> byRange;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
 
@@ -943,12 +1012,23 @@ void ReportHookSyncs(HookSyncStats& stats) {
         std::snprintf(text, sizeof(text), " %s %llu", SizeBucketNames[i], static_cast<unsigned long long>(stats.accessBuckets[i]));
         report += text;
     }
-    report += "; top by wait (queue packet site frames: count/ms, unchanged open/unsignaled/signaled, changed, stores, avg range/access):";
+    std::snprintf(text, sizeof(text), "; by note: written V# %llu/%.0fms (%llu not needed), store reach only %llu/%.0fms (%llu not needed)", count(stats.exactNotes.count), stats.exactNotes.waitedMs, count(stats.exactNotes.unrun), count(stats.reachNotes.count), stats.reachNotes.waitedMs, count(stats.reachNotes.unrun));
+    report += text;
+    std::vector<std::pair<const std::pair<std::uint64_t, std::uint64_t>*, const HookSyncStats::ByNote*>> ranges;
+    ranges.reserve(stats.byRange.size());
+    for (const auto& [range, totals] : stats.byRange) ranges.emplace_back(&range, &totals);
+    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.second->waitedMs > b.second->waitedMs; });
+    report += "; noted ranges by wait (begin+size: count/ms, not needed):";
+    for (std::size_t i = 0; i < ranges.size() && i < 5; ++i) {
+        std::snprintf(text, sizeof(text), " 0x%llx+0x%llx: %llu/%.0fms u%llu", static_cast<unsigned long long>(ranges[i].first->first), static_cast<unsigned long long>(ranges[i].first->second - ranges[i].first->first), count(ranges[i].second->count), ranges[i].second->waitedMs, count(ranges[i].second->unrun));
+        report += text;
+    }
+    report += "; top by wait (queue packet site frames: count/ms, unchanged open/unsignaled/signaled, changed, stores, target open, waited locked, avg range/access):";
     for (std::size_t i = 0; i < hot.size() && i < 10; ++i) {
         const auto& key = *hot[i].first;
         const auto& totals = *hot[i].second;
         const auto& k = totals.outcomes;
-        std::snprintf(text, sizeof(text), " [0x%x %s %s +0x%llx/+0x%llx/+0x%llx/+0x%llx/+0x%llx/+0x%llx: %llu/%.0fms u%llu/%llu/%llu c%llu s%llu %.0fK/%.0fK]", key.queue, PacketName(key.opcode).c_str(), GuestMemory::ReadSiteName(key.site), key.frames[0], key.frames[1], key.frames[2], key.frames[3], key.frames[4], key.frames[5], count(totals.count), totals.waitedMs, count(k.unchangedOpen), count(k.unchangedPending), count(k.unchangedSignaled), count(k.changed), count(k.stores), totals.rangeBytes / 1024.0 / totals.count, totals.accessBytes / 1024.0 / totals.count);
+        std::snprintf(text, sizeof(text), " [0x%x %s %s +0x%llx/+0x%llx/+0x%llx/+0x%llx/+0x%llx/+0x%llx: %llu/%.0fms u%llu/%llu/%llu c%llu s%llu o%llu l%llu %.0fK/%.0fK]", key.queue, PacketName(key.opcode).c_str(), GuestMemory::ReadSiteName(key.site), key.frames[0], key.frames[1], key.frames[2], key.frames[3], key.frames[4], key.frames[5], count(totals.count), totals.waitedMs, count(k.unchangedOpen), count(k.unchangedPending), count(k.unchangedSignaled), count(k.changed), count(k.stores), count(totals.openTargets), count(totals.lockedWaits), totals.rangeBytes / 1024.0 / totals.count, totals.accessBytes / 1024.0 / totals.count);
         report += text;
     }
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", report.c_str());
@@ -975,6 +1055,8 @@ public:
             before.resize(bytes);
             std::memcpy(before.data(), reinterpret_cast<const void*>(address), bytes);
         }
+        // The hook's wait drops the mutex only from the outermost acquisition (SyncThrough).
+        locked = HookLockedWait() || GuestMemory::GpuMutex().DepthOnThisThread() != 1;
         start = std::chrono::steady_clock::now();
     }
     ~HookSyncScope() {
@@ -985,6 +1067,8 @@ public:
         auto& totals = stats.byKey[key];
         ++totals.count;
         totals.waitedMs += ms;
+        if (locked) ++totals.lockedWaits;
+        if (info.has_value() && info->open) ++totals.openTargets;
         totals.accessBytes += bytes;
         ++stats.count;
         stats.waitedMs += ms;
@@ -1010,6 +1094,12 @@ public:
         ++(totals.outcomes.*outcome);
         ++(stats.outcomes.*outcome);
         if (info.has_value()) {
+            const bool unrun = outcome == &HookSyncOutcomes::unchangedOpen || outcome == &HookSyncOutcomes::unchangedPending;
+            for (auto* note : {info->exactStore ? &stats.exactNotes : &stats.reachNotes, &stats.byRange[{info->rangeBegin, info->rangeEnd}]}) {
+                ++note->count;
+                note->waitedMs += ms;
+                if (unrun) ++note->unrun;
+            }
             (info->reachOnly ? stats.reachCount : stats.storeCount) += 1;
             (info->reachOnly ? stats.reachMs : stats.storeMs) += ms;
             if (info->reachOnly) {
@@ -1037,6 +1127,7 @@ private:
     HookSyncKey key{};
     std::vector<std::byte> before;
     std::chrono::steady_clock::time_point start;
+    bool locked = false;
 };
 
 // Attribution of the hook's recorded-store syncs (source 2: a pending image's write-back or a unit
@@ -1182,7 +1273,7 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
     // would reap nested in the reap in progress, landing later batches' write-backs before the
     // rest of this one's, and this queue's queued label follows every batch of its own in flight
     // anyway, so the write-back landing first is the order the hardware gives.
-    static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
+    if (Recorder::RecordQueuedLabelsOver(address, bytes)) noteHookAction();
     if (HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks() && ClearAccess(address, bytes) && !(GuestMemory::CurrentReadSite() == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress())) {
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return true;
@@ -1196,6 +1287,7 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
         }
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes)) {
             if (drawRecorder != nullptr && recorder != drawRecorder) return false;
+            noteHookAction();
             const auto recorderId = drawRecorder != nullptr ? recorder->Id() : 0;
             {
                 const HookSyncScope attribution(*recorder, address, bytes);
@@ -1224,13 +1316,15 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
     std::size_t images = 0, evicted = 0;
     const bool deferred = StorageTexture::DeferToMirror(address, bytes);
     const bool kept = !deferred && !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
-    if (deferred || kept || (images == 0 && !HookFlushCpuBlocks())) {
+    const bool flushing = !(deferred || kept || (images == 0 && !HookFlushCpuBlocks()));
+    if (!flushing) {
         stored = StorageTexture::WaitForFlushing(address, bytes);
         published = StorageTexture::PublishShadowsOnly(address, bytes, scope, "memory access", waited);
         if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);
     } else {
         stored = StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited);
     }
+    if (deferred || kept || flushing || stored || published) noteHookAction();
     const bool publishInProgress = site == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress();
     if (stored || published || publishInProgress || (completionDepth() == 0 && SnapshotOverlaps(address, bytes))) {
         // Stores into imported memory were only recorded; the CPU is about to read them. The wait
@@ -1242,6 +1336,7 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         if (auto* recorder = Recorder::Active(); recorder != nullptr) {
+            noteHookAction();
             const RecordedStoreSyncScope attribution(*recorder, address, bytes, classification, stored, HookSyncProfiled() ? RecordedStoreKey() : HookSyncKey{});
             Recorder::CountSync(2);
             if (HookFullSync() || completionDepth() != 0) recorder->Sync();
@@ -2261,6 +2356,34 @@ std::shared_ptr<const Recorder::WriteRanges> Recorder::PendingWriteSnapshot() {
     return pendingWrites.load(std::memory_order_acquire);
 }
 
+std::shared_ptr<const Recorder::WriteRanges> Recorder::PendingWriteCover() const {
+    if (published != nullptr) return published;
+    auto ranges = std::make_shared<WriteRanges>();
+    PendingWriteRanges(*ranges);
+    std::sort(ranges->begin(), ranges->end());
+    std::size_t out = 0;
+    for (const auto& [begin, end] : *ranges) {
+        if (out != 0 && begin <= (*ranges)[out - 1].second) (*ranges)[out - 1].second = std::max((*ranges)[out - 1].second, end);
+        else (*ranges)[out++] = {begin, end};
+    }
+    ranges->resize(out);
+    return ranges;
+}
+
+bool Recorder::DefaultFlushHook() {
+    const auto hook = GuestMemory::CurrentFlushHook();
+    return (hook == nullptr || hook == &FlushForAccess) && HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks();
+}
+
+std::span<const std::pair<std::uint64_t, std::uint64_t>> Recorder::ThreadQueuedLabelRanges() {
+    if (!QueuedLabelsOnThread::Get()) return {};
+    return QueuedLabelRanges();
+}
+
+std::uint64_t Recorder::ThreadHookActions() {
+    return HookActions::Get();
+}
+
 bool Recorder::SnapshotOverlaps(const WriteRanges* snapshot, std::uint64_t address, std::size_t bytes) {
     return AgcDriver::Graphics::SnapshotOverlaps(snapshot, address, bytes);
 }
@@ -2567,6 +2690,7 @@ void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const
     if (bytes.empty()) return;
     ensureOpen();
     flushDeferredDispatch();
+    if (address != 0) noteRecent(address, address + bytes.size());
     auto& run = open->run;
     const VkDeviceSize end = offset + bytes.size();
     storeCount.fetch_add(1, std::memory_order_relaxed);
@@ -2880,7 +3004,7 @@ void reportBarriers() {
         AgcDriver::ProfilePrint_nid_no_patch("; validate: would emit %llu (%s) + %llu batch ends, would skip %llu; emitted/skipped by class:%s", static_cast<unsigned long long>(emitted), kinds.c_str() + 1, static_cast<unsigned long long>(validateBatchEnds.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(skipped), classes.c_str());
     }
     AgcDriver::ProfilePrint_nid_no_patch("\n");
-    AgcDriver::ProfilePrint_nid_no_patch("[samples] occlusion dumps (cumulative): %llu queued (%llu inside an open pass), %llu recorded at once; %llu segments closed; %llu folds of queued dumps, %llu at capacity\n", static_cast<unsigned long long>(dumpsQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsQueuedInPass.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsAtOnce.load(std::memory_order_relaxed)), static_cast<unsigned long long>(segmentsClosed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpFolds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(capacityFolds.load(std::memory_order_relaxed)));
+    AgcDriver::ProfilePrint_nid_no_patch("[samples] occlusion dumps (cumulative): %llu queued (%llu inside an open pass), %llu recorded at once; %llu segments closed; %llu folds of queued dumps, %llu at capacity; %llu kept-pixel cells; %llu inexact draws\n", static_cast<unsigned long long>(dumpsQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsQueuedInPass.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsAtOnce.load(std::memory_order_relaxed)), static_cast<unsigned long long>(segmentsClosed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpFolds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(capacityFolds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(keptPixelCells.load(std::memory_order_relaxed)), static_cast<unsigned long long>(inexactDraws.load(std::memory_order_relaxed)));
 }
 
 }
@@ -3340,7 +3464,8 @@ std::uint64_t Recorder::SamplesTotal() {
     std::memcpy(&total, sampleCounter->Bytes().data(), sizeof(total));
     for (const auto& segment : pendingSamples) {
         std::uint64_t samples = 0;
-        Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, segment.handle, segment.slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults occlusion");
+        if (segment.handle == VK_NULL_HANDLE) std::memcpy(&samples, segment.cellHost, sizeof(samples));
+        else Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, segment.handle, segment.slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults occlusion");
         total += samples;
     }
     pendingSamples.clear();
@@ -3356,6 +3481,13 @@ void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
         return;
     }
     if (open->sampleActive) open->samplesDrawn = true;
+}
+
+bool Recorder::NoteUncountedDraw(VkCommandBuffer commands) {
+    if (open == nullptr || !countingSamples || commands != open->commands) return true;
+    if (!segmentMode()) return !open->sampleActive;
+    if (open->segmentActive) endSegment(*open);
+    return true;
 }
 
 void Recorder::NoteDrawTraceToken(std::uint64_t token) noexcept {
@@ -3514,7 +3646,13 @@ bool Recorder::QueuesSampleDumps() const {
 }
 
 Recorder::SampleDumpStatistics Recorder::SampleDumpCounts() {
-    return SampleDumpStatistics{dumpsQueued.load(std::memory_order_relaxed), dumpsQueuedInPass.load(std::memory_order_relaxed), dumpsAtOnce.load(std::memory_order_relaxed), segmentsClosed.load(std::memory_order_relaxed), dumpFolds.load(std::memory_order_relaxed), capacityFolds.load(std::memory_order_relaxed)};
+    return SampleDumpStatistics{dumpsQueued.load(std::memory_order_relaxed), dumpsQueuedInPass.load(std::memory_order_relaxed), dumpsAtOnce.load(std::memory_order_relaxed), segmentsClosed.load(std::memory_order_relaxed), dumpFolds.load(std::memory_order_relaxed), capacityFolds.load(std::memory_order_relaxed), keptPixelCells.load(std::memory_order_relaxed), inexactDraws.load(std::memory_order_relaxed)};
+}
+
+void Recorder::NoteInexactSampledDraw(const std::string& state) {
+    inexactDraws.fetch_add(1, std::memory_order_relaxed);
+    if (inexactDrawReported.exchange(true, std::memory_order_relaxed)) return;
+    std::fprintf(stderr, "[samples] inexact: %s\n", state.c_str());
 }
 
 bool Recorder::segmentSlotReady(const Batch& batch) const {
@@ -3545,6 +3683,48 @@ void Recorder::HoldSampledDraws() {
 
 void Recorder::ResumeSampledDraws() {
     sampledDrawsHeld = false;
+}
+
+KeptPixelCell Recorder::CellForCountedDraw(VkCommandBuffer commands) {
+    GuestMemory::AssertGpuLockHeld("Recorder::CellForCountedDraw");
+    Require(countingSamples && segmentMode(), "a draw that counts its samples in its pixel program needs occlusion segments, and this recorder counts samples with one query per batch");
+    Require(open != nullptr && commands == open->commands, "a draw that counts its samples in its pixel program is recorded outside the batch's primary command buffer");
+    if (open->segmentActive) endSegment(*open);
+    if (!open->keptCellLive) {
+        const auto stride = std::max<VkDeviceSize>(16, context.limits.minStorageBufferOffsetAlignment);
+        if (open->keptCells == nullptr || open->keptCellNext == KeptCellsPerBlock) {
+            const auto bytes = static_cast<std::size_t>(stride * KeptCellsPerBlock);
+            const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            constexpr auto deviceLocalHost = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            std::shared_ptr<Buffer> block;
+            if (keptCellMemory == 0) {
+                try {
+                    block = std::make_shared<Buffer>(context, bytes, usage, deviceLocalHost);
+                    keptCellMemory = 1;
+                } catch (const std::exception&) {
+                    keptCellMemory = 2;
+                }
+            } else if (keptCellMemory == 1) {
+                block = std::make_shared<Buffer>(context, bytes, usage, deviceLocalHost);
+            }
+            if (block == nullptr) block = std::make_shared<Buffer>(context, bytes, usage);
+            std::memset(block->Bytes().data(), 0, bytes);
+            open->kept.push_back(block);
+            open->keptCells = std::move(block);
+            open->keptCellNext = 0;
+        }
+        const auto offset = stride * open->keptCellNext++;
+        auto* host = open->keptCells->Bytes().data() + offset;
+        const std::uint32_t armed = 1;
+        std::memcpy(host + 8, &armed, sizeof(armed));
+        reserveSampleRestore(*open);
+        pendingSamples.push_back({open->keptCells, VK_NULL_HANDLE, 0, open->sampleBatch, open->keptCells->Handle(), offset, host});
+        open->keptCell = {open->keptCells->Handle(), offset};
+        open->keptCellLive = true;
+        keptPixelCells.fetch_add(1, std::memory_order_relaxed);
+    }
+    open->hostReadOwed = true;
+    return open->keptCell;
 }
 
 void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record) {
@@ -3607,8 +3787,18 @@ void Recorder::endSegment(Batch& batch) {
 void Recorder::copySegments(VkCommandBuffer commands, std::uint32_t count) {
     Require(count <= pendingSamples.size() && count <= SegmentFoldCapacity, "occlusion segments exceed the fold capacity");
     const auto copy = function(cmdCopyQueryPoolResults, "vkCmdCopyQueryPoolResults");
+    if (std::any_of(pendingSamples.begin(), pendingSamples.begin() + count, [](const SampleSegment& segment) { return segment.handle == VK_NULL_HANDLE; })) {
+        recordBarrier(commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        CountBarriers(CommandClass::Copy);
+    }
     for (std::uint32_t i = 0; i < count;) {
         const auto& first = pendingSamples[i];
+        if (first.handle == VK_NULL_HANDLE) {
+            const VkBufferCopy region{first.cellOffset, 16 + 8 * static_cast<VkDeviceSize>(i), 8};
+            context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, first.cellBuffer, sampleCounter->Handle(), 1, &region);
+            ++i;
+            continue;
+        }
         std::uint32_t run = 1;
         while (i + run < count && pendingSamples[i + run].handle == first.handle && pendingSamples[i + run].slot == first.slot + run) ++run;
         copy(commands, first.handle, first.slot, run, sampleCounter->Handle(), 16 + 8 * static_cast<VkDeviceSize>(i), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
@@ -3713,9 +3903,19 @@ void Recorder::foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t b
     do {
         const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(SampleFoldCapacity, pendingSamples.size() - done));
         if (done != 0) recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const auto round = pendingSamples.begin() + static_cast<std::ptrdiff_t>(done);
+        if (std::any_of(round, round + count, [](const SampleSegment& segment) { return segment.handle == VK_NULL_HANDLE; })) {
+            recordBarrier(commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            CountBarriers(CommandClass::Copy);
+        }
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto& segment = pendingSamples[done + i];
-            copy(commands, segment.handle, segment.slot, 1, sampleCounter->Handle(), 16 + 8 * i, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            if (segment.handle == VK_NULL_HANDLE) {
+                const VkBufferCopy region{segment.cellOffset, 16 + 8 * static_cast<VkDeviceSize>(i), 8};
+                context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, segment.cellBuffer, sampleCounter->Handle(), 1, &region);
+            } else {
+                copy(commands, segment.handle, segment.slot, 1, sampleCounter->Handle(), 16 + 8 * i, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            }
             if (segment.pool != nullptr) batch.kept.push_back(segment.pool);
         }
         done += count;
@@ -3756,6 +3956,7 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
     flushDeferredDispatch();
     if (segmentMode()) {
         ensureOpen();
+        open->keptCellLive = false;
         if (address != 0 && LabelRunsPerBatch() && pendingSamples.size() < SegmentFoldCapacity && open->queuedDumps < DumpFoldCapacity) {
             if (open->segmentActive) endSegment(*open);
             if (open->renderPass.open) dumpsQueuedInPass.fetch_add(1, std::memory_order_relaxed);
@@ -3765,6 +3966,7 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
             queued.dumpTarget = target;
             queued.dumpSegments = static_cast<std::uint32_t>(pendingSamples.size());
             queued.dumpBlocks = blocks;
+            noteRecent(address, queued.End());
             ++open->queuedDumps;
             dumpsQueued.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -4808,6 +5010,32 @@ void Recorder::OnWriteComplete(std::uint64_t address, std::size_t bytes, std::fu
     writeBackCompletions.fetch_add(1, std::memory_order_acq_rel);
 }
 
+void Recorder::noteRecent(std::uint64_t begin, std::uint64_t end, bool mirrorSpan) {
+    if (begin >= end) return;
+    std::lock_guard lock(recentMutex);
+    if (recentNotes.empty()) recentNotes.resize(RecentNoteRing);
+    recentNotes[recentNoteCount % RecentNoteRing] = {begin, end, mirrorSpan};
+    ++recentNoteCount;
+}
+
+std::uint64_t Recorder::RecentNoteCount() const {
+    std::lock_guard lock(recentMutex);
+    return recentNoteCount;
+}
+
+Recorder::RecentNotes Recorder::RecentNotesSince(std::uint64_t since, std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool mirrorSpans) const {
+    std::lock_guard lock(recentMutex);
+    if (since > recentNoteCount) return RecentNotes::Lost;
+    if (recentNoteCount - since > RecentNoteRing) return RecentNotes::Lost;
+    for (auto note = since; note < recentNoteCount; ++note) {
+        const auto& entry = recentNotes[note % RecentNoteRing];
+        if (entry.mirrorSpan && !mirrorSpans) continue;
+        const auto at = std::partition_point(spans.begin(), spans.end(), [&](const auto& span) { return span.second <= entry.begin; });
+        if (at != spans.end() && at->first < entry.end) return RecentNotes::Hit;
+    }
+    return RecentNotes::None;
+}
+
 bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel, int value, std::int64_t word) {
     CaptureTrace::Log("buffer-write batch=%llu address=%llx bytes=%zu label=%d", static_cast<unsigned long long>(submissions + 1), static_cast<unsigned long long>(address), bytes, ownLabel);
     if (bytes == 0) return false;
@@ -4816,6 +5044,7 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
     const auto end = address + bytes;
     open->writes.emplace_back(address, end);
     open->writeNotes.push_back(++writeNoteCount);
+    noteRecent(address, end, value == MirrorSpanValue);
     if (published != nullptr && !SnapshotCovers(published.get(), address, end)) published = nullptr;
     open->writeValues.push_back(static_cast<std::int16_t>(value));
     open->writeWords.push_back(word);
@@ -4847,6 +5076,7 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     // moves as well, so a poller re-consults the label table for a completion label.
     batch.writes.emplace_back(address, address + bytes);
     batch.writeNotes.push_back(++writeNoteCount);
+    noteRecent(address, address + bytes);
     if (published != nullptr && !SnapshotCovers(published.get(), address, address + bytes)) published = nullptr;
     batch.writeValues.push_back(-1);
     batch.writeWords.push_back(-1);
@@ -4900,6 +5130,10 @@ void Recorder::NotePendingWrites(std::span<const std::pair<std::uint64_t, std::u
 
 void Recorder::NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     notePendingRanges(ranges, ReachValue);
+}
+
+void Recorder::NotePendingMirrorSpans(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    notePendingRanges(ranges, MirrorSpanValue);
 }
 
 void Recorder::notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value) {
@@ -5003,6 +5237,29 @@ bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) co
     return std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return stores(*batch); });
 }
 
+Recorder::MirrorWrites Recorder::MirrorWritesIn(std::uint64_t address, std::size_t bytes) const {
+    if (bytes == 0) return MirrorWrites::None;
+    if (PendingLabelIn(address, bytes) || QueuedStoreOverlaps(address, bytes) || (QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes))) return MirrorWrites::Other;
+    if (published != nullptr && !SnapshotOverlaps(published.get(), address, bytes)) return MirrorWrites::None;
+    const auto end = address + bytes;
+    bool spans = false;
+    bool other = false;
+    const auto scan = [&](const Batch& batch) {
+        bool found = false;
+        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+            if (address >= batch.writes[index].second || batch.writes[index].first >= end) continue;
+            found = true;
+            if (batch.writeValues[index] != MirrorSpanValue) other = true;
+        }
+        return found;
+    };
+    const bool inOpen = open != nullptr && scan(*open);
+    for (const auto& batch : inFlight) spans = scan(*batch) || spans;
+    if (other) return MirrorWrites::Other;
+    if (inOpen) return MirrorWrites::OpenSpans;
+    return spans ? MirrorWrites::SubmittedSpans : MirrorWrites::None;
+}
+
 bool Recorder::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const {
     return bytes != 0 && open != nullptr && overlaps(*open, address, address + bytes);
 }
@@ -5080,15 +5337,58 @@ std::uint64_t Recorder::readTimeline() const {
     return reachedSerial;
 }
 
+namespace {
+
+struct BusyCheckCounters {
+    std::atomic<std::uint64_t> watcherChecks{0}, watcherRunning{0}, timelineChecks{0}, timelineRunning{0};
+    std::atomic<std::uint64_t> flushIdle{0}, flushHeld{0}, flushBusyDeadline{0};
+};
+
+BusyCheckCounters& BusyChecks() {
+    static BusyCheckCounters counters;
+    return counters;
+}
+
+}
+
+BusyCheckCounts ReadBusyCheckCounts() {
+    auto& counters = BusyChecks();
+    BusyCheckCounts counts;
+    counts.watcherChecks = counters.watcherChecks.load(std::memory_order_relaxed);
+    counts.watcherRunning = counters.watcherRunning.load(std::memory_order_relaxed);
+    counts.timelineChecks = counters.timelineChecks.load(std::memory_order_relaxed);
+    counts.timelineRunning = counters.timelineRunning.load(std::memory_order_relaxed);
+    counts.flushIdle = counters.flushIdle.load(std::memory_order_relaxed);
+    counts.flushHeld = counters.flushHeld.load(std::memory_order_relaxed);
+    counts.flushBusyDeadline = counters.flushBusyDeadline.load(std::memory_order_relaxed);
+    return counts;
+}
+
+void NoteLabelFlushCheck(LabelFlushCheck outcome) {
+    auto& counters = BusyChecks();
+    auto& counter = outcome == LabelFlushCheck::SubmittedIdle ? counters.flushIdle : outcome == LabelFlushCheck::HeldBusy ? counters.flushHeld : counters.flushBusyDeadline;
+    counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The progress watcher publishes the newest serial it has seen after each batch completes; answering from
+// it avoids a timeline read per check but lags the GPU by the watcher's wake-up. APS5_NO_WATCHER_BUSY_CHECK
+// (runtime switch) answers from a timeline read as before, so APS5_AB can compare the two inside one run.
 bool Recorder::SubmittedWorkRunning() const {
     if (inFlight.empty()) return false;
     const auto newest = inFlight.back()->serial;
-    if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial) {
+    auto& counters = BusyChecks();
+    if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial && !RuntimeSwitches::Set(RuntimeSwitch::NoWatcherBusyCheck)) {
         reachedSerial = std::max(reachedSerial, progressWatcher->reached.load(std::memory_order_acquire));
         if (reachedSerial != 0) faultBatchProgress.NoteReached(reachedSerial);
-        return newest > reachedSerial;
+        const bool running = newest > reachedSerial;
+        counters.watcherChecks.fetch_add(1, std::memory_order_relaxed);
+        if (running) counters.watcherRunning.fetch_add(1, std::memory_order_relaxed);
+        return running;
     }
-    return !gpuDone(*inFlight.back());
+    const bool running = !gpuDone(*inFlight.back());
+    counters.timelineChecks.fetch_add(1, std::memory_order_relaxed);
+    if (running) counters.timelineRunning.fetch_add(1, std::memory_order_relaxed);
+    return running;
 }
 
 bool Recorder::gpuDone(const Batch& batch) const {
@@ -5338,11 +5638,19 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
     // The same choice SyncThrough makes: the open batch forces a full Sync, otherwise the newest
     // overlapping in-flight batch is the target. Of that batch's ranges the first overlapping one
     // is reported (a dispatch notes each written V# once, so it is the range the access hit).
+    // The first overlapping range is reported; exact says whether any overlapping note there is a
+    // written V# rather than a store reach.
+    bool exact = false;
     const auto firstOverlap = [&](const Batch& batch) -> const std::pair<std::uint64_t, std::uint64_t>* {
-        for (const auto& range : batch.writes) {
-            if (address < range.second && range.first < end) return &range;
+        const std::pair<std::uint64_t, std::uint64_t>* first = nullptr;
+        exact = false;
+        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+            const auto& range = batch.writes[index];
+            if (address >= range.second || range.first >= end) continue;
+            if (first == nullptr) first = &range;
+            if (batch.writeValues[index] != ReachValue) exact = true;
         }
-        return nullptr;
+        return first;
     };
     const auto hasStore = [&](const Batch& batch) {
         for (std::size_t i = 0; i < batch.writes.size(); ++i) {
@@ -5372,7 +5680,7 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
     const bool syncAll = !SyncThroughEnabled();
     const auto allBatches = inFlight.size() + (open != nullptr ? 1 : 0);
     if (open != nullptr) {
-        if (const auto* range = firstOverlap(*open)) return classify(*open, inFlight.rbegin(), PendingWriteInfo{submissions + 1, true, false, range->first, range->second, inFlight.size() + 1});
+        if (const auto* range = firstOverlap(*open)) return classify(*open, inFlight.rbegin(), PendingWriteInfo{submissions + 1, true, false, range->first, range->second, inFlight.size() + 1, exact});
     }
     std::size_t finished = inFlight.size();
     for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it, --finished) {
@@ -5380,8 +5688,8 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
         if (range == nullptr) continue;
         // In flight means submitted, so the fence is live; signaled = the GPU already ran it.
         const bool signaled = gpuDone(**it);
-        if (syncAll) return classify(**it, std::next(it), PendingWriteInfo{submissions + (open != nullptr ? 1 : 0), open != nullptr, signaled, range->first, range->second, allBatches});
-        return classify(**it, std::next(it), PendingWriteInfo{(*it)->serial, false, signaled, range->first, range->second, finished});
+        if (syncAll) return classify(**it, std::next(it), PendingWriteInfo{submissions + (open != nullptr ? 1 : 0), open != nullptr, signaled, range->first, range->second, allBatches, exact});
+        return classify(**it, std::next(it), PendingWriteInfo{(*it)->serial, false, signaled, range->first, range->second, finished, exact});
     }
     return std::nullopt;
 }
@@ -5407,6 +5715,7 @@ bool Recorder::HasCompletions() const {
 void Recorder::noteLabelOn(Batch& batch, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool behindCompletion) {
     // One entry per dword; a label overlapping older entries (a 4-byte store inside an 8-byte one or
     // the reverse) replaces exactly the dwords it stores, so a lookup composes what memory will hold.
+    noteRecent(address, address + bytes.size());
     std::lock_guard tableLock(labelTableMutex);
     for (std::size_t offset = 0; offset + 4 <= bytes.size(); offset += 4) {
         std::uint32_t value = 0;
@@ -5958,6 +6267,187 @@ void Recorder::Sync() {
     if (failure) std::rethrow_exception(failure);
 }
 
+bool Recorder::SyncUnlockedIfOutermost() {
+    auto& h = holdCounters;
+    const bool profile = DrawProfiled();
+    if (!unlockedPacketSync()) {
+        if (profile) ++h.packetLockedOff;
+        Sync();
+        return true;
+    }
+    if (HookLockedWait() || completionDepth() != 0 || GuestMemory::GpuMutex().DepthOnThisThread() != 1) {
+        if (profile) ++h.packetLockedNested;
+        Sync();
+        return true;
+    }
+    if (timeline == VK_NULL_HANDLE || validationFailure != nullptr) {
+        if (profile) ++h.packetLockedOther;
+        Sync();
+        return true;
+    }
+    const auto source = std::exchange(announcedSource, 4);
+    const void* site = std::exchange(announcedSite, nullptr);
+    Submit();
+    if (inFlight.empty()) return true;
+    const auto targetSerial = inFlight.back()->serial;
+    if (!unsignaled(targetSerial)) {
+        // Fences of one queue signal in order: every batch is done, so the completions run at once.
+        if (profile) ++h.packetSignaled;
+        announcedSource = source;
+        announcedSite = site != nullptr ? site : __builtin_return_address(0);
+        Sync();
+        return true;
+    }
+    // As syncThroughUnlocked: everything the wait needs is copied out, since the recorder may be torn
+    // down while the mutex is free (the teardown runs under the GpuMutex and completes every batch).
+    const auto myId = id;
+    const auto device = context.device;
+    const auto semaphore = timeline;
+    const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
+    const auto counterValue = function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR");
+    auto& progress = faultBatchProgress;
+    const RestoreSyncSite restoreSite{BeginSyncSite(source, site != nullptr ? site : __builtin_return_address(0))};
+    const auto start = std::chrono::steady_clock::now();
+    auto waited = start;
+    auto& mutex = GuestMemory::GpuMutex();
+    VkResult result = VK_SUCCESS;
+    {
+        const UnlockedWaiter waiter{myId};
+        mutex.unlock();
+        result = WaitTimeline(device, semaphore, waitSemaphores, counterValue, progress, targetSerial);
+        waited = std::chrono::steady_clock::now();
+    }
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+    mutex.lock();
+    const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
+    TraceGpuWait("Recorder.unlockedWait", source, start, waited);
+    if (profile) {
+        syncWaitedMs[source] += ms;
+        CountThreadSync(source, ms);
+        CountSiteWait(ms);
+        ++h.packetUnlockedWaits;
+        h.packetUnlockedWaitMs += ms;
+        h.packetRelockMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited).count();
+    }
+    if (!RecorderAlive(myId)) {
+        ++h.packetTornDown;
+        Check(result, "vkWaitSemaphoresKHR recorder");
+        return false;
+    }
+    Check(result, "vkWaitSemaphoresKHR recorder");
+    if (validationFailure != nullptr) DrainValidationFailure();
+    // The completions in order, every batch up to the target (all that was in flight at the wait);
+    // their fences are signaled. Batches another thread recorded and submitted meanwhile are left in
+    // flight: they were not part of this packet's work.
+    std::exception_ptr failure;
+    bool draining = validationFailure != nullptr;
+    while (!inFlight.empty() && (draining || inFlight.front()->serial <= targetSerial)) {
+        auto batch = std::move(inFlight.front());
+        inFlight.pop_front();
+        try {
+            finish(std::move(batch), true, source, false, !draining);
+        } catch (...) {
+            if (validationFailure == nullptr) throw;
+            if (!failure) failure = std::current_exception();
+            draining = true;
+        }
+    }
+    if (!failure) failure = validationFailure;
+    if (failure) {
+        if (validationFailure == nullptr) validationFailure = failure;
+        DrainValidationFailure();
+    }
+    return true;
+}
+
+bool Recorder::UnlockedSiteSync() {
+    return unlockedSiteSync();
+}
+
+bool Recorder::UnlockedResourceSync() {
+    return unlockedResourceSync();
+}
+
+bool Recorder::FinishUpToUnlockedIfOutermost(std::uint64_t serial) {
+    auto& h = holdCounters;
+    const bool profile = DrawProfiled();
+    if (!unlockedSiteSync() || HookLockedWait() || completionDepth() != 0 || GuestMemory::GpuMutex().DepthOnThisThread() != 1 || timeline == VK_NULL_HANDLE || validationFailure != nullptr) {
+        if (profile) ++(unlockedSiteSync() ? h.siteLockedNested : h.siteLockedOff);
+        FinishUpTo(serial);
+        return true;
+    }
+    if (open != nullptr && serial >= OpenSerial()) Submit();
+    if (inFlight.empty() || inFlight.front()->serial > serial) return true;
+    const auto targetSerial = std::min(serial, inFlight.back()->serial);
+    if (!unsignaled(targetSerial)) {
+        // Every batch up to the target is done: the completions run at once.
+        if (profile) ++h.siteSignaled;
+        FinishUpTo(targetSerial);
+        return true;
+    }
+    // As SyncUnlockedIfOutermost: everything the wait needs is copied out, since the recorder may be
+    // torn down while the mutex is free.
+    const void* site = std::exchange(announcedSite, nullptr);
+    announcedSource = 4;
+    const auto myId = id;
+    const auto device = context.device;
+    const auto semaphore = timeline;
+    const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
+    const auto counterValue = function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR");
+    auto& progress = faultBatchProgress;
+    const RestoreSyncSite restoreSite{BeginSyncSite(0, site != nullptr ? site : __builtin_return_address(0))};
+    const auto start = std::chrono::steady_clock::now();
+    auto waited = start;
+    auto& mutex = GuestMemory::GpuMutex();
+    VkResult result = VK_SUCCESS;
+    {
+        const UnlockedWaiter waiter{myId};
+        mutex.unlock();
+        result = WaitTimeline(device, semaphore, waitSemaphores, counterValue, progress, targetSerial);
+        waited = std::chrono::steady_clock::now();
+    }
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+    mutex.lock();
+    const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
+    TraceGpuWait("Recorder.unlockedWait", 0, start, waited);
+    if (profile) {
+        syncWaitedMs[0] += ms;
+        CountThreadSync(0, ms);
+        CountSiteWait(ms);
+        ++h.siteUnlockedWaits;
+        h.siteUnlockedWaitMs += ms;
+        h.siteRelockMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited).count();
+    }
+    if (!RecorderAlive(myId)) {
+        ++h.siteTornDown;
+        Check(result, "vkWaitSemaphoresKHR recorder");
+        return false;
+    }
+    Check(result, "vkWaitSemaphoresKHR recorder");
+    if (validationFailure != nullptr) DrainValidationFailure();
+    // The batches up to the target, finished from the front (another thread may have finished some
+    // meanwhile); their fences are signaled. Later batches stay in flight.
+    std::exception_ptr failure;
+    bool draining = validationFailure != nullptr;
+    while (!inFlight.empty() && (draining || inFlight.front()->serial <= targetSerial)) {
+        auto batch = std::move(inFlight.front());
+        inFlight.pop_front();
+        try {
+            finish(std::move(batch), true, 0, false, !draining);
+        } catch (...) {
+            if (validationFailure == nullptr) throw;
+            if (!failure) failure = std::current_exception();
+            draining = true;
+        }
+    }
+    if (!failure) failure = validationFailure;
+    if (failure) {
+        if (validationFailure == nullptr) validationFailure = failure;
+        DrainValidationFailure();
+    }
+    return true;
+}
+
 void Recorder::FlushDeferredReleases() {
     holdKept.clear();
     ReleaseDeferredKeeps();
@@ -6179,7 +6669,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
             break;
         }
     }
-    const bool measureWait = profile || trace || counted || batchTrace != nullptr;
+    const bool measureWait = profile || trace || counted || batchTrace != nullptr || PerformanceTrace::Recording();
     const auto start = measureWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto waited = start;
     auto& mutex = GuestMemory::GpuMutex();
@@ -6201,6 +6691,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         batchTrace->AddBatchDetail("Recorder.Batch.relock", nullptr, relockStart, std::chrono::steady_clock::now(), traceId);
     }
     const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
+    TraceGpuWait("Recorder.hookWait", source, start, waited);
     if (profile) {
         // The GPU wait is charged like a locked wait, so the per-source, per-thread and per-site
         // totals of the [recorder] line keep their meaning; the unlocked count says how many were
@@ -6228,8 +6719,11 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         if (std::chrono::steady_clock::now() - stats.lastReport > std::chrono::seconds(10)) ReportSyncWaits(stats);
     }
     if (trace) {
+        static std::atomic<std::int64_t> window{-1};
         static std::atomic<int> lines{0};
-        if (lines.fetch_add(1) < 600) {
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10;
+        if (auto current = window.load(std::memory_order_relaxed); current < now && window.compare_exchange_strong(current, now, std::memory_order_relaxed)) lines.store(0, std::memory_order_relaxed);
+        if (lines.fetch_add(1, std::memory_order_relaxed) < 60) {
             const auto packet = GuestMemory::CurrentPacket();
             std::fprintf(stderr, "[capsync] sync q0x%x %s %s 0x%llx+0x%llx: target %llu (newest %llu), %zu batches up to it (%zu unsignaled at the start), target noted %zu ranges, hit 0x%llx+0x%llx, GPU wait %.1f ms\n", packet.queue, PacketName(packet.opcode).c_str(), GuestMemory::ReadSiteName(readSite), static_cast<unsigned long long>(address), static_cast<unsigned long long>(end - address), static_cast<unsigned long long>(targetSerial), static_cast<unsigned long long>(newestSerial), batchesToTarget, unsignaledAtStart, targetRanges, static_cast<unsigned long long>(hit.first), static_cast<unsigned long long>(hit.second - hit.first), ms);
         }
@@ -6395,6 +6889,9 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                     lastReport = now;
                     const auto& h = holdCounters;
                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] %llu syncs waited %.1f s for the GPU in total (sources, count/wait: idle %llu/%.1fs, pending write %llu/%.1fs, recorded store %llu/%.1fs, address-based %llu/%.1fs, other %llu/%.1fs); hook %llu calls, %llu locked; %llu targeted syncs left %llu batches in flight; snapshot %llu rebuilds %.0f ms, %llu notes covered; %llu unlocked timeline waits %.1f s; %llu submissions, %zu label entries, %llu completion labels pending; fence waits by thread (count/wait):%s; top sync sites (source@caller syncs/batches/wait):%s; under holds (cumulative): %llu completions ran %.0f ms (kept objects released %.0f ms), pending-write syncs from completions: %llu skipped, %llu waited %.0f ms; %llu reaps (%llu with work) retired %llu batches in %.0f ms; hook waits unlocked %llu / %.0f ms GPU (pending write %llu / %.0f ms, recorded store %llu / %.0f ms) + %.0f ms relock (%llu found the recorder torn down), locked %llu; deferred releases: on the release thread %llu batches (%llu objects) in %.0f ms, inline %llu batches (%llu objects) in %.0f ms (%llu batches over the queue bound of %zu), queue max %llu batches, %llu pending\n",static_cast<unsigned long long>(waits), waitedMs / 1000, static_cast<unsigned long long>(syncCounts[0]), syncWaitedMs[0] / 1000, static_cast<unsigned long long>(syncCounts[1]), syncWaitedMs[1] / 1000, static_cast<unsigned long long>(syncCounts[2]), syncWaitedMs[2] / 1000, static_cast<unsigned long long>(syncCounts[3]), syncWaitedMs[3] / 1000, static_cast<unsigned long long>(syncCounts[4]), syncWaitedMs[4] / 1000, static_cast<unsigned long long>(hookCalls.load()), static_cast<unsigned long long>(hookLocks.load()), static_cast<unsigned long long>(targetedSyncs.load()), static_cast<unsigned long long>(batchesLeftInFlight.load()), static_cast<unsigned long long>(snapshotRebuilds), snapshotRebuildMs, static_cast<unsigned long long>(snapshotCovered), static_cast<unsigned long long>(unlockedWaits.load()), unlockedWaitedUs.load() / 1e6, static_cast<unsigned long long>(recorder.submissions), recorder.PendingLabels(), static_cast<unsigned long long>(completionLabels.load()), ThreadSyncReport().c_str(), SyncSiteReport().c_str(), static_cast<unsigned long long>(h.completions), h.completionMs, h.keptReleaseMs, static_cast<unsigned long long>(h.completionSyncsSkipped), static_cast<unsigned long long>(h.completionSyncsWaited), h.completionSyncWaitMs, static_cast<unsigned long long>(h.reaps), static_cast<unsigned long long>(h.reapsWithWork), static_cast<unsigned long long>(h.reapBatches), h.reapMs, static_cast<unsigned long long>(h.hookUnlockedWaits), h.hookUnlockedWaitMs, static_cast<unsigned long long>(h.hookUnlockedWaitsBySource[1]), h.hookUnlockedWaitMsBySource[1], static_cast<unsigned long long>(h.hookUnlockedWaitsBySource[2]), h.hookUnlockedWaitMsBySource[2], h.hookRelockMs, static_cast<unsigned long long>(h.hookUnlockedTornDown), static_cast<unsigned long long>(h.hookLockedWaits), static_cast<unsigned long long>(threadReleases.load()), static_cast<unsigned long long>(threadObjects.load()), threadReleaseUs.load() / 1000.0, static_cast<unsigned long long>(inlineReleases.load()), static_cast<unsigned long long>(inlineObjects.load()), inlineReleaseUs.load() / 1000.0, static_cast<unsigned long long>(inlineOverBound.load()), ReleaseQueueBound(), static_cast<unsigned long long>(releaseQueueMax.load()), static_cast<unsigned long long>(deferredPending.load()));
+                    if (unlockedPacketSync() || h.packetUnlockedWaits != 0 || h.packetLockedOff + h.packetLockedNested + h.packetLockedOther != 0) AgcDriver::ProfilePrint_nid_no_patch("[unlocked-sync] end-of-packet syncs (cumulative): %llu waited for the GPU without the mutex %.0f ms + %.0f ms relock (%llu found the recorder torn down), %llu found every batch signaled after the submit; locked: %llu with the switch off, %llu nested or in a completion, %llu other (no timeline, validation failure)\n", static_cast<unsigned long long>(h.packetUnlockedWaits), h.packetUnlockedWaitMs, h.packetRelockMs, static_cast<unsigned long long>(h.packetTornDown), static_cast<unsigned long long>(h.packetSignaled), static_cast<unsigned long long>(h.packetLockedOff), static_cast<unsigned long long>(h.packetLockedNested), static_cast<unsigned long long>(h.packetLockedOther));
+                    if (unlockedSiteSync() || h.siteUnlockedWaits != 0) AgcDriver::ProfilePrint_nid_no_patch("[unlocked-sync] lease finishes before a CPU read (cumulative): %llu waited for the GPU without the mutex %.0f ms + %.0f ms relock (%llu found the recorder torn down), %llu found every batch signaled; locked: %llu with the switch off, %llu nested or in a completion\n", static_cast<unsigned long long>(h.siteUnlockedWaits), h.siteUnlockedWaitMs, h.siteRelockMs, static_cast<unsigned long long>(h.siteTornDown), static_cast<unsigned long long>(h.siteSignaled), static_cast<unsigned long long>(h.siteLockedOff), static_cast<unsigned long long>(h.siteLockedNested));
+                    StorageTexture::ReportFlushSyncs();
                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] completion label stores: %llu run, %llu skipped (no CPU write-back overlapped them); %llu counted pending at a write-back; %llu write-backs over a tracked label; %llu write-back completions pending\n", static_cast<unsigned long long>(completionStoresRun.load()), static_cast<unsigned long long>(completionStoresSkipped.load()), static_cast<unsigned long long>(completionLabelsCountedLate.load()), static_cast<unsigned long long>(writeBacksOverLabels.load()), static_cast<unsigned long long>(writeBackCompletions.load()));
                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] submits %llu, vkQueueSubmit mean %.1f us, max %.1f us; command buffers freed at batch release %llu, fences kept for reuse %llu\n", static_cast<unsigned long long>(submitCount), submitCount != 0 ? submitUs / static_cast<double>(submitCount) : 0.0, submitMaxUs, static_cast<unsigned long long>(commandBuffersFreed.load()), static_cast<unsigned long long>(fencesKept.load()));
                     const auto reads = Recorder::ReadCounts();
@@ -6402,6 +6899,11 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 }
             }
         } report{profile, source, waitStart, *this, signaledAtStart};
+        struct TraceWait {
+            int source;
+            std::chrono::steady_clock::time_point start;
+            ~TraceWait() { TraceGpuWait("Recorder.lockedWait", source, start, std::chrono::steady_clock::now()); }
+        } traceWait{source, waitStart};
         const auto waitTimeline = [&] {
             VkResult reached = VK_SUCCESS;
             if (batch->serial > reachedSerial && batch->serial > readTimeline()) reached = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR"), faultBatchProgress, batch->serial);

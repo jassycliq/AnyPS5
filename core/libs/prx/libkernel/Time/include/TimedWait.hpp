@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include "prx/libkernel/Pthread/include/WaitNotes.hpp"
 #include <optional>
 
 #ifdef __APPLE__
@@ -133,6 +134,8 @@ public:
 
     void NotifyOne();
     void NotifyAll();
+
+    WaitNotes::LastSignal lastSignal;
 
     template <class TLock>
     void Wait(TLock& lock) {

@@ -22,6 +22,7 @@
 #endif
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -30,7 +31,9 @@
 #include "prx/libc/include/RemoveTree.hpp"
 #include <spirv-tools/libspirv.hpp>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -39,6 +42,7 @@
 #include <set>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -97,15 +101,15 @@ namespace ShaderRecompiler::ShaderDiskCache {
 static_assert(sizeof(CompiledShaderArtifact) == 312, "CompiledShaderArtifact changed: update the artifact encoder");
 static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 632, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 648, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
-static_assert(sizeof(DescriptorBinding) == 1128, "DescriptorBinding changed: update the binding encoder");
+static_assert(sizeof(DescriptorBinding) == 1152, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
 static_assert(sizeof(CompiledShaderInfo) == 352, "CompiledShaderInfo changed: update the info encoder");
 static_assert(sizeof(ShaderInfo) == 232, "ShaderInfo changed: update the info encoder");
-static_assert(sizeof(BufferResource) == 64, "BufferResource changed: update the info encoder");
+static_assert(sizeof(BufferResource) == 536, "BufferResource changed: update the info encoder");
 static_assert(sizeof(ImageResource) == 248, "ImageResource changed: update the info encoder");
 static_assert(sizeof(SamplerResource) == 24, "SamplerResource changed: update the info encoder");
 static_assert(sizeof(SampledResourcePair) == 16, "SampledResourcePair changed: update the info encoder");
@@ -117,7 +121,7 @@ static_assert(sizeof(BindingAllocationResult) == 184, "BindingAllocationResult c
 static_assert(sizeof(CompiledBindingLayout) == 88, "CompiledBindingLayout changed: update the allocation encoder");
 static_assert(sizeof(BindingLayout) == 16, "BindingLayout changed: update BuildKey");
 static_assert(sizeof(IrResourcePlan) == 792, "IrResourcePlan changed: update EncodePlan and DecodePlan");
-static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
+static_assert(sizeof(IrValue) == 136, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
 static_assert(sizeof(MemoryInfo) == 84, "MemoryInfo changed: update the plan encoder");
 static_assert(sizeof(DescriptorSource) == 248, "DescriptorSource changed: update the plan encoder");
@@ -151,7 +155,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 16, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 17, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
@@ -541,6 +545,52 @@ void decodeOverwrite(Reader& in, ImageOverwrite& proof) {
     }
 }
 
+void encodeStoreForm(Writer& out, const BufferStoreForm& form) {
+    for (const auto coefficient : form.group) out.Value(coefficient);
+    out.Value(form.uniform);
+    out.Value(form.minLane);
+    out.Value(form.endLane);
+}
+
+void decodeStoreForm(Reader& in, BufferStoreForm& form) {
+    for (auto& coefficient : form.group) in.Value(coefficient);
+    in.Value(form.uniform);
+    in.Value(form.minLane);
+    in.Value(form.endLane);
+}
+
+void encodeStoreBound(Writer& out, const BufferStoreBound& proof) {
+    out.Value(proof.proved);
+    out.Value(proof.termCount);
+    for (const auto& term : proof.terms) {
+        encodeStoreForm(out, term.index);
+        encodeStoreForm(out, term.byte);
+    }
+    for (const auto& range : proof.ranges) {
+        out.Value(range.groupAxis);
+        out.Value(range.scale);
+        out.Value(range.minLane);
+        out.Value(range.maxLane);
+        out.Value(range.bits);
+    }
+}
+
+void decodeStoreBound(Reader& in, BufferStoreBound& proof) {
+    in.Value(proof.proved);
+    in.Value(proof.termCount);
+    for (auto& term : proof.terms) {
+        decodeStoreForm(in, term.index);
+        decodeStoreForm(in, term.byte);
+    }
+    for (auto& range : proof.ranges) {
+        in.Value(range.groupAxis);
+        in.Value(range.scale);
+        in.Value(range.minLane);
+        in.Value(range.maxLane);
+        in.Value(range.bits);
+    }
+}
+
 void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Value(binding.kind);
     writer.Value(binding.role);
@@ -574,6 +624,7 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Values(std::span<const std::uint32_t>(binding.bufferReadExtent));
     writer.List(binding.imageOverwrites, [](Writer& out, const ImageOverwrite& proof) { encodeOverwrite(out, proof); });
     writer.Values(std::span<const std::uint32_t>(binding.imageMips));
+    writer.List(binding.bufferStoreBounds, [](Writer& out, const BufferStoreBound& proof) { encodeStoreBound(out, proof); });
 }
 
 void decodeBinding(Reader& reader, DescriptorBinding& binding) {
@@ -610,6 +661,7 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Values(binding.bufferReadExtent);
     reader.List(binding.imageOverwrites, 133, [](Reader& in, ImageOverwrite& proof) { decodeOverwrite(in, proof); });
     reader.Values(binding.imageMips);
+    reader.List(binding.bufferStoreBounds, 437, [](Reader& in, BufferStoreBound& proof) { decodeStoreBound(in, proof); });
 }
 
 void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
@@ -671,6 +723,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
         writer.Value(result.meshBarycentrics->emulation.active);
         writer.Value(result.meshBarycentrics->emulation.smooth);
         writer.Value(result.meshBarycentrics->emulation.linear);
+        writer.Value(result.meshBarycentrics->emulation.smoothOffset);
         writer.List(result.meshBarycentrics->parameters, [](Writer& out, const FragmentParameter& parameter) {
             out.Value(parameter.location);
             out.Value(parameter.sourceLocation);
@@ -685,9 +738,13 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.bindlessHeap);
 }
 
+void decodeArtifactModule(Reader& reader, std::uint32_t& runtimeAbiVersion, SharedSpirv& spirv) {
+    reader.Value(runtimeAbiVersion);
+    spirv = reader.Spirv();
+}
+
 void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
-    reader.Value(result.runtimeAbiVersion);
-    result.spirv = reader.Spirv();
+    decodeArtifactModule(reader, result.runtimeAbiVersion, result.spirv);
     reader.Value(result.bdaAbiVersion);
     reader.Value(result.windowLaneGuards);
     reader.Value(result.descriptorFaults);
@@ -747,6 +804,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
         reader.Value(layout.emulation.active);
         reader.Value(layout.emulation.smooth);
         reader.Value(layout.emulation.linear);
+        reader.Value(layout.emulation.smoothOffset);
         reader.List(layout.parameters, 9, [](Reader& in, FragmentParameter& parameter) {
             in.Value(parameter.location);
             in.Value(parameter.sourceLocation);
@@ -932,6 +990,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
             nested.Value(proof.slot);
             nested.Value(proof.mask);
         });
+        encodeStoreBound(out, buffer.storeBound);
     });
     writer.List(info.images, [](Writer& out, const ImageResource& image) {
         out.Value(image.source);
@@ -1043,7 +1102,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
 void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.scratchDwords);
     reader.Value(info.sharedMemoryBytes);
-    reader.List(info.buffers, 41, [](Reader& in, BufferResource& buffer) {
+    reader.List(info.buffers, 478, [](Reader& in, BufferResource& buffer) {
         in.Value(buffer.source);
         in.Value(buffer.firstUsePc);
         in.Value(buffer.maxByteExtent);
@@ -1063,6 +1122,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
             nested.Value(proof.slot);
             nested.Value(proof.mask);
         });
+        decodeStoreBound(in, buffer.storeBound);
     });
     reader.List(info.images, 236, [](Reader& in, ImageResource& image) {
         in.Value(image.source);
@@ -1778,8 +1838,10 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_DUMP_IR",
     "APS5_DUMP_SPIRV",
     "APS5_KEEP_SPECIALIZED_MIB",
+    "APS5_NO_BINDLESS_FACTS",
     "APS5_NO_CODE_HASH_KEY",
     "APS5_NO_FAILURE_MEMO",
+    "APS5_NO_MASKED_RESULT_MEMO",
     "APS5_NO_PERF_FRONTEND_PAIR",
     "APS5_NO_PERF_DISK_PLANS",
     "APS5_NO_PERF_DOM_INTERSECTION",
@@ -1793,7 +1855,10 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_RESOURCE_PLAN_MB",
     "APS5_RESULT_MEMO_MB",
     "APS5_TRACE_SPECIALIZATION_VARIANTS",
+    "APS5_VERIFY_BINDLESS_FACTS",
+    "APS5_VERIFY_MASKED_RESULT_MEMO",
     "APS5_VERIFY_TABLE_RESOLUTION_REUSE",
+    "APS5_VERIFY_SHADER_CACHE_HITS",
 };
 
 const std::vector<std::byte>& switchKey() {
@@ -1853,6 +1918,29 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
 
 std::atomic<unsigned> runningWriters{0};
 
+std::vector<std::byte> encodePlanEntry(std::span<const std::byte> key, const IrResourcePlan& plan, std::optional<std::uint64_t> shaderHash) {
+    std::vector<std::byte> payload;
+    if (!EncodePlan(plan, payload)) return {};
+    if (shaderHash.has_value()) {
+        constexpr std::size_t AddressOffset = sizeof(std::uint32_t);
+        if (payload.size() < AddressOffset + sizeof(std::uint64_t)) return {};
+        std::memcpy(payload.data() + AddressOffset, &*shaderHash, sizeof(std::uint64_t));
+    }
+    return wrapEntry(key, payload);
+}
+
+std::string CompileTimeText(const Counters& totals) {
+    static constexpr std::array<const char*, 8> names{"compute", "vertex", "hull", "domain", "geometry", "pixel", "local", "mesh"};
+    std::string text;
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        if (totals.compiles[index] == 0u) continue;
+        char part[96];
+        std::snprintf(part, sizeof(part), "%s%s %llu in %.1f s", text.empty() ? "" : ", ", names[index], static_cast<unsigned long long>(totals.compiles[index]), static_cast<double>(totals.compileNanoseconds[index]) / 1e9);
+        text += part;
+    }
+    return text.empty() ? std::string("nothing") : text;
+}
+
 class DiskStore {
 public:
     explicit DiskStore(bool stopped) {
@@ -1895,8 +1983,8 @@ public:
         enqueue({std::move(key), std::move(variant), nullptr});
     }
 
-    void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan) {
-        enqueue({std::move(key), nullptr, std::move(plan)});
+    void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan, std::optional<std::uint64_t> shaderHash) {
+        enqueue({std::move(key), nullptr, std::move(plan), {}, shaderHash});
     }
 
     bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
@@ -1943,6 +2031,48 @@ public:
         persisted->layout = variant.layout;
         persisted->artifact.variantId = variant.artifact.variantId;
         return persisted;
+    }
+
+    bool Contains(std::span<const std::byte> key) {
+        const auto name = EntryName(key);
+        std::error_code error;
+        for (const auto& pack : packs) {
+            CompiledVariant variant;
+            PackLoadTimings timing;
+            if (pack->Load(key, variant, timing) == LoadStatus::Loaded) return true;
+        }
+        for (const auto& path : looseDirectories) {
+            if (std::filesystem::exists(path / name, error)) return true;
+        }
+        return std::filesystem::exists(directory / name, error);
+    }
+
+    std::optional<std::vector<std::byte>> ReadEntryFile(std::span<const std::byte> key) {
+        const auto name = EntryName(key);
+        std::vector<std::byte> file;
+        if (ReadWholeFile(directory / name, file)) return file;
+        for (const auto& path : looseDirectories) {
+            if (ReadWholeFile(path / name, file)) return file;
+        }
+        return std::nullopt;
+    }
+
+    bool WriteEntryFile(std::span<const std::byte> key, std::span<const std::byte> file, EntryKind kind) {
+        if (!WriteFileAtomically(directory / EntryName(key), file)) {
+            const auto failures = writeFailures.fetch_add(1, std::memory_order_relaxed);
+            if (failures < 4) std::fprintf(stderr, "[shader-disk-cache] cannot write %s\n", (directory / EntryName(key)).string().c_str());
+            return false;
+        }
+        (kind == EntryKind::Plan ? planWrites : writes).fetch_add(1, std::memory_order_relaxed);
+        bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
+        return true;
+    }
+
+    void NoteCompileTime(ShaderStage stage, std::uint64_t nanoseconds) {
+        const auto index = static_cast<std::size_t>(stage);
+        if (index >= compileNanoseconds.size()) return;
+        compileNanoseconds[index].fetch_add(nanoseconds, std::memory_order_relaxed);
+        compiles[index].fetch_add(1, std::memory_order_relaxed);
     }
 
     void Flush() {
@@ -1998,6 +2128,10 @@ public:
         counters.maxLoadNanoseconds = maxLoadNanoseconds.load(std::memory_order_relaxed);
         counters.prebuiltBytesRead = prebuiltBytesRead.load(std::memory_order_relaxed);
         counters.prebuiltLoadNanoseconds = prebuiltLoadNanoseconds.load(std::memory_order_relaxed);
+        for (std::size_t index = 0; index < compileNanoseconds.size(); ++index) {
+            counters.compileNanoseconds[index] = compileNanoseconds[index].load(std::memory_order_relaxed);
+            counters.compiles[index] = compiles[index].load(std::memory_order_relaxed);
+        }
         return counters;
     }
 
@@ -2053,6 +2187,7 @@ private:
         std::shared_ptr<const CompiledVariant> variant;
         std::shared_ptr<const IrResourcePlan> plan;
         std::shared_ptr<const std::vector<std::uint32_t>> words;
+        std::optional<std::uint64_t> planShaderHash;
     };
 
     bool loadPrebuilt(std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets) {
@@ -2223,7 +2358,7 @@ private:
     }
 
     void write(const Job& job) {
-        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : job.words != nullptr ? wrapEntry(job.key, std::as_bytes(std::span(*job.words))) : EncodeEntry(job.key, *job.variant);
+        const auto file = job.plan != nullptr ? encodePlanEntry(job.key, *job.plan, job.planShaderHash) : job.words != nullptr ? wrapEntry(job.key, std::as_bytes(std::span(*job.words))) : EncodeEntry(job.key, *job.variant);
         if (!file.empty() && WriteFileAtomically(directory / EntryName(job.key), file)) {
             (job.plan != nullptr ? planWrites : job.words != nullptr ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
             bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
@@ -2245,6 +2380,25 @@ private:
         const auto written = std::filesystem::last_write_time(path, error);
         if (error) return std::nullopt;
         return std::chrono::time_point_cast<std::chrono::system_clock::duration>(std::chrono::file_clock::to_sys(written));
+#endif
+    }
+
+    static bool importLockHeld(const std::filesystem::path& path) {
+#ifdef _WIN32
+        const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND;
+        OVERLAPPED overlapped{};
+        const bool locked = LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped) != 0;
+        if (locked) UnlockFileEx(file, 0, 1, 0, &overlapped);
+        CloseHandle(file);
+        return !locked;
+#else
+        const int descriptor = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+        if (descriptor < 0) return errno != ENOENT;
+        const bool locked = ::flock(descriptor, LOCK_EX | LOCK_NB) == 0;
+        if (locked) ::flock(descriptor, LOCK_UN);
+        ::close(descriptor);
+        return !locked;
 #endif
     }
 
@@ -2385,13 +2539,20 @@ private:
             };
             std::ranges::sort(others, [](const OtherVersion& left, const OtherVersion& right) { return left.stamped != right.stamped ? left.stamped : left.used > right.used; });
             std::vector<OtherVersion> kept;
+            std::uint64_t heldBytes = 0;
+            const auto cap = CacheCapBytes();
             for (const auto& version : others) {
-                if (kept.size() < KeptOtherVersions && !(version.onlyPipelineCaches && !version.stamped) && now - version.used <= std::chrono::hours(24 * 14)) kept.push_back(version);
-                else prune(version.path);
+                if (importLockHeld(version.path / std::string(ImportLock))) {
+                    if (cap != 0) heldBytes += TreeBytes(version.path);
+                } else if (kept.size() < KeptOtherVersions && !(version.onlyPipelineCaches && !version.stamped) && now - version.used <= std::chrono::hours(24 * 14)) {
+                    kept.push_back(version);
+                } else {
+                    prune(version.path);
+                }
             }
-            if (const auto cap = CacheCapBytes(); cap != 0 && !kept.empty()) {
+            if (cap != 0 && !kept.empty()) {
                 std::vector<std::uint64_t> sizes;
-                auto total = TreeBytes(active);
+                auto total = TreeBytes(active) + heldBytes;
                 for (const auto& version : kept) total += sizes.emplace_back(TreeBytes(version.path));
                 for (std::size_t index = kept.size(); index-- > 0 && total > cap;) {
                     prune(kept[index].path);
@@ -2425,13 +2586,13 @@ private:
         const auto baseChanged = totals.hits != reported.hits || totals.misses != reported.misses || totals.writes != reported.writes || totals.loadFailures != reported.loadFailures || totals.writeFailures != reported.writeFailures || totals.planHits != reported.planHits || totals.planMisses != reported.planMisses || totals.planWrites != reported.planWrites || totals.planLoadFailures != reported.planLoadFailures || totals.specializedHits != reported.specializedHits || totals.specializedMisses != reported.specializedMisses || totals.specializedWrites != reported.specializedWrites || totals.specializedLoadFailures != reported.specializedLoadFailures;
         const auto prebuiltChanged = totals.prebuiltHits != reported.prebuiltHits || totals.prebuiltMisses != reported.prebuiltMisses || totals.prebuiltRejected != reported.prebuiltRejected;
         if (!baseChanged && !prebuiltChanged) return;
-        if (baseChanged) ShaderRecompiler::ProfileLine("[shader-disk-cache] (10 s): %llu hits, %llu misses, %llu writes (%.1f MiB), %llu load failures, %llu write failures; resource plans: %llu hits, %llu misses, %llu writes, %llu load failures; specialized modules: %llu hits, %llu misses, %llu writes, %llu load failures; %.1f MiB read in %.1f ms (totals: %llu hits, %llu misses, %llu writes; plans %llu hits, %llu misses)\n",
+        if (baseChanged) ShaderRecompiler::ProfileLine("[shader-disk-cache] (10 s): %llu hits, %llu misses, %llu writes (%.1f MiB), %llu load failures, %llu write failures; resource plans: %llu hits, %llu misses, %llu writes, %llu load failures; specialized modules: %llu hits, %llu misses, %llu writes, %llu load failures; %.1f MiB read in %.1f ms (totals: %llu hits, %llu misses, %llu writes; plans %llu hits, %llu misses; translated %s)\n",
                      delta(totals.hits, reported.hits), delta(totals.misses, reported.misses), delta(totals.writes, reported.writes), static_cast<double>(totals.bytesWritten - reported.bytesWritten) / (1024.0 * 1024.0),
                      delta(totals.loadFailures, reported.loadFailures), delta(totals.writeFailures, reported.writeFailures),
                      delta(totals.planHits, reported.planHits), delta(totals.planMisses, reported.planMisses), delta(totals.planWrites, reported.planWrites), delta(totals.planLoadFailures, reported.planLoadFailures),
                      delta(totals.specializedHits, reported.specializedHits), delta(totals.specializedMisses, reported.specializedMisses), delta(totals.specializedWrites, reported.specializedWrites), delta(totals.specializedLoadFailures, reported.specializedLoadFailures),
                      static_cast<double>(totals.bytesRead - reported.bytesRead) / (1024.0 * 1024.0), static_cast<double>(loadNs - reportedLoadNs) / 1e6,
-                     static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.writes), static_cast<unsigned long long>(totals.planHits), static_cast<unsigned long long>(totals.planMisses));
+                     static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.writes), static_cast<unsigned long long>(totals.planHits), static_cast<unsigned long long>(totals.planMisses), CompileTimeText(totals).c_str());
         if (prebuiltChanged && (!packs.empty() || !looseDirectories.empty())) ShaderRecompiler::ProfileLine("[shader-prebuilt] interval: %llu hits, %llu misses, %llu rejected; lookup %.3f ms, file read %.3f ms, decode %.3f ms; total load %.3f ms, max %.3f ms (lifetime hits %llu)\n",
                      delta(totals.prebuiltHits, reported.prebuiltHits), delta(totals.prebuiltMisses, reported.prebuiltMisses), delta(totals.prebuiltRejected, reported.prebuiltRejected),
                      (totals.lookupNanoseconds - reported.lookupNanoseconds) / 1e6, (totals.readNanoseconds - reported.readNanoseconds) / 1e6, (totals.decodeNanoseconds - reported.decodeNanoseconds) / 1e6,
@@ -2461,6 +2622,8 @@ private:
     std::atomic<std::uint64_t> planHits{0}, planMisses{0}, planWrites{0}, planLoadFailures{0};
     std::atomic<std::uint64_t> specializedHits{0}, specializedMisses{0}, specializedWrites{0}, specializedLoadFailures{0};
     std::atomic<std::uint64_t> prebuiltHits{0}, prebuiltMisses{0}, prebuiltRejected{0}, lookupNanoseconds{0}, readNanoseconds{0}, decodeNanoseconds{0}, maxLoadNanoseconds{0}, prebuiltBytesRead{0}, prebuiltLoadNanoseconds{0};
+    std::array<std::atomic<std::uint64_t>, 8> compileNanoseconds{};
+    std::array<std::atomic<std::uint64_t>, 8> compiles{};
     std::atomic<std::int64_t> lastReport{0};
     std::mutex reportMutex;
     Counters reported;
@@ -2718,9 +2881,9 @@ std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> 
     return instance.Enabled() ? instance.LoadSharedPlan(key, shaderHash) : nullptr;
 }
 
-void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan) {
+void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan, std::optional<std::uint64_t> shaderHash) {
     auto& instance = store();
-    if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
+    if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan), shaderHash);
 }
 
 bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
@@ -2791,6 +2954,225 @@ std::uint64_t MappedBytes() {
 
 Counters Totals() {
     return store().Totals();
+}
+
+void NoteCompileTime(ShaderStage stage, std::uint64_t nanoseconds) {
+    auto& instance = store();
+    if (instance.Enabled()) instance.NoteCompileTime(stage, nanoseconds);
+}
+
+bool Contains(std::span<const std::byte> key) {
+    auto& instance = store();
+    return instance.Enabled() && instance.Contains(key);
+}
+
+std::optional<std::vector<std::byte>> ReadEntryFile(std::span<const std::byte> key) {
+    auto& instance = store();
+    if (!instance.Enabled()) return std::nullopt;
+    return instance.ReadEntryFile(key);
+}
+
+bool WriteEntryFile(std::span<const std::byte> key, std::span<const std::byte> file, EntryKind kind) {
+    auto& instance = store();
+    return instance.Enabled() && instance.WriteEntryFile(key, file, kind);
+}
+
+namespace {
+
+constexpr std::size_t KeyFormatOffset = sizeof(std::uint32_t);
+constexpr std::size_t KeySourceVersionOffset = KeyFormatOffset + sizeof(std::uint32_t);
+constexpr std::size_t KeyHeaderBytes = KeySourceVersionOffset + sizeof(std::uint64_t);
+
+}
+
+bool RebuildsKey(const RecompileRequest& request, std::span<const std::byte> key) {
+    if (key.size() < KeyHeaderBytes) return false;
+    thread_local std::vector<std::byte>* rebuiltSlot = nullptr;
+    auto& rebuilt = ThreadOwned(rebuiltSlot);
+    BuildKey(request, HostSubgroupSizeOf(request), rebuilt);
+    if (rebuilt.size() != key.size()) return false;
+    return std::equal(key.begin(), key.begin() + KeyFormatOffset, rebuilt.begin()) && std::equal(key.begin() + KeyHeaderBytes, key.end(), rebuilt.begin() + KeyHeaderBytes);
+}
+
+std::vector<std::byte> VersionlessKey(std::span<const std::byte> key) {
+    std::vector<std::byte> versionless(key.begin(), key.end());
+    if (versionless.size() >= KeyHeaderBytes) std::fill(versionless.begin() + KeyFormatOffset, versionless.begin() + KeyHeaderBytes, std::byte{0});
+    return versionless;
+}
+
+std::optional<ForeignEntry> ReadForeignEntry(const std::filesystem::path& file, bool withPayload) {
+    std::vector<std::byte> bytes;
+    if (withPayload) {
+        if (!ReadWholeFile(file, bytes)) return std::nullopt;
+    } else {
+        std::error_code error;
+#ifdef _WIN32
+        const auto native = NativeCachePath_nid_no_patch(file, error);
+        if (error) return std::nullopt;
+#else
+        const auto& native = file;
+#endif
+        std::ifstream input(native, std::ios::binary);
+        if (!input) return std::nullopt;
+        bytes.resize(sizeof(FileHeader));
+        if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) return std::nullopt;
+        FileHeader header;
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        if (header.magic != FileMagic || !ReadableForeignFormat(header.format) || header.keyBytes > (std::uint64_t{1} << 30u)) return std::nullopt;
+        bytes.resize(sizeof(FileHeader) + static_cast<std::size_t>(header.keyBytes));
+        if (!input.read(reinterpret_cast<char*>(bytes.data() + sizeof(FileHeader)), static_cast<std::streamsize>(header.keyBytes))) return std::nullopt;
+    }
+    if (bytes.size() < sizeof(FileHeader)) return std::nullopt;
+    FileHeader header;
+    std::memcpy(&header, bytes.data(), sizeof(header));
+    if (header.magic != FileMagic || !ReadableForeignFormat(header.format) || header.keyBytes > bytes.size() - sizeof(FileHeader)) return std::nullopt;
+    const auto key = std::span<const std::byte>(bytes).subspan(sizeof(FileHeader), static_cast<std::size_t>(header.keyBytes));
+    if (HashBytes(key) != header.keyHash) return std::nullopt;
+    ForeignEntry entry;
+    entry.format = header.format;
+    entry.sourceVersion = header.sourceVersion;
+    entry.payloadBytes = header.payloadBytes;
+    entry.key.assign(key.begin(), key.end());
+    if (!withPayload) return entry;
+    const auto payloadOffset = PayloadOffset(static_cast<std::size_t>(header.keyBytes));
+    if (payloadOffset > bytes.size() || header.payloadBytes != bytes.size() - payloadOffset) return std::nullopt;
+    const auto padding = std::span<const std::byte>(bytes).subspan(sizeof(FileHeader) + key.size(), payloadOffset - sizeof(FileHeader) - key.size());
+    if (std::ranges::any_of(padding, [](std::byte value) { return value != std::byte{0}; })) return std::nullopt;
+    const auto payload = std::span<const std::byte>(bytes).subspan(payloadOffset);
+    if (HashBytes(payload) != header.payloadHash) return std::nullopt;
+    entry.payload.assign(payload.begin(), payload.end());
+    return entry;
+}
+
+std::optional<VariantKeyFields> ParseVariantKey(std::span<const std::byte> key) {
+    std::size_t position = 0;
+    bool ok = true;
+    const auto take = [&](void* value, std::size_t bytes) {
+        if (!ok || key.size() - position < bytes) {
+            ok = false;
+            return;
+        }
+        if (bytes != 0u) std::memcpy(value, key.data() + position, bytes);
+        position += bytes;
+    };
+    std::uint32_t magic = 0;
+    VariantKeyFields fields;
+    take(&magic, sizeof(magic));
+    take(&fields.format, sizeof(fields.format));
+    take(&fields.sourceVersion, sizeof(fields.sourceVersion));
+    take(&fields.gcn, sizeof(fields.gcn));
+    if (!ok || magic != FileMagic || !ReadableForeignFormat(fields.format)) return std::nullopt;
+    std::uint32_t kind = 0;
+    if (key.size() - position >= sizeof(kind)) {
+        std::memcpy(&kind, key.data() + position, sizeof(kind));
+        if (kind == PlanEntryKind) return std::nullopt;
+    }
+    std::uint64_t count = 0;
+    take(&count, sizeof(count));
+    if (!ok || count > (key.size() - position) / sizeof(std::uint64_t)) return std::nullopt;
+    fields.request.resize(static_cast<std::size_t>(count));
+    take(fields.request.data(), fields.request.size() * sizeof(std::uint64_t));
+    take(&count, sizeof(count));
+    if (!ok || count > (key.size() - position) / sizeof(std::uint32_t)) return std::nullopt;
+    fields.code.resize(static_cast<std::size_t>(count));
+    take(fields.code.data(), fields.code.size() * sizeof(std::uint32_t));
+    take(&fields.hostSubgroupSize, sizeof(fields.hostSubgroupSize));
+    take(&fields.layout.descriptorSet, sizeof(fields.layout.descriptorSet));
+    take(&fields.layout.firstBinding, sizeof(fields.layout.firstBinding));
+    take(&fields.layout.pushConstantOffsetBytes, sizeof(fields.layout.pushConstantOffsetBytes));
+    take(&fields.layout.pushConstantSizeBytes, sizeof(fields.layout.pushConstantSizeBytes));
+    if (!ok || fields.request.size() < 2u) return std::nullopt;
+    return fields;
+}
+
+std::optional<SpirvContentHash> ForeignArtifactContent(std::span<const std::byte> payload) {
+    Reader reader(payload);
+    std::uint32_t runtimeAbiVersion = 0;
+    SharedSpirv spirv;
+    decodeArtifactModule(reader, runtimeAbiVersion, spirv);
+    if (!reader.Ok() || runtimeAbiVersion != RuntimeAbi::Version || spirv.empty()) return std::nullopt;
+    return spirv.ContentHash();
+}
+
+namespace {
+
+constexpr std::size_t KeyHeadBytes = sizeof(std::uint32_t) + sizeof(std::uint32_t) + sizeof(std::uint64_t) + sizeof(std::uint8_t);
+
+// The header of a foreign entry and a stream positioned at its payload.
+std::optional<std::pair<FileHeader, std::ifstream>> openForeignPayload(const std::filesystem::path& file, std::vector<std::byte>* key) {
+    std::error_code error;
+#ifdef _WIN32
+    const auto native = NativeCachePath_nid_no_patch(file, error);
+    if (error) return std::nullopt;
+#else
+    const auto& native = file;
+#endif
+    std::ifstream input(native, std::ios::binary);
+    if (!input) return std::nullopt;
+    FileHeader header{};
+    if (!input.read(reinterpret_cast<char*>(&header), sizeof(header))) return std::nullopt;
+    if (header.magic != FileMagic || !ReadableForeignFormat(header.format) || header.keyBytes > (std::uint64_t{1} << 30u)) return std::nullopt;
+    if (key != nullptr) {
+        key->resize(static_cast<std::size_t>(header.keyBytes));
+        if (!input.read(reinterpret_cast<char*>(key->data()), static_cast<std::streamsize>(key->size())) || HashBytes(*key) != header.keyHash) return std::nullopt;
+    }
+    input.seekg(static_cast<std::streamoff>(PayloadOffset(static_cast<std::size_t>(header.keyBytes))));
+    if (!input) return std::nullopt;
+    return std::pair{header, std::move(input)};
+}
+
+}
+
+std::optional<std::vector<std::byte>> PlanKeyOfVariantKey(std::span<const std::byte> variantKey) {
+    const auto fields = ParseVariantKey(variantKey);
+    if (!fields.has_value()) return std::nullopt;
+    const auto layoutStart = KeyHeadBytes + sizeof(std::uint64_t) + fields->request.size() * sizeof(std::uint64_t) + sizeof(std::uint64_t) + fields->code.size() * sizeof(std::uint32_t) + sizeof(std::uint32_t);
+    const auto layoutEnd = layoutStart + 4u * sizeof(std::uint32_t);
+    if (layoutEnd > variantKey.size()) return std::nullopt;
+    std::vector<std::byte> plan(variantKey.begin(), variantKey.begin() + KeyHeadBytes);
+    Writer writer(plan);
+    writer.Value(PlanEntryKind);
+    plan.insert(plan.end(), variantKey.begin() + KeyHeadBytes, variantKey.begin() + static_cast<std::ptrdiff_t>(layoutStart));
+    plan.insert(plan.end(), variantKey.begin() + static_cast<std::ptrdiff_t>(layoutEnd), variantKey.end());
+    return plan;
+}
+
+std::optional<std::uint64_t> ForeignPlanAddress(const std::filesystem::path& file) {
+    std::vector<std::byte> key;
+    auto opened = openForeignPayload(file, &key);
+    if (!opened.has_value()) return std::nullopt;
+    auto& [header, input] = *opened;
+    std::uint32_t kind = 0;
+    if (key.size() < KeyHeadBytes + sizeof(kind)) return std::nullopt;
+    std::memcpy(&kind, key.data() + KeyHeadBytes, sizeof(kind));
+    if (kind != PlanEntryKind || header.payloadBytes < sizeof(std::uint32_t) + sizeof(std::uint64_t)) return std::nullopt;
+    std::uint32_t stage = 0;
+    std::uint64_t address = 0;
+    if (!input.read(reinterpret_cast<char*>(&stage), sizeof(stage)) || !input.read(reinterpret_cast<char*>(&address), sizeof(address))) return std::nullopt;
+    return address;
+}
+
+std::optional<ForeignVariantInfo> ReadForeignVariantInfo(const std::filesystem::path& file) {
+    auto opened = openForeignPayload(file, nullptr);
+    if (!opened.has_value()) return std::nullopt;
+    auto& [header, input] = *opened;
+    std::uint32_t runtimeAbiVersion = 0;
+    std::uint64_t words = 0;
+    if (!input.read(reinterpret_cast<char*>(&runtimeAbiVersion), sizeof(runtimeAbiVersion)) || !input.read(reinterpret_cast<char*>(&words), sizeof(words))) return std::nullopt;
+    const auto module = sizeof(runtimeAbiVersion) + sizeof(words) + words * sizeof(std::uint32_t);
+    if (runtimeAbiVersion != RuntimeAbi::Version || words > header.payloadBytes || module > header.payloadBytes || header.payloadBytes - module > (std::uint64_t{1} << 28u)) return std::nullopt;
+    input.seekg(static_cast<std::streamoff>(words * sizeof(std::uint32_t)), std::ios::cur);
+    // The fields after the module, behind an empty module, decode as the whole payload would.
+    std::vector<std::byte> payload(sizeof(runtimeAbiVersion) + sizeof(std::uint64_t) + static_cast<std::size_t>(header.payloadBytes - module));
+    std::memcpy(payload.data(), &runtimeAbiVersion, sizeof(runtimeAbiVersion));
+    if (!input.read(reinterpret_cast<char*>(payload.data() + sizeof(runtimeAbiVersion) + sizeof(std::uint64_t)), static_cast<std::streamsize>(payload.size() - sizeof(runtimeAbiVersion) - sizeof(std::uint64_t)))) return std::nullopt;
+    Reader reader(payload);
+    CompiledVariant decoded;
+    decodeArtifact(reader, decoded.artifact);
+    decodeInfo(reader, decoded.info);
+    decodeAllocation(reader, decoded.bindings);
+    if (!reader.Done()) return std::nullopt;
+    return ForeignVariantInfo{decoded.info.shaderHash, std::move(decoded.artifact.vertexInputs)};
 }
 
 }

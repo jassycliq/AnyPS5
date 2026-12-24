@@ -9,6 +9,8 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <span>
 #include <string_view>
@@ -186,10 +188,20 @@ void BindlessTable::Publish(Recorder& recorder) {
                         rings->free.pop_back();
                     } else {
                         ring = std::make_shared<Buffer>(context, RingWords(ringCapacity) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+                        static std::atomic<std::uint64_t> ringsMade{0};
+                        static std::atomic<std::uint64_t> ringBytes{0};
+                        const auto ringSize = RingWords(ringCapacity) * sizeof(std::uint32_t);
+                        const auto madeRings = ringsMade.fetch_add(1, std::memory_order_relaxed) + 1;
+                        const auto madeBytes = ringBytes.fetch_add(ringSize, std::memory_order_relaxed) + ringSize;
+                        std::fprintf(stderr, "[host-heap] bindless miss ring %llu made: %zu bytes for %u records; %llu rings, %llu MiB, kept for reuse and never freed\n", static_cast<unsigned long long>(madeRings), static_cast<std::size_t>(ringSize), static_cast<unsigned>(ringCapacity), static_cast<unsigned long long>(madeRings), static_cast<unsigned long long>(madeBytes >> 20u));
                     }
                 }
                 std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
                 ringBatch = batch;
+                {
+                    std::lock_guard ringLock(rings->mutex);
+                    rings->batches[ring.get()] = batch;
+                }
                 ++totals.rings;
                 recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
                 recorder.OweHostRead();
@@ -249,6 +261,12 @@ void BindlessTable::appendMisses(Rings& rings, const std::shared_ptr<Buffer>& dr
     }
     rings.free.push_back(drained);
     ++rings.drained;
+    if (const auto found = rings.batches.find(drained.get()); found != rings.batches.end()) {
+        if (found->second <= rings.presentedThrough) rings.lateMisses += decoded.written;
+        if (decoded.written != 0u) rings.missesByBatch[found->second] += decoded.written;
+        if (rings.missesByBatch.size() > CountedBatches) rings.missesByBatch.erase(rings.missesByBatch.begin());
+        rings.batches.erase(found);
+    }
     if (decoded.dropped != 0u) rings.clearSeen = true;
     rings.written += decoded.written;
     rings.dropped += decoded.dropped;
@@ -271,9 +289,21 @@ std::shared_ptr<void> BindlessTable::HoldRing() {
     return std::shared_ptr<void>(held.get(), [shared = rings, held](void*) { release(shared, held); });
 }
 
+void BindlessTable::MarkPresented(std::uint64_t through) {
+    std::lock_guard lock(rings->mutex);
+    rings->presentedThrough = std::max(rings->presentedThrough, through);
+}
+
 void BindlessTable::ForgetReportedMisses() {
     std::lock_guard lock(rings->mutex);
     rings->clearSeen = true;
+}
+
+std::uint64_t BindlessTable::MissesSince(std::uint64_t batch) const {
+    std::lock_guard lock(rings->mutex);
+    std::uint64_t misses = 0;
+    for (auto counted = rings->missesByBatch.lower_bound(batch); counted != rings->missesByBatch.end(); ++counted) misses += counted->second;
+    return misses;
 }
 
 std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {
@@ -300,6 +330,7 @@ BindlessTable::Counts BindlessTable::Totals() const {
         counts.drained = rings->drained;
         counts.misses = rings->written;
         counts.dropped = rings->dropped;
+        counts.lateMisses = rings->lateMisses;
     }
     counts.entries = keys.Entries();
     counts.buckets = keys.Buckets();

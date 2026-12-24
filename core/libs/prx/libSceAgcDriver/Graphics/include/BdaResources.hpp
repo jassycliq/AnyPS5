@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "Recompiler.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -35,6 +36,9 @@ public:
     std::uint64_t TakeWrittenPagesGeneration() const { return std::exchange(writtenPagesGeneration, 0); }
     bool TakeWrittenPagesComplete() const { return std::exchange(writtenPagesComplete, true); }
     std::vector<GuestBufferMemory::StorePage> TakeStorePages() const;
+    // What the last checked use stored (its written ranges and resident store pages), or nothing
+    // when that use was not checked (report-only, or no check ran since the last take).
+    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> TakeUseStores() const;
     bool StorePages() const { return pages != nullptr; }
     void RecordStorePageGather(Recorder& recorder) const;
     static std::uint32_t StorePageSlots();
@@ -81,6 +85,15 @@ public:
         std::uint64_t firstDiffersHeap = 0;
         std::uint64_t firstSameHash = 0;
         std::uint64_t firstEmpty = 0;
+        std::uint64_t heapDeviceOnly = 0;
+        std::uint64_t heapInserted = 0;
+        std::uint64_t heapRemoved = 0;
+        std::uint64_t heapBounds = 0;
+        std::uint64_t heapPermissions = 0;
+        std::uint64_t heapTail = 0;
+        std::uint64_t heapCountChanged = 0;
+        std::uint64_t timedTables = 0;
+        std::array<std::uint64_t, 6> stepNs{};
     };
     static TableCacheStats TableCacheCounters();
 
@@ -119,6 +132,8 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenPages;
+    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> useStores;
+    mutable bool useChecked = false;
     mutable std::uint64_t writtenPagesGeneration = 0;
     mutable bool writtenPagesComplete = true;
 };

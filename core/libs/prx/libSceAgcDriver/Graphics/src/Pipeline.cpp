@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/KeptPixelCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -529,7 +530,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
         masks[index] = mask;
     }
     for (const auto& merged : state.colors) {
-        if (merged.partialWriteMask != UnclampedBlendMask) continue;
+        if (!merged.UnclampedBlend()) continue;
         Require(merged.exportIndex < state.blends.size(), "color export without a blend attachment");
         masks[merged.exportIndex] = 0;
     }
@@ -556,6 +557,8 @@ bool FallbackDepth16(const Context& context, const State& state) {
     return state.depth.has_value() && state.depth->format == VK_FORMAT_D16_UNORM_S8_UINT && HostDepthFormat(context, state.depth->format) != VK_FORMAT_D16_UNORM_S8_UINT;
 }
 
+}
+
 bool QuantizesDepth16(const Context& context, const State& state) {
     return FallbackDepth16(context, state) && (state.depthTest || state.depthWrite);
 }
@@ -565,6 +568,8 @@ RasterDepthClamp EffectiveDepthClamp(const Context& context, const State& state)
     if (state.depthClamp == RasterDepthClamp::WithClip && (!context.depthClipEnable || QuantizesDepth16(context, state))) return RasterDepthClamp::Disabled;
     return state.depthClamp;
 }
+
+namespace {
 
 std::uint32_t QuantizeDepth16Step(float value) {
     if (!(value > 0.0f)) return 0u;
@@ -870,6 +875,7 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, s
     if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; })) return Path::FunctionLdsBuffer;
     if (UsesMeshWindow(shaders)) return Path::MeshWindow;
     if (AvoidsInterlockEpilog(context, shaders)) return Path::InterlockEpilog;
+    if (KeptPixelPatchFor(context, state, shaders).point != KeptPixelPoint::None) return Path::KeptPixelPatch;
     return Path::Library;
 }
 
@@ -1079,10 +1085,18 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const bool quantizeDepth16 = QuantizesDepth16(context, state);
         const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
         Require(!quantizeDepth16 || !maskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is not implemented on a 16-bit depth target with stencil that the device stores in another depth format");
+        keptPixels = KeptPixelPatchFor(context, state, shaders);
+        Require(keptPixels.point == KeptPixelPoint::None || !keptPixels.coverage || !(PartialSampleMask(state) && UniformSampleMask(state) && !SampleMaskInShader(state, sampleOrder, context.staticSampleMaskStopsShading)), "a pixel program that counts its post-depth coverage cannot run under a pipeline sample mask, which post-depth coverage moves after the depth test");
+        const auto countedModule = [&](const ShaderRecompiler::RecompileResult& shader) {
+            auto words = WithKeptPixelCounter(shader.spirv.Words(), keptPixels);
+            const auto problem = KeptPixelModuleProblem(words, keptPixels);
+            Require(problem.empty(), "the pixel program's kept-pixel count made an invalid module: " + problem);
+            return words;
+        };
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
-            const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
+            const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : keptPixels.point != KeptPixelPoint::None && fragment ? countedModule(shader) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
             const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");
             (fragment ? shaderBytes.fragment : shaderBytes.preRasterization) += words.size_bytes();
@@ -1107,7 +1121,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const bool pixelLds = std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; });
         const bool meshWindow = UsesMeshWindow(shaders);
         const auto pixelLdsLayouts = pixelLds || meshWindow ? PixelFunctionLdsSetLayouts(context) : PixelFunctionLdsLayouts{};
-        std::array<VkDescriptorSetLayout, ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u> setLayouts{resources.main, (pixelLds || meshWindow) && !resources.split ? pixelLdsLayouts.empty : resources.fragment, pixelLds ? pixelLdsLayouts.buffer : pixelLdsLayouts.empty, meshWindow ? MeshWindowSetLayout(context) : VK_NULL_HANDLE};
+        std::array<VkDescriptorSetLayout, KeptPixelDescriptorSet + 1u> setLayouts{resources.main, (pixelLds || meshWindow) && !resources.split ? pixelLdsLayouts.empty : resources.fragment, pixelLds ? pixelLdsLayouts.buffer : pixelLdsLayouts.empty, meshWindow ? MeshWindowSetLayout(context) : VK_NULL_HANDLE};
         const VkPushConstantRange push{pushStages, 0, PipelinePushSlotBytes};
         const std::array<VkPushConstantRange, 2> slots{{{pushStagesOf(context), 0, PipelinePushSlotBytes}, {VK_SHADER_STAGE_FRAGMENT_BIT, PipelinePushSlotBytes, PipelinePushSlotBytes}}};
         VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -1122,6 +1136,15 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             }
             setLayouts[ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet] = heap.Layout(heapStages);
             layoutInfo.setLayoutCount = ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u;
+        }
+        if (keptPixels.point != KeptPixelPoint::None) {
+            const auto empty = heapStages != 0u ? context.bindlessTable->Heap().EmptyLayout() : PixelFunctionLdsSetLayouts(context).empty;
+            for (std::uint32_t set = 0; set < KeptPixelDescriptorSet; ++set) {
+                if (setLayouts[set] == VK_NULL_HANDLE || set >= layoutInfo.setLayoutCount) setLayouts[set] = empty;
+            }
+            setLayouts[KeptPixelDescriptorSet] = KeptPixelSetLayout(context);
+            layoutInfo.flags = 0;
+            layoutInfo.setLayoutCount = KeptPixelDescriptorSet + 1u;
         }
         layoutInfo.pSetLayouts = setLayouts.data();
         layoutInfo.pushConstantRangeCount = dynamicRendering ? static_cast<std::uint32_t>(slots.size()) : pushStages != 0 ? 1 : 0;
@@ -1295,7 +1318,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         std::vector<VkPipelineColorBlendAttachmentState> firstChannels(state.blends.begin(), state.blends.end());
         std::vector<VkPipelineColorBlendAttachmentState> secondChannels(state.blends.begin(), state.blends.end());
         for (const auto& merged : state.colors) {
-            if (merged.partialWriteMask != UnclampedBlendMask) continue;
+            if (!merged.UnclampedBlend()) continue;
             for (auto* channels : {&firstChannels, &secondChannels}) channels->at(merged.exportIndex) = {};
         }
         if (alternateAlpha) {
@@ -1828,6 +1851,12 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     }
     append(key, HostSampleMask(state));
     append(key, SampleMaskAfterEarlyTests(context, state, shaders));
+    const auto keptPixels = KeptPixelPatchFor(context, state, shaders);
+    append(key, keptPixels.point);
+    append(key, keptPixels.keptPixels);
+    append(key, keptPixels.coverage);
+    append(key, keptPixels.perSample);
+    append(key, keptPixels.subgroupSum);
     append(key, context.sampleLocationSampleCounts);
     append(key, context.sampleLocationGridSampleCounts);
     append(key, context.storageImageMultisample);
@@ -2364,6 +2393,7 @@ void ClearCachedPipelines(VkDevice device) {
     ClearPipelineLibraries(device);
     ReleasePixelFunctionLds(device);
     ReleaseMeshWindow(device);
+    ReleaseKeptPixelCounter(device);
 }
 
 }

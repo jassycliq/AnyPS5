@@ -1,0 +1,15 @@
+add_test_executable(agc_pipeline_binary_pack_tests EXCLUDE_FROM_ALL tests/PipelineBinaryPack.cpp Graphics/src/PipelineBinaryPack.cpp)
+target_include_directories(agc_pipeline_binary_pack_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_pipeline_binary_pack_tests PRIVATE shader_recompiler_agc_driver libc)
+set_target_properties(agc_pipeline_binary_pack_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_binary_pack_tests)
+
+if(BUILD_TESTING)
+    set_target_properties(agc_pipeline_binary_pack_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_pipeline_binary_pack COMMAND agc_pipeline_binary_pack_tests)
+    set_tests_properties(agc_pipeline_binary_pack PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_pipeline_binary_pack PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

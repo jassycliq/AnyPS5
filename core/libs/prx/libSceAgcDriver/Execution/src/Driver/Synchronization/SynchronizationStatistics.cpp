@@ -17,6 +17,8 @@ std::atomic<std::uint64_t> recordTriesSkipped{0};
 
 std::atomic<bool> queue0Dormant{false};
 
+std::atomic<std::uint64_t> deferredLabelsHeld{0};
+
 std::atomic<std::uint64_t> packetLockRecordUs{0}, packetLockSubmitUs{0};
 
 std::atomic<std::uint64_t> triesFailed[TrySites] = {};

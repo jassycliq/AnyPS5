@@ -125,6 +125,7 @@ struct HostImportCounts {
     std::uint64_t labelBytes = 0;
     std::uint64_t idleReleased = 0;
     std::uint64_t idleReleasedBytes = 0;
+    std::uint64_t budgetBytes = 0;
 };
 
 const char* ImportRequesterName(ImportRequester requester);
@@ -132,6 +133,28 @@ HostImportCounts HostImportCounters();
 std::string FormatHostImportCounts(const HostImportCounts& counts);
 void ReportHostImports();
 void SetHostImportIdle(std::chrono::steady_clock::duration idle);
+// What the [import-heat] lines of the last ReportImportHeat call counted (all 0 without APS5_PROFILE_DRAW).
+struct ImportHeatCounts {
+    bool profiled = false;
+    std::uint64_t noDirectBytes = 0;
+    std::uint64_t spaceOnlyBytes = 0;
+    std::uint64_t idleBytes = 0;
+    std::uint64_t heldRefusals = 0;
+    std::uint64_t heldRefusalsFit = 0;
+    std::uint64_t refusedBytes10 = 0;
+    std::uint64_t refusedBytes60 = 0;
+    std::uint64_t hotRefusedBytes = 0;
+    std::uint64_t hotRunBytes = 0;
+    std::uint64_t refusedRuns60 = 0;
+    std::uint64_t hotRuns = 0;
+};
+// With APS5_PROFILE_DRAW, prints the three [import-heat] lines now and closes a 10 s window, as the 10 s address
+// build report does after its [upload-cache] lines. For tests.
+ImportHeatCounts ReportImportHeat();
+// APS5_PROFILE_DRAW traces only: what serves guest [begin, end) for every build right now ("live
+// import", "partly a live import", "heap mirror", "partly a heap mirror", "mirror", "neither"), or
+// "busy" when the owning lock is held (taken with try_lock, so it is safe under any lock).
+const char* GuestRangeCover(std::uint64_t begin, std::uint64_t end);
 
 struct HostImportUse {
     bool measured = false;
@@ -167,13 +190,15 @@ bool WatchedAfterSettle(const Context& context, std::uint64_t address, std::size
 bool SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes);
 std::shared_ptr<HostImport> UnregisteredHostImport(const Context& context, std::uint64_t address, std::size_t bytes);
 void SetHostImportWindow(std::uint64_t bytes);
-// Tests: the window of one large registered range (64 MiB) and the import budget (0: the configured one).
 void SetHostImportRangeWindow(std::uint64_t bytes);
 void SetHostImportBudget(std::uint64_t bytes);
-std::uint64_t HostImportBudgetFor(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t configured, std::uint64_t liveBytes);
+void ForceHostImportRoomFailure();
+void SetHostImportHotTier(std::uint64_t bytes);
+std::uint64_t HostImportBudgetFor(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t configured, std::uint64_t liveBytes, std::uint32_t reserveDivisor = 8);
 bool HostImportsInHeapUsage(VkDriverId driver);
 VkPhysicalDeviceMemoryBudgetPropertiesEXT UsageWithoutHostImports(const VkPhysicalDeviceMemoryProperties& memory, VkPhysicalDeviceMemoryBudgetPropertiesEXT reported, std::uint64_t liveBytes, bool importsInUsage);
 std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling);
+std::uint64_t HostImportFreeMemoryLine(std::uint64_t pinned, std::uint64_t free, std::uint64_t physical, std::uint64_t current, bool mayRise);
 void SetAddressCopyLimit(std::uint64_t bytes);
 void SetHostImportDeferredSettles(bool enabled);
 void SetHeapMirrorRetry(bool enabled);
@@ -298,6 +323,11 @@ bool SyncLeaseWork();
 void CountLeaseOutcome(bool synced, std::uint64_t batchSerial, bool writes);
 void FinishLeaseWork();
 void FinishLeaseWrites();
+// Unless APS5_NO_UNLOCKED_SITE_SYNC is set: the two above with the GPU wait made without the GpuMutex when the
+// caller's acquisition is the outermost one on this thread. False when the recorder was torn down
+// while the mutex was free.
+bool FinishLeaseWorkUnlockedIfOutermost();
+bool FinishLeaseWritesUnlockedIfOutermost();
 bool LeaseWorkPending();
 bool LeaseWritesPending();
 bool LeaseWritesMayBePending();
@@ -343,6 +373,10 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryImports = 0;
     std::uint64_t heapRetryOwed = 0;
     std::uint64_t heapRetryRetakes = 0;
+    // dissolvedOverlap by cause.
+    std::uint64_t dissolvedPartialView = 0;
+    std::uint64_t dissolvedWriteOverRead = 0;
+    std::uint64_t dissolvedPartialSnapshot = 0;
     std::uint64_t releasesWithoutRoom = 0;
     std::uint64_t rebuiltGrowthRelease = 0;
 };
@@ -359,6 +393,25 @@ struct MirrorStats {
     std::uint64_t sparseBinds = 0;
     std::uint64_t evictions = 0;
     std::uint64_t rangeMirrors = 0;
+    std::uint64_t heapRunsBatched = 0;
+    std::uint64_t heapRunsPerRun = 0;
+    std::uint64_t heapRunsFlagged = 0;
+    std::uint64_t heapRunsVerified = 0;
+    std::uint64_t heapRunVerifyRaces = 0;
+    std::uint64_t heapRunsSkipped = 0;
+    std::uint64_t heapRunWatchFull = 0;
+    std::uint64_t heapRunWatchVerified = 0;
+    std::uint64_t heapRunWatchRaces = 0;
+    // Heap runs flagged only by pending storage images, and such runs that went unflagged because
+    // the images are already published into the run's mirrors at their current version.
+    std::uint64_t heapRunImageFlags = 0;
+    std::uint64_t heapRunImagesHeld = 0;
+    // Space hits' writable (non-heap) mirror ranges served by a compare made in the caller's collect
+    // epoch or a newer one, those served by a newer epoch's, and those compared because no compare
+    // was made since the caller's epoch began.
+    std::uint64_t epochReused = 0;
+    std::uint64_t epochReusedNewer = 0;
+    std::uint64_t epochNewEpoch = 0;
 };
 MirrorStats MirrorCounters();
 struct AddressStoreStats {
@@ -455,7 +508,7 @@ public:
     // element the shader updates atomically (DescriptorBinding::bufferAtomic), staged in device
     // memory whatever its size (see AllowDeviceStaging).
     void AddWritable(std::uint64_t address, std::size_t bytes, bool atomic = false, bool swept = false);
-    void AddReadable(std::uint64_t address, std::size_t bytes);
+    void AddReadable(std::uint64_t address, std::size_t bytes, bool bindless = false);
     // Device-local staging of written and atomic elements inside host imports (see
     // GuestBufferMemory.cpp): allowed only for a build whose every use records its work and then
     // calls RecordCopyBacks (a dispatch or a recorded draw), since a staged region's results reach
@@ -511,9 +564,12 @@ public:
     // build with no region outside it): its ranges, immutable while the space lives, and the
     // space's serial, by which BdaResources reuses the table buffer built for it without a
     // compare. Nothing when a region of this build is not in the space (AddressRanges then merges).
+    // `filled`: the ranges are a space table template with this build's own device addresses
+    // filled in (see CachedAddressTable); such a table equals another build's only by its serial.
     struct CachedTable {
         std::uint64_t serial;
         const std::vector<ShaderRecompiler::BdaAbi::Range>* ranges;
+        bool filled = false;
     };
     std::optional<CachedTable> CachedAddressTable() const;
     static std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>>> TrySnapshotAddressSpace() noexcept;
@@ -526,8 +582,14 @@ public:
     bool CopiedWritesOverlap(std::uint64_t address, std::size_t bytes) const;
     // Guest ranges the shader may write through descriptors, as [begin, end).
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& Writes() const { return writes; }
+    // How many of Writes() the bindings declared; the rest are the writable heap mirrors an
+    // address-storing program may store into, each noted whole (addAddressStoreSpans).
+    std::size_t DeclaredWriteCount() const { return addressStores ? declaredWrites : writes.size(); }
     // Whether any written range lives in a copied buffer, so a write-back must run once the GPU is done.
     bool HasCopiedWrites() const;
+    // Whether [begin, end) lies in one region served in place by a host import, so the GPU stores
+    // there and nothing is copied or written back.
+    bool WrittenInPlace(std::uint64_t begin, std::uint64_t end) const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
     void MarkDirectWrites(const Recorder& recorder) const;
@@ -568,6 +630,14 @@ public:
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr; }
     bool SpaceOnly() const;
+    // APS5_PROFILE_DRAW only: for a read-only address build that is not SpaceOnly, prints what keeps
+    // it off the space (the address space when it changes, each distinct per-build region and kind,
+    // a few of each per 10 s window), and every 10 s how many such builds left the space for which
+    // first reason.
+    void TraceSpaceBlockers() const;
+    // For that trace: the guest range behind a range the space copies per build, and the import and
+    // mirror records that keep it from being served in place.
+    std::string CopiedRangeWhy(std::uint64_t begin, std::uint64_t end) const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
     bool RebaseSpace();
@@ -609,6 +679,8 @@ public:
     void DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     void AddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
 
+    // What added a region's widest part (see Region::widestBytes), for the profile's top copied regions.
+    enum class RegionOrigin : std::uint8_t { Other, Written, Read, Bindless, Copied, Snapshot };
 private:
     struct Region {
         std::uint64_t begin;
@@ -674,6 +746,12 @@ private:
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
         std::shared_ptr<void> passShadow;
+        // How UploadPrepare built the region: the ranges merged into it and the widest of them (0
+        // bytes: the region itself), so a region far wider than its allocation shows its source.
+        RegionOrigin origin = RegionOrigin::Other;
+        std::uint32_t parts = 1;
+        std::uint64_t widestBegin = 0;
+        std::uint64_t widestBytes = 0;
     };
 
     // How [begin, end) lies against the space's base regions.
@@ -697,6 +775,10 @@ private:
     void addCopiedRange(const CopiedRange& range);
     // The BDA table entry of an uploaded region.
     static ShaderRecompiler::BdaAbi::Range addressRange(const Region& region);
+    // AddressRanges over the space with `own[i]` standing for regions[i] (its device address may be
+    // a template slot, see CachedAddressTable).
+    std::vector<ShaderRecompiler::BdaAbi::Range> spaceAddressRanges(std::span<const ShaderRecompiler::BdaAbi::Range> own) const;
+    std::vector<ShaderRecompiler::BdaAbi::Range> splitWrittenRanges(std::vector<ShaderRecompiler::BdaAbi::Range> result) const;
     static std::uint64_t servedEnd(const Region& region);
     static std::uint64_t inPlaceEnd(const Region& region);
     static bool addressWritable(const Region& region);
@@ -704,10 +786,14 @@ private:
     // The region of a descriptor-bound range (AddWritable/AddReadable), committed pages only. A
     // range inside a base region of the space adds nothing: the region serves it, as today's merge
     // of the two did.
-    void addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly);
+    void addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly, RegionOrigin origin);
+    // UploadPrepare merges `from` into `into`: counts its parts and keeps the widest one's range and origin.
+    static void noteMergedPart(Region& into, const Region& from);
     static bool servesView(const Region& region, std::uint64_t view);
     static bool sparseHeapCandidate(const Region& region);
     bool bindSparseMirror(Region& region, const GuestAllocations::Lease& lease);
+    template <typename Ranges>
+    void joinOverReadTraps(const Ranges& importRanges);
     // Gives a region a buffer of its own with its bytes (guest memory for host-backed and writable
     // ranges, plus the write-back's reference copy for a range a descriptor writes; else its snapshot).
     void copyRegion(Region& region, bool addressable);
@@ -783,6 +869,7 @@ private:
     void noteSpaceOwners();
     mutable std::uint64_t tableSerial = 0;
     mutable std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> tableRanges;
+    mutable bool tableFilled = false;
     // Import registry epoch when `direct` pointers were taken at acquire time; they are reused while
     // no import was destroyed since.
     std::uint64_t importsEpoch = 0;

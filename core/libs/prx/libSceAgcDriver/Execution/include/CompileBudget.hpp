@@ -349,8 +349,17 @@ public:
 
     class Idle;
 
+    struct AdmittedElsewhere {};
+
     class Background {
     public:
+        Background(CompileMemory& memory, std::uint64_t spirvBytes, AdmittedElsewhere) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current), admitted(true) {
+            std::lock_guard lock(memory.mutex);
+            ++memory.background;
+            memory.backgroundBytes += bytes;
+            current = this;
+        }
+
         Background(CompileMemory& memory, std::uint64_t spirvBytes, std::function<void()> blocked) : Background(memory, spirvBytes, std::stop_token{}, std::move(blocked)) {}
 
         Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}, std::function<void()> blocked = {}) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {

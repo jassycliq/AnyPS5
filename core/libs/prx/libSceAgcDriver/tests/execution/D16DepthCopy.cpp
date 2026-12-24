@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ClearedDepthWords.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -41,7 +42,7 @@ float D16ToD32(std::uint32_t value) {
     return static_cast<float>(value) * std::bit_cast<float>(0x37800080u);
 }
 
-std::uint32_t D16ToD24(std::uint32_t value) {
+std::uint32_t RoundedD16ToD24(std::uint32_t value) {
     return static_cast<std::uint32_t>(std::rint(static_cast<double>(D16ToD32(value)) * 16777215.0));
 }
 
@@ -80,7 +81,7 @@ void WriteU32(Buffer& buffer, const std::vector<std::uint32_t>& values) {
     std::memcpy(buffer.Bytes().data(), values.data(), values.size() * sizeof(std::uint32_t));
 }
 
-void RequireRoundTrip(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::Context& context, VkFormat depthFormat) {
+void RequireRoundTrip(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::Context& context, VkFormat depthFormat, const std::vector<std::uint32_t>& cleared) {
     const std::size_t u16Bytes = static_cast<std::size_t>(Texels) * 2u;
     const std::size_t u32Bytes = static_cast<std::size_t>(Texels) * 4u;
     Buffer input(context, u16Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -111,18 +112,19 @@ void RequireRoundTrip(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics
         }
     }
     Require(result == codes, std::string("a D16 round trip through ") + (depthFormat == VK_FORMAT_D24_UNORM_S8_UINT ? "D24" : "D32") + " changed a code");
-    if (depthFormat == VK_FORMAT_D24_UNORM_S8_UINT) {
-        for (std::uint32_t value = 0; value < 65536u; ++value) {
-            const auto expected = D16ToD24(value);
-            Require((encoded[value] & 0xffffffu) == expected, "the D16 to D24 encoding of code " + std::to_string(value) + " does not match the quantized float");
-            Require(D24ToD16(encoded[value]) == value, "the D24 to D16 decoding of code " + std::to_string(value) + " did not return the code");
-        }
-    } else {
-        for (std::uint32_t value = 0; value < 65536u; ++value) {
-            const auto expected = FloatBits(D16ToD32(value));
-            Require(encoded[value] == expected, "the D16 to D32 encoding of code " + std::to_string(value) + " does not match the quantized float");
-        }
+    const bool d24 = depthFormat == VK_FORMAT_D24_UNORM_S8_UINT;
+    std::uint32_t closedFormMisses = 0;
+    std::uint32_t encodingMisses = 0;
+    char firstMiss[192] = "";
+    for (std::uint32_t value = 0; value < 65536u; ++value) {
+        const auto closedForm = d24 ? RoundedD16ToD24(value) : FloatBits(D16ToD32(value));
+        if (closedForm != cleared[value]) ++closedFormMisses;
+        const auto word = d24 ? encoded[value] & 0xffffffu : encoded[value];
+        if (word != cleared[value] && encodingMisses++ == 0) std::snprintf(firstMiss, sizeof(firstMiss), "code %u is encoded as 0x%08x, but a clear to that code stores 0x%08x", value, word, cleared[value]);
+        if (d24) Require(D24ToD16(encoded[value]) == value, "the D24 to D16 decoding of code " + std::to_string(value) + " did not return the code");
     }
+    std::printf("D16 to %s: %u of 65536 codes are encoded differently from what a clear to them stores; rounding the quantized float differs from the clear for %u\n", d24 ? "D24" : "D32", encodingMisses, closedFormMisses);
+    Require(encodingMisses == 0, std::string("the D16 to ") + (d24 ? "D24" : "D32") + " encoding differs from a clear for " + std::to_string(encodingMisses) + " codes; " + firstMiss);
 }
 
 void RequireD24Rounding(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::Context& context) {
@@ -151,7 +153,7 @@ void RequireD24Rounding(AgcDriver::VulkanDevice& device, const AgcDriver::Graphi
     for (std::uint32_t index = 0; index < valuesCount; ++index) Require(result[index] == D24ToD16(values[index]), "the D24 to D16 conversion of texel " + std::to_string(index) + " differs from the exact normalized value");
 }
 
-void RequireOffsetRectangles(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::Context& context, VkFormat depthFormat) {
+void RequireOffsetRectangles(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::Context& context, VkFormat depthFormat, const std::vector<std::uint32_t>& cleared) {
     constexpr std::uint32_t sourceWords = 64;
     constexpr std::uint32_t destinationWords = 64;
     Buffer input(context, sourceWords * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -212,7 +214,7 @@ void RequireOffsetRectangles(AgcDriver::VulkanDevice& device, const AgcDriver::G
             for (std::uint32_t column = 0; column < width; ++column) {
                 const auto packed = source[sourceOffset / 4u + row * (sourcePitch / 4u) + column / 2u];
                 const auto value = (packed >> ((column & 1u) * 16u)) & 0xffffu;
-                expected[destinationOffset / 4u + row * (destinationRow / 4u) + column] = D16ToD24(value);
+                expected[destinationOffset / 4u + row * (destinationRow / 4u) + column] = cleared[value];
             }
         }
     };
@@ -283,7 +285,7 @@ void RequireD32Rounding(AgcDriver::VulkanDevice& device, const AgcDriver::Graphi
     }
 }
 
-void RequireOddWidth(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::Context& context, VkFormat depthFormat) {
+void RequireOddWidth(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::Context& context, VkFormat depthFormat, const std::vector<std::uint32_t>& cleared) {
     constexpr std::uint32_t oddWidth = 255;
     constexpr std::uint32_t rows = 17;
     constexpr VkDeviceSize sourceOffset = 4;
@@ -315,8 +317,7 @@ void RequireOddWidth(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics:
     std::memcpy(result.data(), output.Bytes().data() + destinationOffset, result.size() * sizeof(std::uint32_t));
     for (std::size_t index = 0; index < values.size(); ++index) {
         if (depthFormat == VK_FORMAT_D24_UNORM_S8_UINT) {
-            const auto expected = D16ToD24(values[index]);
-            Require((result[index] & 0xffffffu) == expected, "an odd-width D16 to D24 conversion differs at texel " + std::to_string(index));
+            Require((result[index] & 0xffffffu) == cleared[values[index]], "an odd-width D16 to D24 conversion differs at texel " + std::to_string(index));
         } else {
             Require(D32ToD16(std::bit_cast<float>(result[index])) == values[index], "an odd-width D16 to D32 conversion does not return its code at texel " + std::to_string(index));
         }
@@ -497,14 +498,23 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         Require(context.detiler != nullptr, "the test device has no texture detiler");
-        RequireRoundTrip(*device, context, VK_FORMAT_D24_UNORM_S8_UINT);
-        RequireRoundTrip(*device, context, VK_FORMAT_D32_SFLOAT_S8_UINT);
+        const auto depthAttachment = [&](VkFormat format) {
+            VkFormatProperties properties{};
+            context.formatProperties(context.physical, format, &properties);
+            return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u;
+        };
+        for (const auto format : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
+            if (!depthAttachment(format)) {
+                std::printf("D16 to vk format %d skipped: it is not a depth attachment format here\n", static_cast<int>(format));
+                continue;
+            }
+            const auto cleared = ClearedDepthWords(context, format);
+            RequireRoundTrip(*device, context, format, cleared);
+            RequireOddWidth(*device, context, format, cleared);
+            RequireOffsetRectangles(*device, context, format, cleared);
+        }
         RequireD24Rounding(*device, context);
         RequireD32Rounding(*device, context);
-        RequireOddWidth(*device, context, VK_FORMAT_D24_UNORM_S8_UINT);
-        RequireOddWidth(*device, context, VK_FORMAT_D32_SFLOAT_S8_UINT);
-        RequireOffsetRectangles(*device, context, VK_FORMAT_D24_UNORM_S8_UINT);
-        RequireOffsetRectangles(*device, context, VK_FORMAT_D32_SFLOAT_S8_UINT);
         RequireTightPitchedBounds(*device, context);
         RequireNestedValidationStopsLaterBatches(context);
         RequireNonfiniteFault(*device, context);

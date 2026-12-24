@@ -29,6 +29,8 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_write_tracking_mark_order PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        add_test(NAME agc_write_tracking_mapper_window COMMAND agc_write_tracking_tests --mapper-window)
+        set_tests_properties(agc_write_tracking_mapper_window PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
         add_test(NAME agc_write_tracking_metadata_commit COMMAND agc_write_tracking_tests --metadata-commit)
         set_tests_properties(agc_write_tracking_metadata_commit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
         add_test(NAME agc_write_tracking_cpu_write_pin COMMAND agc_write_tracking_tests --cpu-write-pin)

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ComputePrewarm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
@@ -74,6 +75,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
     try {
         auto handle = ShaderRecompiler::PrepareShader(request, preparation);
         if (!inputDump.empty()) std::fprintf(stderr, "[prepare-input] end %s\n", inputDump.c_str());
+        if (request.shader.stage == ShaderRecompiler::ShaderStage::Compute) ComputePrewarm::Offer(request, handle);
         return handle;
     } catch (...) {
         failure = std::current_exception();

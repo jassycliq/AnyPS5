@@ -670,6 +670,43 @@ void ReleaseThatFitsTheRunWithItsOwnImportRebuilds() {
     Expect(counted.rebuiltGrowth == 1 && counted.rebuiltGrowthRelease == 1 && counted.releasesWithoutRoom == 0, "a release that made room for the refused run through its own import did not wake one growth rebuild: " + std::to_string(counted.rebuiltGrowth) + " growth rebuilds, " + std::to_string(counted.rebuiltGrowthRelease) + " after a release, " + std::to_string(counted.releasesWithoutRoom) + " releases without room");
 }
 
+void JoinOverItsOwnImportsCountsThemOnce() {
+    constexpr std::uint64_t budget = 3 * RangeBytes;
+    const RestoreBudget restore;
+    struct RestoreWindow {
+        ~RestoreWindow() { SetHostImportWindow(0); }
+    } window;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    ActiveRecorder active;
+    auto& recorder = *active.recorder;
+    SetHostImportWindow(RangeBytes);
+    SetHostImportBudget(budget);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto* low = HostImportFor(context, heap.Address(), 4096);
+        const auto* high = HostImportFor(context, heap.Address(RangeBytes), 4096);
+        Expect(low != nullptr && high != nullptr && low != high && low->bytes == RangeBytes && high->bytes == RangeBytes, "the two allocations were not imported on their own");
+        if (low == nullptr || high == nullptr || low == high) return;
+        const auto* joined = HostImportJoinedFor(context, heap.Address(RangeBytes - 64), 128);
+        Expect(joined != nullptr && joined->base == heap.Address() && joined->bytes == 2 * RangeBytes, "a join whose pages its two replaced imports already pin was refused at a budget that holds those pages once");
+        Expect(HostImportCounters().retiredPinnedBytes == 2 * RangeBytes, "the imports the join replaced were not held as retired and pinned while the recorder is active: " + std::to_string(HostImportCounters().retiredPinnedBytes));
+        recorder.Commands();
+        recorder.Submit();
+    }
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.Sync();
+    }
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(HostImportCounters().retiredPinnedBytes == 0, "the imports the join replaced were not released when the recorder completed");
+    }
+    ClearHostImports(context.device);
+}
+
 void RepeatedPromotionsStayInTheBudget() {
     constexpr std::uint64_t budget = 4 * RangeBytes;
     const RestoreBudget restore;
@@ -778,6 +815,7 @@ int main() {
         ReleaseThatFitsOnlyAPieceRebuilds();
         ReleaseBesideAFailedPieceKeepsTheSpace();
         ReleaseBesideAMisalignedPieceKeepsTheSpace();
+        JoinOverItsOwnImportsCountsThemOnce();
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();

@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DrawStatistics.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -222,6 +223,14 @@ extern "C" void AgcDriverResetReplayQueueState_nid_no_patch() {
 
 extern "C" void AgcDriverCheckFailure_nid_postfix() {
     AgcDriver::DriverDetail::Driver::Get().CheckFailure();
+}
+
+extern "C" void AgcDriverSetHostImportBudget_nid_postfix(std::uint64_t bytes) {
+    AgcDriver::Graphics::SetHostImportBudget(bytes);
+}
+
+extern "C" std::uint64_t AgcDriverHostImportBudget_nid_postfix() {
+    return AgcDriver::Graphics::HostImportCounters().budgetBytes;
 }
 
 extern "C" void AgcDriverWaitForPipelineJournal_nid_postfix() {

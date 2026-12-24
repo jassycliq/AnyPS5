@@ -533,6 +533,7 @@ struct TableCounters {
     std::atomic<std::uint64_t> reusedCompared{0};
     std::atomic<std::uint64_t> layoutOnly{0};
     std::atomic<std::uint64_t> layoutReused{0};
+    std::atomic<std::uint64_t> layoutVouched{0};
     std::atomic<std::uint64_t> nanoseconds{0};
     std::atomic<long long> lastReport{0};
 };
@@ -556,6 +557,7 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> decodesShared{0};
     std::atomic<std::uint64_t> columnHits{0};
     std::atomic<std::uint64_t> columnInsertions{0};
+    std::atomic<std::uint64_t> layoutVouched{0};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -588,10 +590,10 @@ void reportTables() {
         skips += " " + std::string(NarrowSkipNames[reason]) + "=" + std::to_string(count);
         if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + (TableKeyScanFixed() ? std::to_string(*TableKeyScanFixed()) : std::string("unset")) + ")";
     }
-    ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %llu layout-only bindless columns (%llu reused), %.1f ms\n",
+    ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %llu layout-only bindless columns (%llu reused, %llu of them vouched by a write stamp), %.1f ms\n",
         static_cast<unsigned long long>(snapshots), static_cast<unsigned long long>(counters.tables.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.keys.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.selected.exchange(0, std::memory_order_relaxed)), poison.empty() ? " none" : poison.c_str(),
         static_cast<unsigned long long>(counters.narrowed.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.narrowSkipped.exchange(0, std::memory_order_relaxed)), skips.empty() ? "" : ":", skips.c_str(), static_cast<unsigned long long>(counters.reusedUnwritten.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.reusedCompared.exchange(0, std::memory_order_relaxed)),
-        static_cast<unsigned long long>(counters.layoutOnly.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.layoutReused.exchange(0, std::memory_order_relaxed)), static_cast<double>(counters.nanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6);
+        static_cast<unsigned long long>(counters.layoutOnly.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.layoutReused.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.layoutVouched.exchange(0, std::memory_order_relaxed)), static_cast<double>(counters.nanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6);
 }
 
 enum class RecordState : std::uint8_t { OutsideDomain, Read, Unmapped, Carried };
@@ -695,6 +697,7 @@ bool BindlessLayoutOnly() {
 
 struct LayoutMemo {
     ColumnKey key;
+    SrtWriteStamp stamp;
     std::vector<std::pair<std::uint64_t, bool>> pages;
     std::vector<std::pair<std::uint64_t, bool>> words;
     ColumnContents contents;
@@ -1272,6 +1275,17 @@ private:
         parentScans.push_back({std::move(scan), records.base, records.size, records.keys});
     }
 
+    bool LayoutOnlyColumn(const TableColumn& column, std::uint32_t source) const {
+        if (!runtime.bindlessImages || !BindlessLayoutOnly() || column.buffer || column.sampler || column.indirect) return false;
+        bool used = false;
+        for (std::uint32_t resource = 0; resource < plan.info.images.size(); ++resource) {
+            if (plan.info.images[resource].source != source) continue;
+            if (!ResourceMaterializer::BindlessImage(plan.info, plan.stage, resource)) return false;
+            used = true;
+        }
+        return used && std::ranges::none_of(plan.info.samplers, [&](const SamplerResource& sampler) { return sampler.source == source; });
+    }
+
     std::optional<std::uint64_t> Chase(std::uint64_t pointer, const PointerChase& chase) {
         if (chase.direct) {
             const auto low = ImageTableAbi::ScalarAddressDword(pointer, chase.offset, chase.immediate);
@@ -1331,17 +1345,6 @@ private:
             }
             frontier = std::move(reached);
         }
-    }
-
-    bool LayoutOnlyColumn(const TableColumn& column, std::uint32_t source) const {
-        if (!runtime.bindlessImages || !BindlessLayoutOnly() || !column.address || column.buffer || column.sampler || column.indirect) return false;
-        bool used = false;
-        for (std::uint32_t resource = 0; resource < plan.info.images.size(); ++resource) {
-            if (plan.info.images[resource].source != source) continue;
-            if (!ResourceMaterializer::BindlessImage(plan.info, plan.stage, resource)) return false;
-            used = true;
-        }
-        return used && std::ranges::none_of(plan.info.samplers, [&](const SamplerResource& sampler) { return sampler.source == source; });
     }
 
     void ReadColumn(const TableColumn& column, ColumnRecords& records, std::uint32_t limit, bool layoutOnly) {
@@ -1518,6 +1521,7 @@ private:
             if ((address & ~(PageBytes - 1u)) != checkedPage) {
                 checkedPage = address & ~(PageBytes - 1u);
                 checkedAccessible = PageAccessible(address, records.base, end);
+                if (checks != nullptr) checks->pages.emplace_back(checkedPage, checkedAccessible);
             }
             return checkedAccessible;
         };
@@ -1629,20 +1633,24 @@ private:
         records.words.assign(records.keys, 0u);
         const bool memoized = TableSnapshotReuse() && records.keys != 0u;
         const auto key = KeyOf(column, records);
-        if (memoized && ReuseLayout(key, records)) return;
+        const auto vouchedBytes = memoized && !column.address && records.size != 0u ? std::min<std::uint64_t>(records.size, static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys) * column.stride + column.dwordCount * 4u) : 0u;
+        if (vouchedBytes != 0u && VouchedLayout(key, records, vouchedBytes)) return;
+        const auto stamp = vouchedBytes != 0u && runtime.stampWrites != nullptr ? runtime.stampWrites(runtime.userContext, records.base, vouchedBytes) : SrtWriteStamp{};
+        if (memoized && ReuseLayout(key, records, stamp)) return;
         LayoutChecks checks;
         const auto walk = WalkColumn(column, records, &checks);
         IndexRecords(column, records, walk, nullptr);
-        const bool ranged = walk.low < walk.high;
+        const bool ranged = column.address && walk.low < walk.high;
         if (ranged) tables.ranges.emplace_back(walk.low, walk.high - walk.low);
         MergeReadRanges(records);
         Seal(records);
-        if (memoized) RememberLayout(key, records, std::move(checks), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
+        if (memoized) RememberLayout(key, records, std::move(checks), ranged ? walk.low : 0u, ranged ? walk.high : 0u, stamp);
     }
 
     bool LayoutHolds(const LayoutMemo& memo) {
+        const auto end = memo.key.base + memo.key.size;
         for (const auto& [page, accessible] : memo.pages) {
-            if (WholePageAccessible(page) != accessible) return false;
+            if ((memo.key.address ? WholePageAccessible(page) : PageAccessible(page, memo.key.base, end)) != accessible) return false;
         }
         for (const auto& [address, accessible] : memo.words) {
             if (Accessible(address, sizeof(std::uint32_t)) != accessible) return false;
@@ -1650,20 +1658,36 @@ private:
         return true;
     }
 
-    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records) {
+    bool VouchedLayout(const ColumnKey& key, ColumnRecords& records, std::uint64_t bytes) {
+        if (runtime.unchangedSince == nullptr) return false;
+        auto& memos = LayoutMemos();
+        const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
+        if (found == memos.end() || found->stamp.generation == 0u || !runtime.unchangedSince(runtime.userContext, key.base, bytes, found->stamp)) return false;
+        tableCounters().layoutVouched.fetch_add(1, std::memory_order_relaxed);
+        tableReuseTotals().layoutVouched.fetch_add(1, std::memory_order_relaxed);
+        ShareLayout(memos, found, records);
+        return true;
+    }
+
+    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records, const SrtWriteStamp& stamp) {
         auto& memos = LayoutMemos();
         const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
         if (found == memos.end() || !LayoutHolds(*found)) return false;
+        found->stamp = stamp;
+        ShareLayout(memos, found, records);
+        return true;
+    }
+
+    void ShareLayout(std::vector<LayoutMemo>& memos, std::vector<LayoutMemo>::iterator found, ColumnRecords& records) {
         records.contents = found->contents;
         records.sealed = true;
         if (found->low < found->high) tables.ranges.emplace_back(found->low, found->high - found->low);
         tableCounters().layoutReused.fetch_add(1, std::memory_order_relaxed);
         tableReuseTotals().layoutShared.fetch_add(1, std::memory_order_relaxed);
         std::rotate(memos.begin(), found, found + 1);
-        return true;
     }
 
-    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, LayoutChecks&& checks, std::uint64_t low, std::uint64_t high) {
+    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, LayoutChecks&& checks, std::uint64_t low, std::uint64_t high, const SrtWriteStamp& stamp) {
         auto& memos = LayoutMemos();
         auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
         if (found == memos.end()) found = memos.emplace(memos.end());
@@ -1672,6 +1696,7 @@ private:
         std::sort(checks.words.begin(), checks.words.end());
         checks.words.erase(std::unique(checks.words.begin(), checks.words.end()), checks.words.end());
         found->key = key;
+        found->stamp = stamp;
         found->pages = std::move(checks.pages);
         found->words = std::move(checks.words);
         found->contents = records.contents;
@@ -3272,6 +3297,186 @@ BindlessInterfaceRegistry& bindlessInterfaces() {
     return registry;
 }
 
+enum class BindlessFactsKind : std::uint8_t { Samplers, Runs };
+
+struct BindlessColumnFacts {
+    std::vector<std::array<std::uint32_t, BindlessImageAbi::Table::SamplerWords>> samplers;
+    std::uint32_t stride = 0;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> runs;
+};
+
+struct BindlessFactsEntry {
+    BindlessFactsKind kind = BindlessFactsKind::Samplers;
+    SharedValues<std::uint32_t> codes;
+    SharedValues<DescriptorValue> words;
+    std::uint64_t codesHash = 0;
+    std::uint64_t wordsHash = 0;
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    bool pointer = false;
+    bool indirect = false;
+    std::uint32_t addend = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t dwords = 0;
+    std::vector<std::uint64_t> addresses;
+    std::shared_ptr<const BindlessColumnFacts> facts;
+    std::uint64_t bytes = 0;
+};
+
+struct BindlessFactsCache {
+    static constexpr std::size_t MaxEntries = 32;
+    static constexpr std::uint64_t MaxBytes = 64ull << 20u;
+    std::mutex mutex;
+    std::vector<std::shared_ptr<const BindlessFactsEntry>> entries;
+    std::uint64_t bytes = 0;
+    std::atomic<std::uint64_t> identityHits{0};
+    std::atomic<std::uint64_t> contentHits{0};
+    std::atomic<std::uint64_t> built{0};
+    std::atomic<std::uint64_t> mismatches{0};
+};
+
+BindlessFactsCache& bindlessFactsCache() {
+    static BindlessFactsCache cache;
+    return cache;
+}
+
+bool bindlessFactsLayout(const BindlessFactsEntry& entry, BindlessFactsKind kind, const ImageTableColumnSnapshot& column) {
+    if (entry.kind != kind) return false;
+    if (kind == BindlessFactsKind::Samplers) return true;
+    return entry.base == column.base && entry.size == column.size && entry.pointer == column.pointer && entry.indirect == column.indirect && entry.addend == column.addend && entry.stride == column.stride && entry.offset == column.offset && entry.dwords == column.dwords && (!column.indirect || entry.addresses == column.addresses);
+}
+
+BindlessColumnFacts bindlessSamplerFacts(const ImageTableColumnSnapshot& column) {
+    const auto mask = static_cast<std::uint8_t>((1u << BindlessImageAbi::Table::SamplerWords) - 1u);
+    std::vector<bool> referenced(column.words.size(), false);
+    for (const auto code : column.codes) {
+        if ((code & ImageTableAbi::PoisonFlag) == 0u && code < column.words.size()) referenced[code] = true;
+    }
+    BindlessColumnFacts facts;
+    for (std::size_t code = 0; code < referenced.size(); ++code) {
+        const auto& value = column.words[code];
+        if (!referenced[code] || (value.availableDwordMask & mask) != mask) continue;
+        auto& sampler = facts.samplers.emplace_back();
+        std::copy_n(value.dwords.begin(), sampler.size(), sampler.begin());
+    }
+    std::sort(facts.samplers.begin(), facts.samplers.end());
+    facts.samplers.erase(std::unique(facts.samplers.begin(), facts.samplers.end()), facts.samplers.end());
+    return facts;
+}
+
+BindlessColumnFacts bindlessRunFacts(const ImageTableColumnSnapshot& column) {
+    const auto dwords = column.dwords;
+    const auto mask = static_cast<std::uint8_t>((1u << dwords) - 1u);
+    const auto readable = [&](std::uint32_t key) {
+        const auto code = column.codes[key];
+        return (code & ImageTableAbi::PoisonFlag) == 0u && code < column.words.size() && (column.words[code].availableDwordMask & mask) == mask;
+    };
+    const auto address = [&](std::uint32_t key) -> std::optional<std::uint64_t> {
+        if (column.indirect) return key < column.addresses.size() && column.addresses[key] != 0u ? std::optional<std::uint64_t>(column.addresses[key]) : std::nullopt;
+        const std::uint32_t offset = column.addend + key * column.stride;
+        if (column.pointer) {
+            const auto found = ImageTableAbi::ScalarAddressDword(column.base, offset, column.offset);
+            return found.has_value() && (*found & 3u) == 0u ? found : std::nullopt;
+        }
+        const auto dword = ImageTableAbi::ScalarBufferDword(offset, column.offset, column.size);
+        if (!dword.has_value()) return std::nullopt;
+        for (std::uint32_t next = 1u; next < dwords; ++next) {
+            const auto following = ImageTableAbi::ScalarBufferDword(offset, column.offset + next * 4u, column.size);
+            if (!following.has_value() || *following != *dword + next * 4u) return std::nullopt;
+        }
+        return column.base + *dword;
+    };
+    BindlessColumnFacts facts;
+    const bool linear = !column.indirect && column.stride >= dwords * 4u && column.stride % 4u == 0u;
+    facts.stride = linear ? column.stride : BindlessImageAbi::Table::DescriptorWords * 4u;
+    std::uint64_t first = 0;
+    std::uint32_t count = 0;
+    const auto flush = [&] {
+        if (count != 0u) facts.runs.emplace_back(first, count);
+        count = 0;
+    };
+    for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
+        const auto at = readable(key) ? address(key) : std::nullopt;
+        if (!at.has_value()) {
+            flush();
+            continue;
+        }
+        if (count != 0u && *at == first + static_cast<std::uint64_t>(count) * facts.stride) {
+            ++count;
+            continue;
+        }
+        flush();
+        first = *at;
+        count = 1;
+    }
+    flush();
+    return facts;
+}
+
+std::shared_ptr<const BindlessColumnFacts> bindlessColumnFacts(BindlessFactsKind kind, const ImageTableColumnSnapshot& column) {
+    auto& cache = bindlessFactsCache();
+    {
+        std::lock_guard lock(cache.mutex);
+        for (auto entry = cache.entries.begin(); entry != cache.entries.end(); ++entry) {
+            if (!(*entry)->codes.Shares(column.codes) || !(*entry)->words.Shares(column.words) || !bindlessFactsLayout(**entry, kind, column)) continue;
+            std::rotate(cache.entries.begin(), entry, std::next(entry));
+            cache.identityHits.fetch_add(1, std::memory_order_relaxed);
+            return cache.entries.front()->facts;
+        }
+    }
+    const auto remember = [&](std::shared_ptr<const BindlessFactsEntry> entry) {
+        std::lock_guard lock(cache.mutex);
+        cache.bytes += entry->bytes;
+        cache.entries.insert(cache.entries.begin(), std::move(entry));
+        while (cache.entries.size() > 1u && (cache.entries.size() > BindlessFactsCache::MaxEntries || cache.bytes > BindlessFactsCache::MaxBytes)) {
+            cache.bytes -= cache.entries.back()->bytes;
+            cache.entries.pop_back();
+        }
+    };
+    const auto codesHash = column.codes.Hash();
+    const auto wordsHash = column.words.Hash();
+    std::vector<std::shared_ptr<const BindlessFactsEntry>> candidates;
+    {
+        std::lock_guard lock(cache.mutex);
+        for (const auto& entry : cache.entries) {
+            if (entry->codesHash == codesHash && entry->wordsHash == wordsHash && entry->codes.size() == column.codes.size() && entry->words.size() == column.words.size() && bindlessFactsLayout(*entry, kind, column)) candidates.push_back(entry);
+        }
+    }
+    for (const auto& candidate : candidates) {
+        if (!(candidate->codes == column.codes) || !(candidate->words == column.words)) continue;
+        auto alias = std::make_shared<BindlessFactsEntry>(*candidate);
+        alias->codes = column.codes;
+        alias->words = column.words;
+        remember(std::move(alias));
+        cache.contentHits.fetch_add(1, std::memory_order_relaxed);
+        return candidate->facts;
+    }
+    auto entry = std::make_shared<BindlessFactsEntry>();
+    entry->kind = kind;
+    entry->codes = column.codes;
+    entry->words = column.words;
+    entry->codesHash = codesHash;
+    entry->wordsHash = wordsHash;
+    if (kind == BindlessFactsKind::Runs) {
+        entry->base = column.base;
+        entry->size = column.size;
+        entry->pointer = column.pointer;
+        entry->indirect = column.indirect;
+        entry->addend = column.addend;
+        entry->stride = column.stride;
+        entry->offset = column.offset;
+        entry->dwords = column.dwords;
+        if (column.indirect) entry->addresses = column.addresses;
+    }
+    auto facts = std::make_shared<const BindlessColumnFacts>(kind == BindlessFactsKind::Samplers ? bindlessSamplerFacts(column) : bindlessRunFacts(column));
+    entry->bytes = sizeof(BindlessFactsEntry) + sizeof(BindlessColumnFacts) + column.codes.size() * sizeof(std::uint32_t) + column.words.size() * sizeof(DescriptorValue) + entry->addresses.size() * sizeof(std::uint64_t) + facts->samplers.size() * sizeof(facts->samplers[0]) + facts->runs.size() * sizeof(facts->runs[0]);
+    entry->facts = facts;
+    remember(std::move(entry));
+    cache.built.fetch_add(1, std::memory_order_relaxed);
+    return facts;
+}
+
 }
 
 bool ResourceMaterializer::BindlessCandidate(const ImageResource& image, IrShaderStage stage) {
@@ -3342,7 +3547,7 @@ std::shared_ptr<const BindlessInterface> ResourceMaterializer::FindBindlessInter
     return found != registry.interfaces.end() ? found->second : nullptr;
 }
 
-std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessTables(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot) {
+std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessTablesReference(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot) {
     namespace Abi = ImageTableAbi;
     namespace Bindless = BindlessImageAbi;
     constexpr std::uint32_t DescriptorBytes = Bindless::Table::DescriptorWords * 4u;
@@ -3440,6 +3645,67 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
     out.reserve(runs.size());
     for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), runUses, std::get<3>(run)});
     return out;
+}
+
+std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessTables(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot) {
+    namespace Bindless = BindlessImageAbi;
+    static const bool facts = std::getenv("APS5_NO_BINDLESS_FACTS") == nullptr;
+    static const bool verify = std::getenv("APS5_VERIFY_BINDLESS_FACTS") != nullptr;
+    if (!facts) return BindlessTablesReference(info, stage, snapshot);
+    const auto& columns = snapshot.tables.tables;
+    std::map<std::uint32_t, std::set<Bindless::TableUse>> uses;
+    for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
+        if (!BindlessImage(info, stage, resource)) continue;
+        const auto& image = info.images[resource];
+        if (image.table >= columns.size() || columns[image.table].fault != 0u) continue;
+        const auto id = BindlessInterfaceId(image, info.runtimeImageModes[resource]);
+        auto& tableUses = uses[image.table];
+        for (const auto& pair : info.sampledPairs) {
+            if (pair.image != resource) continue;
+            const auto& sampler = info.samplers.at(pair.sampler);
+            if (sampler.table == NoTable) {
+                Bindless::TableUse use{id, Bindless::DirectSamplerClass, {}};
+                std::copy_n(snapshot.samplers.at(pair.sampler).dwords.begin(), use.sampler.size(), use.sampler.begin());
+                tableUses.insert(use);
+                continue;
+            }
+            if (sampler.table >= columns.size() || columns[sampler.table].fault != 0u) continue;
+            const auto samplerFacts = bindlessColumnFacts(BindlessFactsKind::Samplers, columns[sampler.table]);
+            for (const auto& words : samplerFacts->samplers) tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, words});
+            if (!columns[sampler.table].pointerKeyed) tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, {}});
+        }
+        if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
+    }
+    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, Bindless::TableUses> runs;
+    for (const auto& [table, tableUses] : uses) {
+        if (tableUses.empty()) continue;
+        const auto& column = columns[table];
+        const auto dwords = column.dwords;
+        if (dwords == 0u || dwords > Bindless::Table::DescriptorWords) continue;
+        const auto columnFacts = bindlessColumnFacts(BindlessFactsKind::Runs, column);
+        const Bindless::TableUses shared(std::vector<Bindless::TableUse>(tableUses.begin(), tableUses.end()));
+        for (const auto& [first, count] : columnFacts->runs) {
+            const auto [run, inserted] = runs.try_emplace({first, count, columnFacts->stride, dwords}, shared);
+            if (inserted || run->second == shared) continue;
+            std::vector<Bindless::TableUse> combined;
+            std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
+            run->second = Bindless::TableUses(std::move(combined));
+        }
+    }
+    std::vector<Bindless::TableRegistration> out;
+    out.reserve(runs.size());
+    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), runUses, std::get<3>(run)});
+    if (!verify) return out;
+    auto reference = BindlessTablesReference(info, stage, snapshot);
+    if (out == reference) return out;
+    const auto index = bindlessFactsCache().mismatches.fetch_add(1, std::memory_order_relaxed);
+    if (index < 20u) std::fprintf(stderr, "[recompile] bindless facts mismatch %llu: shader 0x%llx differs, %zu registrations against %zu\n", static_cast<unsigned long long>(index + 1u), static_cast<unsigned long long>(snapshot.tables.shader), out.size(), reference.size());
+    return reference;
+}
+
+BindlessFactsCounts ResourceMaterializer::BindlessFacts() {
+    auto& cache = bindlessFactsCache();
+    return {cache.identityHits.load(std::memory_order_relaxed), cache.contentHits.load(std::memory_order_relaxed), cache.built.load(std::memory_order_relaxed), cache.mismatches.load(std::memory_order_relaxed)};
 }
 
 namespace {
@@ -4027,7 +4293,9 @@ ImageModeList ResourceMaterializer::SharedRuntimeImageModes(const ImageResource&
             if (auto modes = found->second.lock()) return ImageModeList(std::move(modes));
         }
     }
-    auto built = std::make_unique<const ImageModes>(runtimeImageModes(image, key.gcn));
+    auto fitted = runtimeImageModes(image, key.gcn);
+    fitted.shrink_to_fit();
+    auto built = std::make_unique<const ImageModes>(std::move(fitted));
     std::shared_ptr<const ImageModes> modes(built.release(), [key](const ImageModes* released) {
         {
             auto& owner = imageModeCache();
@@ -4224,6 +4492,9 @@ void buildCompactPlan(IrResourcePlan& plan) {
             compact.phiBlockIds.push_back(plan.blockStorage[index]->Id());
         }
         compact.values.reserve(plan.valueStorage.Size());
+        std::size_t argumentCount = 0;
+        for (const auto& stored : plan.valueStorage) argumentCount += stored.ArgumentCount();
+        compact.arguments.reserve(argumentCount);
         for (std::size_t valueIndex = 0; valueIndex < plan.valueStorage.Size(); ++valueIndex) {
             const auto* value = &plan.valueStorage[valueIndex];
             if (value->Id() != valueIndex || value->IsIdentity() || value->ArgumentCount() > 0xffu) return;
@@ -4432,7 +4703,7 @@ std::uint64_t ResourceMaterializer::SpecializationNanoseconds() {
 
 ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     auto& totals = tableReuseTotals();
-    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.columnInsertions.load(std::memory_order_relaxed)};
+    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.columnInsertions.load(std::memory_order_relaxed), totals.layoutVouched.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t ResourceMaterializer::EvaluateNanoseconds() {

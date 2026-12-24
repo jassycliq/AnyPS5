@@ -44,6 +44,7 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Pthread/src/GuestTlsMacOs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Pthread/src/Rwlock.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Pthread/src/Sem.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Pthread/src/WaitNotes.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Pthread/src/MainThreadMacOs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Pthread/Posix/Atfork.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Pthread/Posix/Attr.cpp
@@ -1510,7 +1511,9 @@ if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
         add_test_executable(semaphore_trace_tests
             ${LIBS_INCLUDE_DIR}/tests/SemaphoreTrace.cpp
+            ${LIBS_INCLUDE_DIR}/tests/WaitNotesStandalone.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Semaphore/src/Semaphore.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Pthread/src/WaitNotes.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Time/TimedWait.cpp)
         target_include_directories(semaphore_trace_tests PRIVATE ${LIBS_INCLUDE_DIR})
         find_package(Threads REQUIRED)

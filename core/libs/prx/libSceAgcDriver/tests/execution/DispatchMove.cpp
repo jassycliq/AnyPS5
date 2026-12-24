@@ -63,11 +63,26 @@ alignas(256) constexpr std::array<std::uint32_t, 15> Code{
     0xbf810000u,
 };
 
-alignas(256) constexpr auto UnsignedShortCode = [] {
-    auto code = Code;
-    code[4] = 0xe0281000u;
-    return code;
-}();
+constexpr std::array<std::uint32_t, 15> RawCode(std::uint32_t added) {
+    return {
+        Vop2(0x1au, 1u, 0x82u, 0u),
+        0xf4080100u, 0xfa000000u,
+        0xbf8cc07fu,
+        0xe0301000u, BufferOperands,
+        0xbf8c3f70u,
+        0xf4080100u, 0xfa000010u,
+        0xbf8cc07fu,
+        Vop2(0x25u, 2u, 0xffu, 2u), added,
+        0xe0701000u, BufferOperands,
+        0xbf810000u,
+    };
+}
+
+// Code with other constants, so that each shared-module case starts without a template.
+constexpr std::uint32_t SharedConstantUnalignedFirst = 0x00030000u;
+constexpr std::uint32_t SharedConstantAlignedFirst = 0x00050000u;
+alignas(256) constexpr std::array<std::uint32_t, 15> SharedCodeUnalignedFirst = RawCode(SharedConstantUnalignedFirst);
+alignas(256) constexpr std::array<std::uint32_t, 15> SharedCodeAlignedFirst = RawCode(SharedConstantAlignedFirst);
 
 alignas(256) constexpr std::array<std::uint32_t, 16> ScalarCode{
     Vop2(0x1au, 1u, 0x82u, 0u),
@@ -82,6 +97,12 @@ alignas(256) constexpr std::array<std::uint32_t, 16> ScalarCode{
     0xe0701000u, BufferOperands,
     0xbf810000u,
 };
+
+alignas(256) constexpr auto UnsignedShortCode = [] {
+    auto code = Code;
+    code[4] = 0xe0281000u;
+    return code;
+}();
 
 class GuestBlock {
 public:
@@ -148,7 +169,7 @@ void Reset(std::uint32_t* output) {
     std::fill(output, output + Words, Sentinel);
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const void* input, std::uint32_t inputBytes, const std::uint32_t* output, std::span<const std::uint32_t> code = Code) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const void* input, std::uint32_t inputBytes, const std::uint32_t* output, std::span<const std::uint32_t> code = Code, bool useCache = false) {
     const auto in = BufferDescriptor(input, inputBytes);
     const auto out = BufferDescriptor(output, Bytes);
     std::copy(in.begin(), in.end(), Table.begin());
@@ -164,7 +185,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
         device.Target(),
         {0, 0, 0, 128}
     };
-    request.useCache = false;
+    request.useCache = useCache;
     return ShaderRecompiler::Recompile(request);
 }
 
@@ -342,12 +363,32 @@ void ProbeRegionNeighbour(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
 }
 
 struct Step {
-    std::uint64_t checked, exact, moved, refused, rebuilt, kept, served;
+    std::uint64_t checked, exact, moved, refused, rebuilt, kept, served, filtered;
 };
 
 Step Since(const AgcDriver::VulkanDevice::DispatchMoveCount& before) {
     const auto now = AgcDriver::VulkanDevice::DispatchMoveCounts();
-    return {now.checked - before.checked, now.exact - before.exact, now.moved - before.moved, now.refused - before.refused, now.rebuilt - before.rebuilt, now.kept - before.kept, now.served - before.served};
+    return {now.checked - before.checked, now.exact - before.exact, now.moved - before.moved, now.refused - before.refused, now.rebuilt - before.rebuilt, now.kept - before.kept, now.served - before.served, now.filtered - before.filtered};
+}
+
+bool RuntimeBufferAlignment() {
+    return std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") == nullptr;
+}
+
+std::uint32_t LoadDword(const std::uint8_t* where) {
+    std::uint32_t value = 0;
+    std::copy(where, where + 4, reinterpret_cast<std::uint8_t*>(&value));
+    return value;
+}
+
+// The programs read with a raw buffer_load_dword, which drops the two low bits of a base off a
+// DWORD boundary (the console's DWORD-mode convention), so each lane reads the containing dword.
+void ExpectFrom(const std::uint8_t* input, const std::uint32_t* output, std::uint32_t added, const std::string& what) {
+    const auto* aligned = input - (reinterpret_cast<std::uintptr_t>(input) & 3u);
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto expected = LoadDword(aligned + static_cast<std::size_t>(tid) * 4u) + added;
+        Require(output[tid] == expected, "dispatch move: " + what + ": lane " + std::to_string(tid) + " is " + Hex(output[tid]) + ", expected " + Hex(expected));
+    }
 }
 
 void Print(const char* what, const Step& step) {
@@ -369,6 +410,45 @@ void RunScalarTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bo
     const auto moved = Since(start);
     Print("a scalar input moved to a base with other low bits", moved);
     if (templates) Require(moved.checked == 1 && moved.moved == 0 && moved.refused == 1, "dispatch move: the copy of a template onto a base with other low two bits was not refused");
+}
+
+// Two dispatches of one raw-load program, translated through the cache for input bases that differ
+// only in their low two bits. With the misalignment read at run time they share one module, so the
+// second one hits the first one's template, and a copy of its moved input would keep the first
+// one's adjustment (from an aligned base onto one two bytes past a DWORD, every lane read the wrong
+// bytes). The copy must be refused and the buffer built again; with the misalignment frozen, the
+// two translations get their own modules and never meet.
+void RunSharedModuleTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool templates) {
+    for (const bool unalignedFirst : {true, false}) {
+        Fill(guest.InputA(), 0xa000u);
+        Fill(guest.InputC(), 0xc000u);
+        const auto* aligned = reinterpret_cast<const std::uint8_t*>(guest.InputA());
+        const auto* unaligned = reinterpret_cast<const std::uint8_t*>(guest.InputC()) + 2;
+        const auto* first = unalignedFirst ? unaligned : aligned;
+        const auto* second = unalignedFirst ? aligned : unaligned;
+        // The same size at both bases, so the two translations differ only in the base's low bits.
+        const auto firstBytes = Bytes - 4u;
+        const auto secondBytes = Bytes - 4u;
+        const std::string direction = unalignedFirst ? "from a base two bytes past a DWORD to an aligned one" : "from an aligned base to one two bytes past a DWORD";
+        const std::span<const std::uint32_t> code = unalignedFirst ? std::span<const std::uint32_t>(SharedCodeUnalignedFirst) : std::span<const std::uint32_t>(SharedCodeAlignedFirst);
+        const auto added = unalignedFirst ? SharedConstantUnalignedFirst : SharedConstantAlignedFirst;
+        const auto built = Compile(device, first, firstBytes, guest.OutputO(), code, true);
+        const auto other = Compile(device, second, secondBytes, guest.OutputO(), code, true);
+        const bool shared = built.PipelineVariantId() == other.PipelineVariantId();
+        if (RuntimeBufferAlignment()) Require(shared, "dispatch move: a raw-load program translated for two bases that differ only in their low two bits did not share one module");
+        else Require(!shared, "dispatch move: with the misalignment frozen, a raw-load program translated for two bases that differ in their low two bits shared one module");
+        Reset(guest.OutputO());
+        Run(device, built, first, firstBytes, guest.OutputO(), true, nullptr, code);
+        ExpectFrom(first, guest.OutputO(), added, "the first of two separately translated dispatches");
+        const auto start = AgcDriver::VulkanDevice::DispatchMoveCounts();
+        Reset(guest.OutputO());
+        Run(device, other, second, secondBytes, guest.OutputO(), true, nullptr, code);
+        ExpectFrom(second, guest.OutputO(), added, "a separately translated dispatch whose input moved " + direction);
+        const auto step = Since(start);
+        std::printf("dispatch move: a shared module's input moved %s: checked %llu, moved %llu, refused %llu, dropped by stage A %llu\n", direction.c_str(), static_cast<unsigned long long>(step.checked), static_cast<unsigned long long>(step.moved), static_cast<unsigned long long>(step.refused), static_cast<unsigned long long>(step.filtered));
+        if (templates && shared) Require(step.moved == 0 && step.refused + step.filtered == 1, "dispatch move: the copy of a shared module's template onto a base with other low two bits was not refused");
+        if (!shared) Require(step.checked == 0 && step.filtered == 0, "dispatch move: dispatches with different modules were checked against one template");
+    }
 }
 
 void RunUnalignedVectorTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool templates) {
@@ -481,8 +561,11 @@ bool RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest) {
     }
     const auto total = AgcDriver::VulkanDevice::DispatchMoveCounts();
     std::printf("dispatch move: in total: checked %llu, exact %llu, moved %llu, refused %llu, dropped by stage A %llu\n", static_cast<unsigned long long>(total.checked), static_cast<unsigned long long>(total.exact), static_cast<unsigned long long>(total.moved), static_cast<unsigned long long>(total.refused), static_cast<unsigned long long>(total.filtered));
-    RunScalarTests(device, guest, templates);
-    RunUnalignedVectorTests(device, guest, templates);
+    RunSharedModuleTests(device, guest, templates);
+    if (RuntimeBufferAlignment()) {
+        RunScalarTests(device, guest, templates);
+        RunUnalignedVectorTests(device, guest, templates);
+    }
     return templates;
 }
 

@@ -38,6 +38,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <chrono>
 #include <system_error>
 
 #ifndef _WIN32
@@ -1003,6 +1004,129 @@ std::vector<LiveGuestThreadName> LiveGuestThreadNames() {
     return threads;
 }
 
+WaitNotes::Note* CurrentGuestWaitNote() noexcept {
+#ifdef _WIN32
+    auto* state = WindowsThreadLocal<GuestThreadState>::Find();
+    auto* thread = state != nullptr ? state->current : nullptr;
+#else
+    auto* thread = CurrentGuestState().current;
+#endif
+    return thread != nullptr ? &thread->waitNote : nullptr;
+}
+
+#ifdef _WIN32
+static bool looksLikeReturn(std::uintptr_t value) {
+    if (value < 0x10000 || value > 0x7ffffffffff0ull) return false;
+    std::uint8_t code[7] = {};
+    SIZE_T read = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(value - sizeof(code)), code, sizeof(code), &read) || read != sizeof(code)) return false;
+    const auto indirect = [&](std::size_t back) { return code[sizeof(code) - back] == 0xff && (code[sizeof(code) - back + 1] & 0x38) == 0x10; };
+    return code[sizeof(code) - 5] == 0xe8 || indirect(2) || indirect(3) || indirect(6) || indirect(7);
+}
+
+static void scanStack(WaitNotes::ThreadView& view, std::uintptr_t stack) {
+    std::uintptr_t words[256] = {};
+    SIZE_T read = 0;
+    for (SIZE_T bytes = sizeof(words); bytes >= 128 && read == 0; bytes /= 4) {
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(stack), words, bytes, &read)) read = 0;
+    }
+    for (std::size_t index = 0; index < read / sizeof(words[0]) && view.returnCount < view.returns.size(); ++index) {
+        if (looksLikeReturn(words[index])) view.returns[view.returnCount++] = words[index];
+    }
+}
+
+static bool readWord(std::uint64_t address, std::uint64_t& value) {
+    constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (address < 0x10000 || address > 0x7ffffffffff8ull) return false;
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) == 0 || memory.State != MEM_COMMIT) return false;
+    if ((memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 || (memory.Protect & readable) == 0) return false;
+    if (address + sizeof(value) > reinterpret_cast<std::uint64_t>(memory.BaseAddress) + memory.RegionSize) return false;
+    SIZE_T read = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), &value, sizeof(value), &read) && read == sizeof(value);
+}
+
+static void readRegisters(WaitNotes::ThreadView& view, const CONTEXT& context) {
+    view.registers = {context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.Rbp, context.Rsp, context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15, context.Rip};
+    view.registersRead = true;
+    for (std::size_t index = 0; index + 1 < WaitNotes::Registers; ++index) {
+        if (readWord(view.registers[index], view.pointed[index])) view.pointedRead |= 1u << index;
+    }
+}
+
+static void sampleRunning(std::span<WaitNotes::ThreadView> threads, std::span<HANDLE> handles) {
+    for (std::size_t round = 0; round < WaitNotes::PcSamples; ++round) {
+        const bool last = round + 1 == WaitNotes::PcSamples;
+        for (std::size_t index = 0; index < threads.size(); ++index) {
+            auto& view = threads[index];
+            const HANDLE handle = handles[index];
+            if (handle == nullptr || view.note.api != nullptr || GetThreadId(handle) == GetCurrentThreadId()) continue;
+            if (SuspendThread(handle) == static_cast<DWORD>(-1)) continue;
+            CONTEXT context{};
+            context.ContextFlags = last ? CONTEXT_CONTROL | CONTEXT_INTEGER : CONTEXT_CONTROL;
+            if (GetThreadContext(handle, &context)) {
+                view.pcs[view.pcCount++] = static_cast<std::uintptr_t>(context.Rip);
+                if (last) {
+                    readRegisters(view, context);
+                    scanStack(view, static_cast<std::uintptr_t>(context.Rsp));
+                }
+            }
+            ResumeThread(handle);
+        }
+        if (round + 1 < WaitNotes::PcSamples) Sleep(2);
+    }
+}
+#endif
+
+void PrepareGuestWaitNotes() noexcept {
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+}
+
+std::size_t SnapshotGuestWaitNotes(std::span<WaitNotes::ThreadView> out, bool& complete) noexcept {
+    auto& registry = CpuClocks();
+    const auto deadline = TimedWait::NowNanos() + 200000000ull;
+    while (!registry.lock.try_lock()) {
+        if (TimedWait::NowNanos() >= deadline) {
+            complete = false;
+            return 0;
+        }
+#ifdef _WIN32
+        Sleep(1);
+#else
+        sched_yield();
+#endif
+    }
+    std::lock_guard lock(registry.lock, std::adopt_lock);
+    complete = true;
+    std::size_t count = 0;
+#ifdef _WIN32
+    static HANDLE handles[WaitNotes::MaxThreads];
+#endif
+    for (const auto& [id, thread] : registry.threads) {
+        if (count == out.size()) {
+            complete = false;
+            break;
+        }
+        if (GuestThreadEnded(thread)) continue;
+        auto& view = out[count];
+        view = WaitNotes::ThreadView{};
+        view.tid = thread->tid;
+        view.threadId = thread->threadId;
+        view.address = &thread->waitNote;
+        WaitNotes::ReadName(thread->waitNote, view.name, sizeof(view.name));
+        view.note = WaitNotes::Read(thread->waitNote);
+#ifdef _WIN32
+        handles[count] = static_cast<HANDLE>(thread->nativeHandle);
+#endif
+        ++count;
+    }
+#ifdef _WIN32
+    sampleRunning(out.first(count), std::span<HANDLE>(handles, count));
+#endif
+    return count;
+}
+
 bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
@@ -1671,7 +1795,10 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     } else if (CurrentGuestState().current) {
         p->scope = CurrentGuestState().current->scope;
     }
-    if (name) p->name = std::move(nameCopy);
+    if (name) {
+        p->name = std::move(nameCopy);
+        WaitNotes::Name(p->waitNote, p->name.data(), p->name.size());
+    }
     p->createdSuspended = attributes && attributes->_createSuspended;
     if (p->createdSuspended) p->suspended.store(true, std::memory_order_seq_cst);
     p->pendingException.store(0, std::memory_order_relaxed);
@@ -1846,7 +1973,14 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     return stored ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
+static void describeJoin(const void* object, WaitNotes::Described& out) {
+    const auto* target = static_cast<const PthreadPrivate*>(object);
+    std::snprintf(out.text, sizeof(out.text), "the end of thread %lld", static_cast<long long>(target->tid));
+    out.owner = target->threadId;
+}
+
 int APS5_VABI scePthreadJoin(Pthread thread, void** retval) {
+    WaitNotes::Scope note("scePthreadJoin", thread, describeJoin, __builtin_return_address(0));
     return JoinThread_nid_no_patch(thread, retval, nullptr);
 }
 
@@ -2086,6 +2220,7 @@ int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     std::lock_guard lock(thread->nameLock);
     thread->name = std::move(copy);
+    WaitNotes::Name(thread->waitNote, thread->name.data(), thread->name.size());
 #ifdef _WIN32
     SetThreadDescription(static_cast<HANDLE>(thread->nativeHandle), ThreadDescription(thread->name).c_str());
     ApplyJobAffinity(*thread, thread->nativeHandle);

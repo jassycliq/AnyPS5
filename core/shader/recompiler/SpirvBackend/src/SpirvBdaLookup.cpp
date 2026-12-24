@@ -3,7 +3,6 @@
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
-#include "PipelineSpecialization.hpp"
 #include <bit>
 #include <stdexcept>
 #include <utility>
@@ -308,7 +307,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     } else if (storePages) {
         const bool writes = (permission & BdaAbi::Write) != 0u;
         const auto paged = flagged(writes ? BdaAbi::Spill | BdaAbi::Masked : BdaAbi::Spill);
-        const auto enabled = state.bdaStorePageSpecialization != 0 ? binary(spv::OpINotEqual, boolean, state.bdaStorePageSpecialization, constant(0u)) : ConstantBool(state, true);
+        const auto enabled = StageOf(state) == IrShaderStage::Compute ? binary(spv::OpINotEqual, boolean, LoadFaultWord(state, BdaAbi::StorePagesAttachedWord), constant(0u)) : ConstantBool(state, true);
         const auto pointer = EmitValueOrDefaultIfCondition(state, binary(spv::OpLogicalAnd, boolean, paged, enabled), u64, result, [&] {
             const auto value = state.module.AllocateId();
             state.module.AddFunction(spv::OpFunctionCall, u64, value, state.bdaStorePageFunction, address, bytes, result, permissions, ConstantBool(state, writes));
@@ -340,10 +339,7 @@ void DefineBdaAnchorFunction(SpirvEmitterState& state) {
 void DefineGetBdaPointer(SpirvEmitterState& state) {
     if (state.faultBufferVariable != 0) DefineBdaFaultFunction(state);
     if (!state.program.Info().usesDma) return;
-    if (state.program.Info().bdaWrites && state.faultBufferVariable != 0) {
-        state.bdaStorePageFunction = DefineBdaStorePagePointer(state);
-        if (StageOf(state) == IrShaderStage::Compute) state.bdaStorePageSpecialization = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::StorePages, 0u);
-    }
+    if (state.program.Info().bdaWrites && state.faultBufferVariable != 0) state.bdaStorePageFunction = DefineBdaStorePagePointer(state);
     state.bdaPointerFunction = DefineBdaLookup(state, "get_bda_pointer", true);
     if (!BdaByteReadsForced()) state.bdaProbeFunction = DefineBdaLookup(state, "probe_bda_pointer", false);
     DefineBdaDwordReadFunctions(state);

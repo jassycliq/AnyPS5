@@ -9,6 +9,15 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <tuple>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace AgcDriver::Graphics {
 namespace {
@@ -195,6 +204,32 @@ void MemoryAccounting::Report(const Context& context, const VkPhysicalDeviceMemo
                 static_cast<unsigned long long>(storage.available), static_cast<unsigned long long>(storage.ceiling), static_cast<unsigned long long>(storage.selectedBudget),
                 static_cast<unsigned long long>(liveStorage), static_cast<unsigned long long>(overBudget));
         }
+#ifdef _WIN32
+        {
+            std::array<HANDLE, 512> heaps{};
+            const DWORD count = GetProcessHeaps(static_cast<DWORD>(heaps.size()), heaps.data());
+            const HANDLE processHeap = GetProcessHeap();
+            std::vector<std::tuple<unsigned long long, unsigned long long, HANDLE>> rows;
+            unsigned long long allocatedTotal = 0;
+            unsigned long long committedTotal = 0;
+            for (DWORD index = 0; index < count && index < heaps.size(); ++index) {
+                HEAP_SUMMARY summary{};
+                summary.cb = sizeof(summary);
+                if (!HeapSummary(heaps[index], 0, &summary)) continue;
+                allocatedTotal += summary.cbAllocated;
+                committedTotal += summary.cbCommitted;
+                rows.emplace_back(summary.cbAllocated, summary.cbCommitted, heaps[index]);
+            }
+            std::sort(rows.begin(), rows.end(), [](const auto& left, const auto& right) { return std::get<0>(left) > std::get<0>(right); });
+            PROCESS_MEMORY_COUNTERS_EX counters{};
+            K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters));
+            std::fprintf(stderr, "[host-heaps] private %llu MiB; %lu heaps allocate %llu MiB and commit %llu MiB\n", static_cast<unsigned long long>(counters.PrivateUsage >> 20u), static_cast<unsigned long>(count), allocatedTotal >> 20u, committedTotal >> 20u);
+            for (std::size_t index = 0; index < rows.size() && index < 8; ++index) {
+                const auto& [allocated, committed, heap] = rows[index];
+                std::fprintf(stderr, "[host-heaps]   heap %p%s allocates %llu MiB, commits %llu MiB\n", heap, heap == processHeap ? " (process heap)" : "", allocated >> 20u, committed >> 20u);
+            }
+        }
+#endif
     } catch (...) {
         accounting().complete = false;
         std::fprintf(stderr, "[gpu-memory] allocation report unavailable\n");

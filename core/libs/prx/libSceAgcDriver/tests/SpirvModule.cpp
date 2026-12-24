@@ -1098,27 +1098,6 @@ constexpr std::uint32_t spirvOp(std::uint32_t count, spv::Op code) {
     return (count << 16u) | static_cast<std::uint32_t>(code);
 }
 
-void testNormalizedConstantsDeclineTruncatedMemoryOperands() {
-    auto words = constantUseModule(7u, 4u, 9u);
-    words[3] = 15u;
-    words.insert(words.end() - 2, {spirvOp(5, spv::OpLoad), 2u, 14u, 9u, spv::MemoryAccessAlignedMask});
-    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with a truncated memory operand");
-    words[words.size() - 7u] = spirvOp(6, spv::OpLoad);
-    words.insert(words.end() - 2, 4u);
-    check(NormalizeSpirvConstants(words) != words, "normalization declined a complete aligned load");
-}
-
-void testNormalizedConstantsDeclineIncompleteSwitchCases() {
-    auto words = constantUseModule(7u, 4u, 9u);
-    words[3] = 15u;
-    words.insert(words.end() - 2, {spirvOp(3, spv::OpSelectionMerge), 14u, spv::SelectionControlMaskNone,
-                                  spirvOp(3, spv::OpSwitch), 7u, 14u, spirvOp(2, spv::OpLabel), 14u});
-    check(NormalizeSpirvConstants(words) != words, "normalization declined a switch with no cases");
-    words[words.size() - 7u] = spirvOp(4, spv::OpSwitch);
-    words.insert(words.end() - 4, 0u);
-    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with an incomplete switch case");
-}
-
 void testSpecializedIdentitiesFold() {
     SpirvModule module;
     module.EmitCapability(spv::CapabilityShader);
@@ -1195,6 +1174,27 @@ void testSpecializedIdentitiesFold() {
     }
     const auto signedValue = stored.at(outputs.back());
     check(producers.contains(signedValue) && producers.at(signedValue) == spv::OpIAdd, "an addition of zero whose operand type differs from its result type was replaced by the operand");
+}
+
+void testNormalizedConstantsDeclineTruncatedMemoryOperands() {
+    auto words = constantUseModule(7u, 4u, 9u);
+    words[3] = 15u;
+    words.insert(words.end() - 2, {spirvOp(5, spv::OpLoad), 2u, 14u, 9u, spv::MemoryAccessAlignedMask});
+    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with a truncated memory operand");
+    words[words.size() - 7u] = spirvOp(6, spv::OpLoad);
+    words.insert(words.end() - 2, 4u);
+    check(NormalizeSpirvConstants(words) != words, "normalization declined a complete aligned load");
+}
+
+void testNormalizedConstantsDeclineIncompleteSwitchCases() {
+    auto words = constantUseModule(7u, 4u, 9u);
+    words[3] = 15u;
+    words.insert(words.end() - 2, {spirvOp(3, spv::OpSelectionMerge), 14u, spv::SelectionControlMaskNone,
+                                  spirvOp(3, spv::OpSwitch), 7u, 14u, spirvOp(2, spv::OpLabel), 14u});
+    check(NormalizeSpirvConstants(words) != words, "normalization declined a switch with no cases");
+    words[words.size() - 7u] = spirvOp(4, spv::OpSwitch);
+    words.insert(words.end() - 4, 0u);
+    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with an incomplete switch case");
 }
 
 std::vector<std::uint32_t> computeModule(std::uint32_t bound, std::initializer_list<std::uint32_t> globals, std::initializer_list<std::uint32_t> body, std::uint32_t voidType = 1u) {

@@ -14,12 +14,15 @@ namespace ShaderRecompiler::Detail {
 class SrtTape {
 public:
     static const SrtTape* For(const IrResourcePlan& plan);
+    static const SrtTape* Compiled(const IrResourcePlan& plan);
     static bool Enabled();
     static bool Verified();
 
     bool Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources) const;
 
     std::size_t Nodes() const { return nodes.size(); }
+    std::size_t NodeCapacity() const { return nodes.capacity(); }
+    std::uint64_t Bytes() const;
 
 private:
     template<typename TNode>

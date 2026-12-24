@@ -6,6 +6,9 @@
 
 namespace GuestWriteWatch {
 
+constexpr unsigned GuestWriteTrapTitle = 0u;
+constexpr unsigned GuestWriteTrapHost = 1u;
+
 extern "C" {
 
 bool GuestWriteWatchAvailable_nid_postfix();
@@ -38,10 +41,19 @@ void GuestWriteWatchReadTraps_nid_postfix(std::uintptr_t address, std::size_t by
 bool GuestWriteWatchResolveReadTrapsLater_nid_postfix(std::uintptr_t address, std::size_t bytes);
 void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t bytes);
 void GuestWriteWatchRearmReadTraps_nid_postfix();
+std::size_t GuestWriteWatchOpenTrappedReads_nid_postfix(std::uintptr_t address, std::size_t bytes);
+void GuestWriteWatchReadTrapOpens_nid_postfix(std::uint64_t* faultOpened, std::uint64_t* spanOpened);
 std::uint64_t GuestWriteWatchReadTrapGeneration_nid_postfix();
 bool GuestWriteWatchAwaitsReadTrap_nid_postfix(std::uint64_t thread);
 bool GuestWriteWatchBeginUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestWriteWatchEndUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
+bool GuestWriteWatchWriteTrapsAvailable_nid_postfix();
+std::size_t GuestWriteWatchArmWrites_nid_postfix(std::uintptr_t address, std::size_t bytes);
+bool GuestWriteWatchWritesArmed_nid_postfix(std::uintptr_t address, std::size_t bytes);
+void GuestWriteWatchDisarmWrites_nid_postfix(std::uintptr_t address, std::size_t bytes);
+void GuestWriteWatchOpenWriteTraps_nid_postfix(std::uintptr_t address, std::size_t bytes);
+void GuestWriteWatchSetWriteTrapSink_nid_postfix(void (*sink)(std::uintptr_t begin, std::uintptr_t end, unsigned reason));
+void GuestWriteWatchWriteTrapCounts_nid_postfix(std::uint64_t* fired, std::uint64_t* nanoseconds, std::uint64_t* armedPages, std::uint64_t* hostOpened, std::uint64_t* rearms);
 
 }
 

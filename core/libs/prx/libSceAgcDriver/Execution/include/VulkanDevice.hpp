@@ -6,10 +6,11 @@
 #include "Recompiler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
-#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/DrawCounts.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Recipe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ComputePipelineCapture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineBinaryStore.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <array>
@@ -29,6 +30,7 @@
 namespace AgcDriver {
 
 namespace Graphics {
+class BindlessRepeat;
 class StorageTexture;
 class TextureService;
 struct HtileMaskClear;
@@ -74,7 +76,7 @@ struct SpirvShape {
     std::size_t calls = 0;
 };
 
-enum class ComputeBuildOrigin { AtUse, Ahead, JournalReplay };
+enum class ComputeBuildOrigin { AtUse, Ahead, JournalReplay, Prewarm };
 
 SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words);
 std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigin origin, const SpirvShape& shape);
@@ -89,6 +91,12 @@ public:
     explicit VulkanDevice(const PresentationWindow* window = nullptr);
     struct CompileOnly {};
     explicit VulkanDevice(CompileOnly);
+    struct Precompile {};
+    explicit VulkanDevice(Precompile);
+    // agc_compute_precompile's translation pass: a precompile device whose driver pipeline cache
+    // is neither loaded nor saved, since the pass builds no pipeline.
+    struct Retranslate {};
+    explicit VulkanDevice(Retranslate);
     ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
     ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     std::uint64_t JournalDeviceFingerprint() const;
@@ -98,9 +106,16 @@ public:
     enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
     ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
-    void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, bool background = true);
+    // budgetWaitMs, when given, receives the time spent waiting for the background compile budget.
+    void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, bool background = true, double* budgetWaitMs = nullptr);
+    enum class PrewarmOutcome { Built, Present, Unavailable };
+    PrewarmOutcome PrewarmComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, std::function<void()> boost = {});
+    std::uint64_t ComputeCompilesAtUse() const;
     enum class PipelineAhead { Built, Building, Start, Unavailable };
-    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
+    // Why ComputePipelineAhead answered as it did (Building splits into queued, building and
+    // prewarming; Unavailable into a recorded failure and a shader this device cannot build).
+    enum class AheadState : std::uint8_t { Start, Built, Queued, Building, Prewarming, Failed, Unbuildable };
+    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadState* why = nullptr);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     bool AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline);
     // Starts the journal replay if the device has not (a headless device starts it at its first
@@ -109,6 +124,9 @@ public:
     void SavePipelineCache();
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
+    enum class PipelineBinaryStoreState { NotRequested, Unsupported, Failed, Running };
+    PipelineBinaryStoreState PipelineBinaryStoreStatus() const;
+    std::optional<Graphics::PipelineBinaries::Totals> PipelineBinaryTotals() const;
     ~VulkanDevice();
     VulkanDevice(const VulkanDevice&) = delete;
     VulkanDevice& operator=(const VulkanDevice&) = delete;
@@ -135,6 +153,7 @@ public:
     std::uint64_t StorageBufferRangeLimit() const;
     std::uint64_t DeviceLocalBytes() const;
     std::uint32_t VendorId() const;
+    std::uint32_t PhysicalDeviceId() const;
     ShaderRecompiler::SpirvTarget ComputeTarget(std::uint32_t waveSize) const;
     bool ComputeFullSubgroups() const;
     // Distinguishes this device from every earlier one in the process (a memo keyed by the device
@@ -289,8 +308,15 @@ public:
     struct ColdIndirectCheck {
         std::uint64_t checked, emptySkipped, nonEmpty, unreadable;
         double checkMs;
+        // What an empty check found when it asked to build the pipeline (by AheadState), and the
+        // background builds it started: finished, failed, and their queue, budget and build time.
+        std::array<std::uint64_t, 7> ahead;
+        std::uint64_t buildsFinished, buildsFailed;
+        double buildQueueMs, buildBudgetMs, buildMs;
     };
     static ColdIndirectCheck ColdIndirectCounts();
+    static void NoteColdIndirectAhead(AheadState why);
+    static void NoteColdIndirectBuild(double queueMs, double budgetMs, double buildMs, bool built);
     struct DispatchMoveCount {
         std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
     };
@@ -497,13 +523,15 @@ private:
     static constexpr std::uint32_t SplitSelectWords = SplitSelectArgumentWords + 4u * (SplitSelectMaxTargets + 1u);
     void recordSplitSelect(const Graphics::Context& context, VkCommandBuffer commands, VkDescriptorSet stateSet, const SplitSlice& slice, std::uint64_t listBase);
     std::optional<SplitSlice> splitSlice;
-    VulkanDevice(const PresentationWindow* window, bool compileOnly);
+    VulkanDevice(const PresentationWindow* window, bool compileOnly, bool precompile, bool pipelineCacheFile = true);
     friend struct VulkanDeviceTestAccess;
     void setWorkGroupCountLimitX(std::uint32_t limit);
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
-    VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages, std::uint64_t programAddress);
+    VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, std::uint64_t programAddress);
     ShaderRecompiler::SpirvTarget buildTarget() const;
     Graphics::Context buildContext() const;
+    IndirectOutcome untilNoImageIsMissing(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, std::string work, const std::function<IndirectOutcome(bool)>& run);
+    Graphics::BindlessRepeat* repeated = nullptr;
     // Body of Dispatch and DispatchIndirect: `arguments` 0 dispatches x, y, z groups.
     IndirectOutcome dispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t arguments, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t programAddress, std::shared_ptr<PreparedDispatch> prepared, std::shared_ptr<const Recipe>* recipe, const std::array<std::uint32_t, 3>& threadGroup = {}, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt);
     IndirectOutcome recordCompletedDispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t arguments, std::uint64_t programAddress, std::shared_ptr<const Recipe>* recipeOut, const std::array<std::uint32_t, 3>& threadGroup, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, DispatchCompletion& completion);

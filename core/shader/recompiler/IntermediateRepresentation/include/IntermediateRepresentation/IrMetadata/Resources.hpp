@@ -38,6 +38,8 @@ struct BufferResource {
     std::uint32_t staticReadExtent = 0;
     bool baseFormattedReads = false;
     std::vector<BufferReadZeroMask> baseReadZeroMasks;
+    // Compute programs only: where this resource's writes can land (ProveBufferStores).
+    BufferStoreBound storeBound;
 
     bool operator==(const BufferResource& other) const = default;
 };

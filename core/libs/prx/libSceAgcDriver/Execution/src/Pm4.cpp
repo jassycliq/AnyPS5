@@ -1134,7 +1134,9 @@ std::uint32_t ReadDrawCountUnsynced(const DrawParameters::IndirectDraw& indirect
     return count;
 }
 
-DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueState& queue) {
+namespace {
+
+DrawParameters resolveDraw(std::span<const std::uint32_t> packet, const QueueState& queue) {
     Validate(packet, 0);
     if (IndirectDrawOpcode((packet[0] >> 8u) & 0xffu)) return resolveIndirectDraw(packet, queue);
     if (((packet[0] >> 8u) & 0xffu) == 0x2d) {
@@ -1157,6 +1159,14 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     GuestMemory::CheckRange(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), indexSize);
     APS5_LOG_OUT_DEBUG("ResolveDraw context targetMask=0x%x shaderMask=0x%x indexCount=%u indexType=%u instances=%u", queue.context.contains(0x8e) ? queue.context.at(0x8e) : 0u, queue.context.contains(0x8f) ? queue.context.at(0x8f) : 0u, count, queue.indexType, queue.instanceCount);
     return {address, count, indexSize, queue.instanceCount, packet.back(), true, vertexIndexOffset(queue), 0};
+}
+
+}
+
+DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueState& queue) {
+    auto draw = resolveDraw(packet, queue);
+    if (queue.context.contains(0x001)) draw.countControl = queue.context.at(0x001);
+    return draw;
 }
 
 std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> packet) {

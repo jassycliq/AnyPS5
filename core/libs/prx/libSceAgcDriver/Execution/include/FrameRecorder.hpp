@@ -20,6 +20,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -92,6 +93,7 @@ private:
     void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const std::size_t> added = {}, std::optional<std::uint32_t> releasing = std::nullopt);
     void frameBoundaryLocked();
     bool triggered();
+    bool steadyNow(std::chrono::steady_clock::time_point now, std::chrono::steady_clock::duration frame);
     void start();
     void finish();
     void recordHostDepthPlanes();
@@ -142,6 +144,8 @@ private:
     inline static std::function<bool()> startIdleWaitForTest;
     std::uint64_t readTrapBytes = 0;
     std::uint64_t unreadableBytes = 0;
+    std::uint64_t importBudget = 0;
+    std::uint64_t importPinned = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t depthPlanes = 0;
     std::uint64_t depthPlaneBytes = 0;
@@ -155,6 +159,10 @@ private:
     std::vector<std::uint64_t> guestClock;
     std::chrono::steady_clock::time_point origin;
     std::chrono::steady_clock::time_point startedAt;
+    std::optional<FrameSteadyGate> steady;
+    bool steadyArmed = false;
+    std::chrono::steady_clock::time_point lastBoundaryAt;
+    std::chrono::steady_clock::time_point steadyNoticeAt;
 };
 
 }

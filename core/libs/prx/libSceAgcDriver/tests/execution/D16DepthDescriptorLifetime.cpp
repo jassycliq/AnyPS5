@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ClearedDepthWords.hpp"
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -31,10 +32,6 @@ using AgcDriver::Graphics::Buffer;
 using AgcDriver::Graphics::CommandBatch;
 using AgcDriver::Graphics::Require;
 
-std::uint32_t D16ToD24(std::uint32_t value) {
-    return static_cast<std::uint32_t>(std::rint(static_cast<double>(static_cast<float>(value) * std::bit_cast<float>(0x37800080u)) * 16777215.0));
-}
-
 void Record(CommandBatch& batch, const AgcDriver::Graphics::Context& context, Buffer& input, Buffer& output, std::uint32_t width, std::uint32_t rows, bool toDepth, VkFormat format) {
     context.detiler->DispatchDepthConvert(batch.Handle(), input.Handle(), 0, output.Handle(), 0, width, rows, width * (toDepth ? 2u : 4u), width * (toDepth ? 4u : 2u), format, toDepth, [&](std::function<void()> validation) { batch.OnValidated(std::move(validation)); });
 }
@@ -47,16 +44,23 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         Require(context.detiler != nullptr, "the test device has no texture detiler");
+        VkFormatProperties d24Properties{};
+        context.formatProperties(context.physical, VK_FORMAT_D24_UNORM_S8_UINT, &d24Properties);
+        if ((d24Properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u) {
+            std::puts("d16 fallback descriptor lifetime tests skipped: D24_UNORM_S8_UINT is not a depth attachment format here");
+            return VulkanTestSkipped;
+        }
+        const auto cleared = ClearedDepthWords(context, VK_FORMAT_D24_UNORM_S8_UINT);
         auto* recorder = AgcDriver::Graphics::Recorder::Active();
         Require(recorder != nullptr, "the test device has no active recorder");
         const auto batchCodes = [](std::uint32_t index) {
             return std::array<std::uint16_t, 2>{static_cast<std::uint16_t>(0x1000u + index * 0x100u), static_cast<std::uint16_t>(0x8000u + index * 0x100u)};
         };
-        const auto checkD24Pair = [](Buffer& output, const std::array<std::uint16_t, 2>& expected, const char* what) {
+        const auto checkD24Pair = [&](Buffer& output, const std::array<std::uint16_t, 2>& expected, const char* what) {
             output.Invalidate();
             std::array<std::uint32_t, 2> values{};
             std::memcpy(values.data(), output.Bytes().data(), sizeof(values));
-            Require((values[0] & 0xffffffu) == D16ToD24(expected[0]) && (values[1] & 0xffffffu) == D16ToD24(expected[1]), what);
+            Require((values[0] & 0xffffffu) == cleared[expected[0]] && (values[1] & 0xffffffu) == cleared[expected[1]], what);
         };
         Buffer input(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const std::array<std::uint16_t, 2> defaultCodes{0x8000u, 0x4000u};

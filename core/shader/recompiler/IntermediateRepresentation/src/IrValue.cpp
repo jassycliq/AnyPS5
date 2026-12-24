@@ -5,7 +5,7 @@
 
 namespace ShaderRecompiler {
 
-IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), type(type), id(id), hasImmediate(false), parent(nullptr), operandUses(IrUseAllocator<IrUse>(useArena)) {
+IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), hasImmediate(false), type(type), id(id), operandUses(IrUseAllocator<IrUse>(useArena)), parent(nullptr) {
     arguments.reserve(IrOpcodeOperandCount(opcode));
 }
 
@@ -95,6 +95,13 @@ IrBlock* IrValue::PhiBlock(std::size_t index) const {
 
 const IrUseList& IrValue::OperandUses() const {
     return operandUses;
+}
+
+std::size_t IrValue::HeapBytes() const {
+    auto bytes = phiBlocks.capacity() * sizeof(IrBlock*);
+    if (arguments.capacity() > IrOperands::InlineCapacity) bytes += arguments.capacity() * sizeof(IrValue*);
+    if (operandUses.get_allocator().Arena() == nullptr) bytes += operandUses.capacity() * sizeof(IrUse);
+    return bytes;
 }
 
 void IrValue::MoveUses(IrUseArena& arena) {

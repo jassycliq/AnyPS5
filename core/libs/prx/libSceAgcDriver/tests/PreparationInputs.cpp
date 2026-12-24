@@ -128,6 +128,12 @@ struct Directory {
 
 }
 
+namespace AgcDriver::ComputePrewarm {
+
+void Offer(const ShaderRecompiler::RecompileRequest&, const std::shared_ptr<const ShaderRecompiler::SourceHandle>&) {}
+
+}
+
 namespace ShaderRecompiler {
 
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request, ShaderPreparationContext*) {

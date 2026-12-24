@@ -1,7 +1,9 @@
 #include "BdaTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ImportHeat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -136,6 +139,12 @@ void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
             Require(b.bda->Table().range == a.bda->Table().range && b.bda->Table().range != 0, "a cached BDA descriptor lost its byte range: " + std::to_string(b.bda->Table().range) + " instead of " + std::to_string(a.bda->Table().range));
             Require(c.table != a.table, "a build with other snapshot bytes took another build's BDA table");
             Require(a.memory->CachedAddressTable()->serial == b.memory->CachedAddressTable()->serial && c.memory->CachedAddressTable()->serial != a.memory->CachedAddressTable()->serial, "cached BDA table serials do not follow the build's ranges");
+            // The snapshot's copy is a slotted region: builds of one shape share a template and differ
+            // only in its filled device addresses, and a repeat of a fill takes that fill's table.
+            Require(a.memory->CachedAddressTable()->filled && c.memory->CachedAddressTable()->filled, "a build with a copied region over the address space did not fill a BDA table template");
+            auto f = build(second, false, true, snapshotAddress);
+            Require(f.snapshot == c.snapshot && f.memory->CachedAddressTable()->serial == c.memory->CachedAddressTable()->serial && f.table == c.table, "a build repeating a filled BDA table's slot addresses did not take that table");
+            f.memory->WriteBack();
         }
         ClearSnapshotCopies(importing.device);
         ClearUploadCopies(importing.device);
@@ -1628,6 +1637,53 @@ void importRefusedWholeRangeTests(const Context& context) {
     Require(kept != nullptr && kept->buffer == buffer, "the range's window was imported again after a refused whole-range import");
 }
 
+// Runs the [import-heat] report (APS5_PROFILE_DRAW) between address-based builds over a range whose whole-range
+// import is refused, so its lock order and its windows run before a boot reaches the 10 s report.
+void importHeatReportTests(const Context& context) {
+    WindowedRange range(context, 2 * WindowedRange::piece, 4, 3 * 2 * WindowedRange::piece);
+    const auto first = range.First();
+    Require(HostImportFor(range.importing, first + 16, 32) != nullptr, "the first window of the import heat range was not imported");
+    for (int round = 0; round < 8; ++round) {
+        for (int build = 0; build < 2; ++build) {
+            GuestBufferMemory leased(range.importing);
+            leased.AcquireRegistered();
+            leased.AddReadable(first + range.bytes - 64, 32);
+            leased.Upload(true);
+            leased.WriteBack();
+        }
+        const auto counts = ReportImportHeat();
+        if (!counts.profiled) {
+            Require(counts.refusedBytes60 == 0 && counts.heldRefusals == 0 && counts.noDirectBytes == 0, "the import heat report counted without APS5_PROFILE_DRAW");
+            return;
+        }
+        Require(counts.refusedBytes10 <= counts.refusedBytes60, "the 10 s refused pages are not part of the 60 s ones (round " + std::to_string(round) + ")");
+        Require(counts.hotRefusedBytes <= counts.refusedBytes60 && counts.hotRefusedBytes <= counts.hotRunBytes && counts.hotRuns <= counts.refusedRuns60, "the hot refused pages or runs exceed what they sit in (round " + std::to_string(round) + ")");
+        Require(counts.heldRefusalsFit <= counts.heldRefusals, "more held refusals fit than are held (round " + std::to_string(round) + ")");
+        Require(counts.spaceOnlyBytes + counts.idleBytes == counts.noDirectBytes, "the imports with no direct use do not split into space-only and idle (round " + std::to_string(round) + ")");
+    }
+}
+
+void importHotTierTests(const Context& context) {
+    WindowedRange range(context, 2 * WindowedRange::piece, 4);
+    const auto first = range.First();
+    SetHostImportHotTier(WindowedRange::piece / 2);
+    SetHostImportBudget(HostImportLiveBytes() + range.bytes);
+    const auto build = [&] {
+        GuestBufferMemory leased(range.importing);
+        leased.AcquireRegistered();
+        leased.AddReadable(first + range.bytes - 64, 32);
+        leased.Upload(true);
+        leased.WriteBack();
+    };
+    build();
+    Require(ExistingHostImportFor(range.importing, first, range.bytes) == nullptr, "a whole range over the normal import line was imported before builds needed it twice");
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    build();
+    build();
+    Require(ExistingHostImportFor(range.importing, first, range.bytes) != nullptr, "a refused range two builds copied 100 ms apart was not imported into the hot tier");
+    SetHostImportHotTier(0);
+}
+
 void importPiecesOverAllocationLimitTests(const Context& context) {
     WindowedRange range(context, 2 * WindowedRange::piece, 5);
     const auto first = range.First();
@@ -2619,10 +2675,17 @@ void importRefusalMemoryTests(const Context& context) {
         GuestAllocations::Mutation mutation;
         mutation.Remove(at(0));
     }
+    SetHostImportBudget(budget - piece);
+    before = after;
+    rebuild();
+    after = counted(ImportRequester::Build);
+    Require(after.made == before.made && tries(after) == tries(before), "a retired import with the budget lowered by as much tried " + std::to_string(tries(after) - tries(before)) + " remembered refusals again although none had room");
+    SetHostImportBudget(budget);
     before = after;
     rebuild();
     after = counted(ImportRequester::Build);
     Require(after.made - before.made == 1 && HostImportCovers(importing, reinterpret_cast<std::uintptr_t>(at(fitting)), piece), "the budget a retired import freed was not used for a remembered refusal: " + std::to_string(after.made - before.made) + " made");
+    Require(tries(after) == tries(before), "room for one remembered refusal had " + std::to_string(tries(after) - tries(before)) + " others tried again although none fit");
     SetHostImportBudget(budget + piece);
     before = after;
     rebuild();
@@ -2892,6 +2955,26 @@ void importDeviceBudgetTests() {
     Require(HostImportBudgetWith(5888 * MiB, false, unreported, true, 0) == 5888 * MiB, "a device without a memory budget report changed the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 4480 * MiB, true, 3000 * MiB) == 3000 * MiB, "the ceiling below a host heap report did not hold the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 0, true, 0) != 0, "a host heap report that leaves imports no room made the default import budget 0, which the refusal memory reads as no budget");
+    constexpr auto unknown = std::numeric_limits<std::uint64_t>::max();
+    Require(HostImportFreeMemoryLine(9 * GiB, 0, 32 * GiB, unknown, true) == unknown && HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 0, 12 * GiB, true) == 12 * GiB, "unknown free or physical memory moved the free memory line");
+    const auto line = HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, unknown, false);
+    Require(line == 13 * GiB, "9 GiB pinned with 5 GiB free of 32 GiB did not put the free memory line 1 GiB short of the free memory: " + text(line));
+    Require(HostImportFreeMemoryLine(9 * GiB + 100 * MiB, 5 * GiB, 32 * GiB, unknown, false) == 13 * GiB, "the free memory line was not rounded down to 256 MiB");
+    const auto dropped = HostImportFreeMemoryLine(11 * GiB, 512 * MiB, 32 * GiB, 13 * GiB, false);
+    Require(dropped == 11 * GiB, "free memory under the floor did not stop the line at what is pinned at once: " + text(dropped));
+    Require(HostImportFreeMemoryLine(11 * GiB + 100 * MiB, 512 * MiB, 32 * GiB, 13 * GiB, false) == 11 * GiB + 100 * MiB, "free memory under the floor put the line under what is pinned");
+    Require(HostImportFreeMemoryLine(11 * GiB + 100 * MiB, GiB + 64 * MiB, 32 * GiB, 13 * GiB, false) == 11 * GiB + 100 * MiB, "rounding put the free memory line under what is pinned");
+    Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 12 * GiB, false) == 12 * GiB, "the free memory line rose before it may");
+    Require(HostImportFreeMemoryLine(11 * GiB - 100 * MiB, 512 * MiB, 32 * GiB, 11 * GiB, false) == 11 * GiB, "imports retired under the free memory line pulled it down by less than a 256 MiB step");
+    Require(HostImportFreeMemoryLine(11 * GiB - 300 * MiB, 512 * MiB, 32 * GiB, 11 * GiB, false) == 11 * GiB - 300 * MiB, "the free memory line held when what is pinned fell a 256 MiB step under it");
+    Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 13 * GiB + 128 * MiB, true) == 13 * GiB + 128 * MiB, "the free memory line fell by less than a 256 MiB step");
+    Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 13 * GiB - 128 * MiB, true) == 13 * GiB - 128 * MiB, "the free memory line rose by less than a 256 MiB step");
+    Require(HostImportFreeMemoryLine(9 * GiB, 5 * GiB, 32 * GiB, 12 * GiB, true) == 13 * GiB, "the free memory line did not rise once it may");
+    Require(HostImportFreeMemoryLine(GiB, 2 * GiB, 8 * GiB, unknown, true) == 2 * GiB + 512 * MiB, "the free memory floor on 8 GiB is not 512 MiB");
+    Require(HostImportFreeMemoryLine(GiB, 6 * GiB, 128 * GiB, unknown, true) == 5 * GiB, "the free memory floor on 128 GiB is not 2 GiB");
+    Require(HostImportFreeMemoryLine(0, 512 * MiB, 32 * GiB, unknown, true) == GiB, "the free memory line went under 1 GiB");
+    Require(ImportHeat::HotReserve(11 * GiB, 64 * MiB) == 64 * MiB && ImportHeat::HotReserve(GiB, 64 * MiB) == 64 * MiB, "a budget of at least 16 times the hot tier did not keep it");
+    Require(ImportHeat::HotReserve(GiB - MiB, 64 * MiB) == 0 && ImportHeat::HotReserve(128 * 1024, 64 * MiB) == 0, "a budget under 16 times the hot tier kept it");
 }
 
 void importAllocationErrorTests(const Context& context, VkResult failure, bool nearBudget) {
@@ -3066,6 +3149,60 @@ void importReportFloorTests(const Context& context, bool setBudget, VkResult fai
     Require(!lookup(), "an import with an injected allocation failure was made");
     probe.failure = VK_SUCCESS;
     Require(lookup() == setBudget, budget + " incorrectly applied the host heap report after allocation error " + std::to_string(failure));
+    SetHostImportBudget(0);
+    {
+        GuestAllocations::Mutation mutation;
+        for (std::size_t index = 0; index < count; ++index) mutation.Remove(block + 2 * index * piece);
+    }
+    ClearHostImports(importing.device);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
+void importRoomFailureTests(const Context& context, bool killed, bool forced) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t count = 8;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
+    static std::uintptr_t physical = 0x900000;
+    auto* block = static_cast<std::uint8_t*>(::operator new(2 * count * piece, std::align_val_t{piece}));
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    ImportAllocationProbe probe(importing);
+    importing.memory.memoryHeapCount = 2;
+    importing.memory.memoryHeaps[0] = {8 * GiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    importing.memory.memoryHeaps[1] = {16 * GiB, 0};
+    importing.memoryProperties2 = reportHostHeap;
+    importing.physical = reinterpret_cast<VkPhysicalDevice>(physical += 0x10);
+    const bool previous = RuntimeSwitches::Set(RuntimeSwitch::NoImportRoomFailure);
+    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, killed);
+    reportedHostHeapBudget = GiB;
+    reportedHostHeapUsage = GiB - 32 * 1024;
+    SetHostImportWindow(0);
+    SetHostImportBudget(0);
+    ClearHostImports(importing.device);
+    {
+        GuestAllocations::Mutation mutation;
+        for (std::size_t index = 0; index < count; ++index) mutation.Add(block + 2 * index * piece, piece, true, true, true);
+    }
+    std::size_t next = 0;
+    const auto lookup = [&] { return HostImportFor(importing, reinterpret_cast<std::uintptr_t>(block + 2 * next++ * piece), 16) != nullptr; };
+    for (int made = 0; made < 2; ++made) Require(lookup(), "the room failure test's import " + std::to_string(made + 1) + " was not made");
+    const auto calls = probe.calls.size();
+    if (forced) ForceHostImportRoomFailure();
+    else probe.failure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    Require(!lookup(), "an import with an injected out-of-memory failure was made");
+    if (forced) Require(probe.calls.size() == calls, "a forced room failure still called vkAllocateMemory");
+    probe.failure = VK_SUCCESS;
+    reportedHostHeapUsage = GiB - 100 * MiB;
+    importing.physical = reinterpret_cast<VkPhysicalDevice>(physical += 0x10);
+    const bool made = lookup();
+    if (killed) Require(!made, "APS5_NO_IMPORT_ROOM_FAILURE did not hold an eighth of the host heap back after an import larger than its room failed");
+    else Require(made, "an import larger than the host heap's room failed and later imports were held to an eighth of the heap below the report");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, !killed);
+    Require(lookup() == killed, "APS5_NO_IMPORT_ROOM_FAILURE switched after a room failure did not change the next import's budget");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, killed);
+    Require(lookup() == !killed, "APS5_NO_IMPORT_ROOM_FAILURE switched back after a room failure did not restore the next import's budget");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoImportRoomFailure, previous);
     SetHostImportBudget(0);
     {
         GuestAllocations::Mutation mutation;
@@ -3747,6 +3884,9 @@ void importRetireCreditTests(const Context& context) {
         const auto before = HostImportCounters();
         Require(!use(wanted) && HostImportCounters().retiredPinnedBytes == before.retiredPinnedBytes && HostImportCounters().credited == before.credited, "an import over the budget was made under recorded work without APS5_IMPORT_RETIRE_CREDIT");
         SetImportRetireCredit(true);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoImportRetireCredit, true);
+        Require(!use(wanted) && HostImportCounters().retiredPinnedBytes == before.retiredPinnedBytes && HostImportCounters().credited == before.credited, "an import over the budget was made under recorded work while APS5_NO_IMPORT_RETIRE_CREDIT was set");
+        RuntimeSwitches::Assign(RuntimeSwitch::NoImportRetireCredit, false);
         Require(use(wanted), "an import that retires one idle import was refused under recorded work with APS5_IMPORT_RETIRE_CREDIT");
         const auto credited = HostImportCounters();
         Require(credited.liveBytes == before.liveBytes && credited.retiredPinnedBytes == before.retiredPinnedBytes + bytes && credited.credited == before.credited + 1, "the retire credit did not keep one retired import pinned beside the new one");
@@ -3841,6 +3981,12 @@ void heapMirrorRetryTests(const Context& context) {
         Require(MirrorCounters().heapMirrors == before.heapMirrors + 1 && HostImportCovers(importing, idleAt, 16) && AddressSpaceCounters().heapRetries == off.heapRetries, "a heap mirror was tried as an import again without APS5_HEAP_MIRROR_RETRY" + name);
         if (retaken) Require(retakes(2 * builds) == 2 * builds && AddressSpaceCounters().heapRetryRetakes == off.heapRetryRetakes, "a reused address space was sent to a build without APS5_HEAP_MIRROR_RETRY");
         SetHeapMirrorRetry(true);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHeapMirrorRetry, true);
+        const auto switched = AddressSpaceCounters();
+        for (int pass = 0; pass < 2 * builds; ++pass) build();
+        Require(MirrorCounters().heapMirrors == before.heapMirrors + 1 && HostImportCovers(importing, idleAt, 16) && AddressSpaceCounters().heapRetries == switched.heapRetries, "a heap mirror was tried as an import again while APS5_NO_HEAP_MIRROR_RETRY was set" + name);
+        if (retaken) Require(retakes(2 * builds) == 2 * builds && AddressSpaceCounters().heapRetryRetakes == switched.heapRetryRetakes, "a reused address space was sent to a build while APS5_NO_HEAP_MIRROR_RETRY was set");
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHeapMirrorRetry, false);
         const auto counted = AddressSpaceCounters();
         if (retaken) {
             const auto taken = retakes(builds);
@@ -4868,6 +5014,75 @@ void spaceCommittedPagesTests(const Context& context, const BdaTestAccess& acces
         mutation.Remove(block);
     }
     releaseSparse(block, reserved);
+}
+
+// The writable sections of a registered image are compared, not write-watched, at most once per
+// collect epoch. Epochs come from one global counter, so a compare one queue worker made in a newer
+// epoch serves a worker still in an older one, and a newer epoch still sees a CPU store.
+void epochOrderedMirrorTests(const Context& context, const BdaTestAccess& access) {
+    if (!AddressSpaceCounters().enabled || std::getenv("APS5_NO_COLLECT_MEMO") != nullptr) return;
+    const auto* image = testImageBase(WritableImageBytes.data());
+    const auto registerImage = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsRegisterImage_nid_postfix(mutation, image);
+        else GuestAllocations::GuestAllocationsUnregisterImage_nid_postfix(mutation, image);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    registerImage(true);
+    const auto address = reinterpret_cast<std::uintptr_t>(WritableImageBytes.data());
+    const auto build = [&](std::uint8_t expected, const std::string& step) {
+        const auto before = AddressSpaceCounters().hits;
+        GuestBufferMemory leased(context);
+        leased.AcquireRegistered();
+        leased.AddReadable(address, 64);
+        leased.Upload(true);
+        std::uint32_t adjustment = 0;
+        const auto view = leased.Descriptor(address, 64, adjustment);
+        const auto data = access.bytes(view.buffer);
+        Require(view.offset + adjustment < data.size() && data[view.offset + adjustment] == std::byte{expected}, "a writable image range was served with stale bytes: " + step);
+        leased.WriteBack();
+        return AddressSpaceCounters().hits == before + 1;
+    };
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    build(0x5c, "first build");
+    const auto first = MirrorCounters();
+    const bool firstHit = build(0x5c, "first hit");
+    const auto compared = MirrorCounters();
+    if (!firstHit || compared.epochNewEpoch == first.epochNewEpoch) {
+        registerImage(false);
+        ClearImageMirrors(context.device);
+        std::cout << "skipped: the image's writable pages have no compared mirror in the cached address space here (imported or copied instead)\n";
+        return;
+    }
+    Require(build(0x5c, "second hit in the same epoch"), "the unchanged registry did not hit the cached address space");
+    const auto same = MirrorCounters();
+    Require(same.epochNewEpoch == compared.epochNewEpoch && same.epochReused > compared.epochReused, "a writable image range was compared twice in one collect epoch");
+    std::exception_ptr workerFailure;
+    std::thread worker([&] {
+        try {
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            Require(build(0x5c, "hit on a worker in a newer epoch"), "the worker's build did not hit the cached address space");
+        } catch (...) {
+            workerFailure = std::current_exception();
+        }
+    });
+    worker.join();
+    if (workerFailure) std::rethrow_exception(workerFailure);
+    const auto newer = MirrorCounters();
+    Require(newer.epochNewEpoch > same.epochNewEpoch, "a worker in a newer collect epoch did not compare the writable image range");
+    Require(build(0x5c, "hit back in the older epoch"), "the build back in the older epoch did not hit the cached address space");
+    const auto older = MirrorCounters();
+    Require(older.epochNewEpoch == newer.epochNewEpoch && older.epochReusedNewer > newer.epochReusedNewer, "a compare made in a newer collect epoch did not serve a build still in an older one");
+    WritableImageBytes[0] = 0x6d;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const bool storeHit = build(0x6d, "a CPU store before a new epoch");
+    WritableImageBytes[0] = 0x5c;
+    Require(storeHit, "the build after the CPU store did not hit the cached address space");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    build(0x5c, "the store undone");
+    registerImage(false);
+    ClearImageMirrors(context.device);
+    std::cout << "a writable image range is compared once per collect epoch, a newer epoch's compare serves an older one, and a newer epoch sees a CPU store\n";
 }
 
 bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& access) {
@@ -6640,6 +6855,8 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     importMappedFailureGenerationTests(context);
     importStaleProbeTests(context, access);
     importRefusedWholeRangeTests(context);
+    importHeatReportTests(context);
+    importHotTierTests(context);
     importPartlyCommittedWindowTests(context);
     importPiecesOverAllocationLimitTests(context);
     importNeighbouringEdgesTests(context);
@@ -6678,6 +6895,10 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         importReportFloorTests(context, true, failure);
         importReportFloorTests(context, false, failure);
     }
+    for (const bool forced : {false, true}) {
+        importRoomFailureTests(context, false, forced);
+        importRoomFailureTests(context, true, forced);
+    }
     importReportRefusalMemoryTests(context, access);
     sparseImportedHeapTests(context, access, true);
     sparseImportedHeapTests(context, access, false);
@@ -6694,6 +6915,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     stridedOverhangTests(context, access);
     sparseHeapTests(context, access);
     spaceCommittedPagesTests(context, access);
+    epochOrderedMirrorTests(context, access);
     hostWriteWatchExclusionTests();
     sparseHeapMirrorTests(context, access);
     sparseJoinedHeapMirrorTests(context, access);

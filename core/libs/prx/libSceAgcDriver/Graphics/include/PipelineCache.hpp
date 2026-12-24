@@ -26,7 +26,8 @@ public:
     static constexpr int SkippedSaveRetryMilliseconds = 100;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
-    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true);
+    // Without `persistent`, the cache is neither loaded from nor saved to the version folder.
+    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool persistent = true);
     ~PipelineCache();
 
     PipelineCache(const PipelineCache&) = delete;

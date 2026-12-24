@@ -97,6 +97,7 @@ namespace AgcDriver::Graphics {
         VkDescriptorSet allocateFrom(DescriptorRing& ring, VkDescriptorSetLayout layout, const std::vector<VkDescriptorPoolSize>& sizes, const char* createWhat, const char* allocateWhat, const char* resetWhat);
         void resetRing(DescriptorRing& ring, const char* resetWhat);
         void checkWindow(const TileMipLayout& layout, const DetileWindow& window, std::uint32_t& columnEnd, std::uint32_t& rowEnd) const;
+        VkBuffer d24ClearWords();
 
         const Context context;
         VkDescriptorSetLayout descriptorLayout = VK_NULL_HANDLE;
@@ -131,6 +132,7 @@ namespace AgcDriver::Graphics {
         VkDescriptorSetLayout depthConvertDescriptorLayout = VK_NULL_HANDLE;
         VkPipelineLayout depthConvertPipelineLayout = VK_NULL_HANDLE;
         DescriptorRing depthConvertDescriptorSets;
+        std::unique_ptr<Buffer> d24ClearTable;
         std::unique_ptr<DeviceBuffer> d16S8D24Lookup;
         std::atomic<std::uint32_t> standaloneBatches{0};
         std::vector<std::pair<Recorder*, std::uint64_t>> recorders;

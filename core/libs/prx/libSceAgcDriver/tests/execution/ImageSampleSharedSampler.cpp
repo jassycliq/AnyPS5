@@ -170,8 +170,12 @@ void CheckNormalizedProducts(AgcDriver::VulkanDevice& device) {
                 Require(Output[lane * 8u + 4u + component] == expected, "sampled product changed value or NaN payload across a format transition");
             }
         }
-        if (first.spirv.empty()) first = result;
-        else if (format == Format8888UNorm) Require(first.spirv.ContentHash() == result.spirv.ContentHash() && result.cacheHit, "sampled format transition missed the original cached normalized variant");
+        if (first.spirv.empty()) {
+            first = result;
+            continue;
+        }
+        Require(first.spirv.ContentHash() == result.spirv.ContentHash() && first.Identity() == result.Identity(), "the sampled product's NaN query split the module between normalized and float formats (format " + std::to_string(format) + ")");
+        if (format == Format8888UNorm) Require(result.cacheHit, "sampled format transition missed the original cached normalized variant");
     }
 }
 

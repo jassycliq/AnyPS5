@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/JournalFile.hpp"
 #include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -68,19 +69,14 @@ struct FileHeader {
     std::uint32_t magic;
     std::uint32_t format;
     std::uint32_t runtimeAbi;
-    std::uint32_t reserved;
+    std::uint32_t resultFormat;
     std::uint64_t sourceVersion;
     std::uint64_t device;
 };
 static_assert(sizeof(FileHeader) == 32 && std::is_trivially_copyable_v<FileHeader>);
 
-struct RecordHeader {
-    std::uint32_t kind;
-    std::uint32_t reserved;
-    std::uint64_t payloadBytes;
-    std::uint64_t payloadHash;
-};
-static_assert(sizeof(RecordHeader) == 24 && std::is_trivially_copyable_v<RecordHeader>);
+using RecordHeader = JournalRecordHeader;
+using FileLock = JournalFileLock;
 
 class Writer {
 public:
@@ -447,20 +443,6 @@ std::uint64_t configured(const char* name, std::uint64_t fallback, std::uint64_t
         throw std::runtime_error(std::string("AGC graphics: ") + name + " must be between 0 and " + std::to_string(maximum));
     }
     return value;
-}
-
-// Held while the journal is read, cut or appended: another process sharing the directory (a
-// second run of the same install) takes the same lock file, so its appends and this run's never
-// interleave and neither cuts a record the other is writing. Taken before the journal's mutex,
-// never while holding it.
-bool replaceFile(const std::filesystem::path& temporary, const std::filesystem::path& target) {
-#ifdef _WIN32
-    return ::MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
-    std::error_code error;
-    std::filesystem::rename(temporary, target, error);
-    return !error;
-#endif
 }
 
 class JournalFile {
@@ -1183,7 +1165,7 @@ private:
             std::filesystem::remove(temporary, error);
             return false;
         }
-        if (!replaceFile(temporary, path)) {
+        if (!ReplaceJournalFile(temporary, path)) {
             std::error_code error;
             std::filesystem::remove(temporary, error);
             return false;
@@ -1321,7 +1303,7 @@ private:
         }
         std::vector<std::byte> prefix;
         if (fresh) {
-            const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
+            const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, ShaderRecompiler::ShaderDiskCache::FormatVersion, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
             Writer writer(prefix);
             writer.Raw(header);
             prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
@@ -1366,28 +1348,7 @@ private:
 };
 
 std::uint64_t validTail(const std::filesystem::path& path, std::uint64_t from, std::uint64_t size) {
-    if (size <= from) return from;
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return from;
-    file.seekg(static_cast<std::streamoff>(from));
-    std::vector<std::byte> bytes(static_cast<std::size_t>(size - from));
-    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (static_cast<std::uint64_t>(file.gcount()) != bytes.size()) return from;
-    const auto span = std::span<const std::byte>(bytes);
-    std::uint64_t cursor = 0;
-    std::uint64_t valid = 0;
-    while (cursor + sizeof(RecordHeader) <= span.size()) {
-        RecordHeader record;
-        std::memcpy(&record, span.data() + cursor, sizeof(record));
-        const auto payloadOffset = cursor + sizeof(RecordHeader);
-        if (record.kind == 0 || record.kind > ComputeRecord || record.payloadBytes > span.size() - payloadOffset) break;
-        const auto end = padded(payloadOffset + record.payloadBytes);
-        if (end > span.size()) break;
-        if (ShaderRecompiler::HashBytes(span.subspan(static_cast<std::size_t>(payloadOffset), static_cast<std::size_t>(record.payloadBytes))) != record.payloadHash) break;
-        valid = end;
-        cursor = end;
-    }
-    return from + valid;
+    return ValidJournalTail(path, from, size, ComputeRecord);
 }
 
 struct ReplayCounters {
@@ -1447,7 +1408,7 @@ private:
             try {
                 auto journal = Journal::Instance().Load();
                 const auto graphicsLimit = configured("APS5_PIPELINE_JOURNAL_ENTRIES", 4096u);
-                const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 1024u);
+                const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 4096u);
                 const auto compute = static_cast<std::uint64_t>(std::ranges::count_if(journal.entries, [](const LoadedEntry& entry) { return entry.kind == ComputeRecord; }));
                 const auto graphics = journal.entries.size() - compute;
                 auto graphicsLeft = graphics > graphicsLimit ? graphics - graphicsLimit : 0u;
@@ -1910,6 +1871,68 @@ void ReportPipelineJournal() {
                                          static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
                                          static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayMemoryRefused), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
                                          static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
+}
+
+std::optional<JournaledComputeSummary> ReadJournalComputeModules(const std::filesystem::path& path, const std::function<void(const JournaledCompute&)>& visit) {
+    const JournalFile file(path);
+    if (!file.Open() || file.Size() < sizeof(FileHeader)) return std::nullopt;
+    FileHeader header;
+    if (!file.ReadValue(0, header) || header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version || !ShaderRecompiler::ShaderDiskCache::ReadableForeignFormat(header.resultFormat)) return std::nullopt;
+    JournaledComputeSummary summary;
+    summary.sourceVersion = header.sourceVersion;
+    std::map<ShaderRecompiler::PipelineIdentity, LoadedModule> modules;
+    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> records;
+    std::set<std::uint64_t> seen;
+    const auto size = file.Size();
+    std::uint64_t cursor = padded(sizeof(FileHeader));
+    std::vector<std::byte> bytes;
+    while (cursor + sizeof(RecordHeader) <= size) {
+        RecordHeader record;
+        if (!file.ReadValue(cursor, record)) break;
+        const auto payloadOffset = cursor + sizeof(RecordHeader);
+        if (record.kind == 0u || record.kind > ComputeRecord || record.payloadBytes > size - payloadOffset) break;
+        const auto end = padded(payloadOffset + record.payloadBytes);
+        if (end > size) break;
+        if (record.kind == ModuleRecord) {
+            if (record.payloadBytes < ModuleHeaderBytes) break;
+            std::array<std::byte, 20> prefix{};
+            if (!file.Read(payloadOffset, prefix)) break;
+            ShaderRecompiler::PipelineIdentity identity;
+            std::uint32_t stage = 0;
+            std::memcpy(&identity.low, prefix.data(), sizeof(identity.low));
+            std::memcpy(&identity.high, prefix.data() + 8, sizeof(identity.high));
+            std::memcpy(&stage, prefix.data() + 16, sizeof(stage));
+            if (static_cast<ShaderRecompiler::ShaderStage>(stage) == ShaderRecompiler::ShaderStage::Compute) modules.emplace(identity, LoadedModule{ShaderRecompiler::ShaderStage::Compute, payloadOffset, record.payloadBytes, record.payloadHash, 0u});
+        } else if (record.kind == ComputeRecord) {
+            bytes.resize(static_cast<std::size_t>(record.payloadBytes));
+            if (!file.Read(payloadOffset, bytes) || ShaderRecompiler::HashBytes(bytes) != record.payloadHash) break;
+            Reader reader(bytes);
+            ShaderRecompiler::PipelineIdentity identity;
+            identity.low = reader.U64();
+            identity.high = reader.U64();
+            const bool pushConstants = reader.Bool();
+            if (reader.Done() && seen.insert(record.payloadHash).second) records.emplace_back(identity, pushConstants);
+        }
+        cursor = end;
+    }
+    for (std::size_t order = 0; order < records.size(); ++order) {
+        const auto& [identity, pushConstants] = records[order];
+        const auto found = modules.find(identity);
+        if (found == modules.end()) {
+            ++summary.modulesMissing;
+            continue;
+        }
+        std::vector<std::byte> payload(static_cast<std::size_t>(found->second.payloadBytes));
+        std::vector<std::byte> module;
+        auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
+        if (!file.Read(found->second.payloadOffset, payload) || ShaderRecompiler::HashBytes(payload) != found->second.payloadHash || !expandModule(payload, module) || !ShaderRecompiler::ShaderDiskCache::DecodeResult(module, *result) || DescribedPipelineIdentity(*result) != identity) {
+            ++summary.modulesMissing;
+            continue;
+        }
+        ++summary.computeRecords;
+        visit({order, identity, pushConstants, std::move(result)});
+    }
+    return summary;
 }
 
 std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {

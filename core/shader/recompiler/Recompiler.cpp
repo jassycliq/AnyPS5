@@ -7,6 +7,7 @@
 #include <limits>
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -19,6 +20,7 @@
 #include "FragmentOutputSpecialization.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "HostMemory.hpp"
 #include <deque>
@@ -57,6 +59,7 @@
 #include "Optimization/include/Optimization/VectorWindowStoreEliminator.hpp"
 #include "Optimization/include/Optimization/ShaderInfoCollector.hpp"
 #include "Optimization/include/Optimization/SrtWalker.hpp"
+#include "Optimization/include/Optimization/SrtWalker/SrtTape.hpp"
 #include "Optimization/include/Optimization/SsaBuilder.hpp"
 #include "Optimization/include/Optimization/TessellationLowering.hpp"
 #include "SpirvBackend/include/SpirvBackend/SpirvEmitter.hpp"
@@ -532,7 +535,11 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     resourceTracker.Track(program, BindlessLowering(request), request.target.runtimeBufferDescriptors);
     deadCodeEliminator.Eliminate(program);
     dumpIr("resources");
-    if (inputInfo.compute != nullptr) ProveImageOverwrites(program, {inputInfo.compute->threadsNum[0], inputInfo.compute->threadsNum[1], inputInfo.compute->threadsNum[2]});
+    if (inputInfo.compute != nullptr) {
+        const std::array<std::uint32_t, 3> threads{inputInfo.compute->threadsNum[0], inputInfo.compute->threadsNum[1], inputInfo.compute->threadsNum[2]};
+        ProveImageOverwrites(program, threads);
+        ProveBufferStores(program, threads);
+    }
     program.Resources().srgbDecodeFormats = request.target.srgbDecodeFormats;
     program.Resources().maxImageArrayLayers = request.target.maxImageArrayLayers;
     if (request.context.convertedSamples) {
@@ -553,6 +560,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
 struct MemoPatch {
     static constexpr std::uint32_t NoBinding = ~0u;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> buffers;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> images;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> imageMetadata;
     std::vector<std::uint32_t> userWords;
     std::uint32_t shaderData = NoBinding;
     std::uint32_t flattenedSrt = NoBinding;
@@ -614,6 +623,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::uint64_t planShaderHash = 0;
     std::uint64_t planBytes = 0;
     std::uint64_t planUsed = 0;
+    bool planTapeCounted = false;
     bool nanSpeculated = false;
     bool runtimeCaptured = false;
     // A plan build that threw (an unsupported resource chain or control flow) is remembered and
@@ -725,13 +735,31 @@ std::atomic<std::uint64_t>& resourcePlanBudgetBytes() {
 std::uint64_t resourcePlanBytes(const IrResourcePlan& plan) {
     const auto bytes = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity()) * sizeof(values[0]); };
     auto total = static_cast<std::uint64_t>(sizeof(IrResourcePlan)) + static_cast<std::uint64_t>(plan.valueStorage.Size()) * sizeof(IrValue) + static_cast<std::uint64_t>(plan.blockStorage.size()) * sizeof(IrBlock);
-    for (const auto& value : plan.valueStorage) {
-        if (value.Arguments().capacity() > IrOperands::InlineCapacity) total += static_cast<std::uint64_t>(value.Arguments().capacity()) * sizeof(IrValue*);
-        total += bytes(value.OperandUses());
-    }
+    for (const auto& value : plan.valueStorage) total += value.HeapBytes();
     total += bytes(plan.blockStorage) + bytes(plan.memoryInfo) + bytes(plan.descriptorSources) + bytes(plan.controlFlow) + bytes(plan.materializationSources) + bytes(plan.srtReads) + bytes(plan.guardedSrtSlots) + bytes(plan.cleanFlatSlots) + bytes(plan.pureFlatSlots);
+    for (const auto& source : plan.descriptorSources) {
+        total += bytes(source.requiredBlocks);
+        if (source.tableColumn.has_value()) total += bytes(source.tableColumn->keyDomains) + bytes(source.tableColumn->pointerHops);
+    }
+    for (const auto& block : plan.controlFlow) total += bytes(block.successors) + bytes(block.sources) + bytes(block.images) + bytes(block.flatSlots);
+    const auto& info = plan.info;
+    total += bytes(info.buffers) + bytes(info.images) + bytes(info.runtimeImageModes) + bytes(info.samplers) + bytes(info.sampledPairs) + bytes(info.inputs) + bytes(info.outputs);
+    const auto text = [](const std::string& value) { return value.capacity() > std::string().capacity() ? static_cast<std::uint64_t>(value.capacity()) + 1u : std::uint64_t{0}; };
+    for (const auto& input : info.inputs) total += text(input.debugName);
+    for (const auto& output : info.outputs) total += text(output.debugName);
     total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.phiBlockIds) + bytes(plan.compact.phiBlocks) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
+    if (plan.tapeSlot != nullptr) total += sizeof(SrtTapeSlot);
     return total;
+}
+
+void countPlanTape(SourceEntry& source) {
+    if (source.planTapeCounted) return;
+    const auto* tape = Detail::SrtTape::Compiled(*source.plan);
+    if (tape == nullptr) return;
+    const auto bytes = tape->Bytes();
+    source.planBytes += bytes;
+    source.planTapeCounted = true;
+    resourcePlans().heldBytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 
 void holdPlan(SourceEntry& source) {
@@ -748,6 +776,7 @@ std::shared_ptr<const IrResourcePlan> takePlan(SourceEntry& source) {
     plans.heldBytes.fetch_sub(source.planBytes, std::memory_order_relaxed);
     plans.heldPlans.fetch_sub(1, std::memory_order_relaxed);
     source.planBytes = 0;
+    source.planTapeCounted = false;
     return std::exchange(source.plan, nullptr);
 }
 
@@ -904,7 +933,9 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                         source->planKey = planKey;
                         source->planShaderHash = request.shader.codeAddress;
                     }
-                    ShaderDiskCache::StorePlan(std::move(planKey), source->plan);
+                    // A plan rebuilt after eviction is stored with its first builder's address, as
+                    // when it was first built, not with this requester's.
+                    ShaderDiskCache::StorePlan(std::move(planKey), source->plan, source->planShaderHash);
                 }
             }
             holdPlan(*source);
@@ -920,6 +951,7 @@ std::shared_ptr<const IrResourcePlan> acquirePlan(const RecompileRequest& reques
             if (source->plan != nullptr || reloadPlan(*source)) {
                 if (runtimeCapture) source->runtimeCaptured = true;
                 source->planUsed = resourcePlans().clock.fetch_add(1, std::memory_order_relaxed) + 1u;
+                countPlanTape(*source);
                 return source->plan;
             }
         }
@@ -1224,6 +1256,7 @@ CompiledVariant compileVariant(const RecompileRequest& request, IrProgram progra
 
 struct SpecializedModule {
     std::uint64_t specializationId = 0;
+    std::shared_ptr<const ModuleSpecialization> key;
     std::vector<PipelineSpecializationConstant> specialization;
     std::vector<std::uint32_t> bindings;
     bool pushData = false;
@@ -1499,6 +1532,7 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
     module->hash = spirv.ContentHash();
     module->words = spirv.size();
     module->spirv = spirv.Weaken();
+    if (compute) module->key = std::make_shared<const ModuleSpecialization>(ModuleSpecialization{{classes.begin(), classes.end()}, {constants.begin(), constants.end()}});
     module->specializationId = constants.empty() ? 0u : nextVariantId();
     keepSpecializedWords(spirv);
     return {std::move(module), std::move(spirv)};
@@ -1698,7 +1732,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {BufferBase, "buffer", false}, {ImageBase, "image", false}, {VertexBase, "vertex", false}, {PushDataOffset, "push-data-offset", true}, {ExportBase, "export", false},
         {ExportPackingBase, "export-packing", false}, {DualSourceBlend, "dual-source-blend", true}, {PipelineSpecialization::RasterPrimitive, "raster-primitive", true}, {LayerExported, "layer-exported", true},
         {StencilReferenceOffset, "stencil-reference-offset", true}, {ReversedBlend, "reversed-blend", true}, {MeshLayerBase, "mesh-layer-base", true}, {MeshLayerCount, "mesh-layer-count", true},
-        {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {HeapCountBase, "heap-count", false},
+        {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {HeapCountBase, "heap-count", false},
         {MipCountBase, "mip-count", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {FoldOffsetBase, "fold-offset", false}, {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {MinLodBase, "min-lod", false},
         {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBase, "gather-lod", false}, {GatherLodBiasBase, "gather-lod-bias", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
@@ -1826,7 +1860,7 @@ const ResourceSnapshot& mergeTargetImage(const CompiledVariant& variant, const R
     return merged;
 }
 
-void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const CompiledVariant& variant) {
+void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const CompiledVariant& variant, std::size_t capturedImages) {
     const auto& layout = variant.bindings.layout;
     patch = {};
     for (std::size_t index = 0; index < plan.bindings.size(); ++index) {
@@ -1834,6 +1868,12 @@ void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const 
         const auto position = static_cast<std::uint32_t>(index);
         if (binding.descriptor.role == DescriptorRole::GuestBuffers) {
             patch.buffers.push_back({position, binding.resources});
+        } else if (binding.descriptor.role == DescriptorRole::GuestImages) {
+            std::vector<std::uint32_t> resources(binding.resources.size(), MemoPatch::NoBinding);
+            for (std::size_t element = 0; element < resources.size(); ++element) {
+                if ((binding.inactive.empty() || !binding.inactive[element]) && binding.resources[element] < capturedImages) resources[element] = binding.resources[element];
+            }
+            patch.images.push_back({position, std::move(resources)});
         } else if (binding.descriptor.role == DescriptorRole::FlattenedSrt) {
             patch.flattenedSrt = position;
         } else if (binding.descriptor.role == DescriptorRole::ShaderData) {
@@ -1843,6 +1883,10 @@ void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const 
     patch.pushData = layout.UsesPushData();
     if (patch.pushData || plan.storageData) {
         for (const auto reg : layout.userDataRegisters) patch.userWords.push_back(reg - variant.info.userDataBase);
+        constexpr auto descriptorDword = static_cast<std::uint32_t>(offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t));
+        for (const auto& entry : plan.imageMetadata) {
+            if (entry.resource < capturedImages) patch.imageMetadata.push_back({entry.offset + descriptorDword, entry.resource});
+        }
     }
     patch.valid = layout.userDataRegisters.size() <= layout.DispatchThreadLimitDword() && (patch.userWords.empty() || patch.pushData || patch.shaderData != MemoPatch::NoBinding);
 }
@@ -1877,12 +1921,8 @@ bool declaresAtomicLockTable(std::span<const std::uint32_t> words) {
     return false;
 }
 
-RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr) {
-    ResourceSnapshot merged;
-    const auto& snapshot = mergeTargetImage(variant, request, captured, registrationDefaults, merged);
-    RecompileResult result;
-    const auto& artifact = variant.artifact;
-    static_cast<CompiledShaderArtifact&>(result) = {
+CompiledShaderArtifact artifactFields(const CompiledShaderArtifact& artifact) {
+    return {
         .memoryOffsetDword = artifact.memoryOffsetDword,
         .shaderDataDwords = artifact.shaderDataDwords,
         .imageMetadataDword = artifact.imageMetadataDword,
@@ -1922,6 +1962,39 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .bindlessHeap = artifact.bindlessHeap,
         .variantId = artifact.variantId
     };
+}
+
+void appendDispatchSpecialization(RecompileResult& result, const CompiledShaderArtifact& artifact, ShaderStage stage) {
+    if (stage == ShaderStage::Compute) {
+        for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
+    }
+    if (declaresAtomicLockTable(artifact.spirv.Words())) {
+        for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
+    }
+}
+
+bool declaresRecordedIds(std::span<const std::uint32_t> words, std::span<const PipelineSpecializationConstant> constants) {
+    std::set<std::uint32_t> recorded;
+    for (const auto& constant : constants) recorded.insert(constant.id);
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (count == 0u || count > words.size() - cursor) return false;
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId) {
+            const auto id = words[cursor + 3u];
+            if (!PipelineSpecialization::IsDispatchSupplied(id) && !PipelineSpecialization::IsAtomicLockTable(id) && !recorded.contains(id)) return false;
+        }
+        cursor += count;
+    }
+    return true;
+}
+
+RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr) {
+    ResourceSnapshot merged;
+    const auto& snapshot = mergeTargetImage(variant, request, captured, registrationDefaults, merged);
+    RecompileResult result;
+    const auto& artifact = variant.artifact;
+    static_cast<CompiledShaderArtifact&>(result) = artifactFields(artifact);
     for (const auto reg : variant.bindings.layout.userDataRegisters) {
         const auto index = reg - request.context.userDataBaseRegister;
         result.userDataRegisterReads |= reg >= request.context.userDataBaseRegister && index < 64u ? std::uint64_t{1} << index : ~std::uint64_t{0};
@@ -2045,6 +2118,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
+        result.moduleSpecialization = module->key;
         bindingPlan = &entry->bindings;
     } else {
         result.spirv = artifact.spirv;
@@ -2058,7 +2132,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     const auto& tables = *resolved;
     BindingAllocationResult bindings;
     DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), &tables);
-    if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant);
+    if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant, captured.images.size());
     result.workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
     result.bindings = std::move(bindings.bindings);
     static const bool reporting = [] {
@@ -2076,13 +2150,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (std::ranges::none_of(result.bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::BdaPagetable || binding.role == DescriptorRole::FaultBuffer; })) result.bdaAbiVersion = 0u;
     result.pushConstants = std::move(bindings.pushConstants);
     result.readsDepthRemapPush = depthRemap;
-    if (request.shader.stage == ShaderStage::Compute) {
-        for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
-        result.specialization.push_back({PipelineSpecialization::StorePages, 0u});
-    }
-    if (declaresAtomicLockTable(artifact.spirv.Words())) {
-        for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
-    }
+    appendDispatchSpecialization(result, artifact, request.shader.stage);
     if (!artifact.stencilReferences.empty()) {
         if (artifact.stencilReferenceDword * sizeof(std::uint32_t) != result.pushConstants.size() || result.pushConstants.size() + sizeof(std::uint32_t) > request.layout.pushConstantSizeBytes) throw std::runtime_error("stencil replay push constant lies outside the stage range");
         result.pushConstants.resize(result.pushConstants.size() + sizeof(std::uint32_t));
@@ -2167,11 +2235,29 @@ std::optional<MeshBarycentricLayout> MeshBarycentricLayoutOf(const RecompileResu
     return layout;
 }
 
+namespace {
+
+std::atomic<std::uint64_t> addressPreparations{0};
+
+// A variant is compiled only from a program prepared at its own code address. The program kept from
+// building the resource plan belongs to whichever request reached the source first, and a program
+// carries its address into the variant (CompiledShaderInfo, and the constants a loop-guarded program
+// reports), so reusing it for a request at another address would make the entry depend on the order
+// the requests came in.
+void dropProgramAtOtherAddress(SourceEntry& source, const RecompileRequest& request) {
+    if (source.program == nullptr || source.program->Resources().shaderHash == request.shader.codeAddress) return;
+    source.program.reset();
+    addressPreparations.fetch_add(1, std::memory_order_relaxed);
+}
+
+}
+
 struct PreparedInterface {
     static CompiledVariant Compile(SourceEntry& source, const RecompileRequest& request, ShaderPreparationContext& preparation, std::exception_ptr* emissionFailure) {
         if (preparation.interfaceSource.get() != &source || preparation.interfaceProgram->Resources().shaderHash != request.shader.codeAddress) {
             preparation.interfaceSource.reset();
             preparation.interfaceProgram.reset();
+            dropProgramAtOtherAddress(source, request);
             auto program = source.program != nullptr ? std::move(source.program) : std::make_unique<IrProgram>(PrepareResourceProgram(request, &preparation));
             recordEmissionFailure(emissionFailure, [&] { prepareInterface(request, *program); });
             preparation.interfaceSource = source.shared_from_this();
@@ -2208,20 +2294,21 @@ void NoteFailureOnce() {
 }
 
 struct CompileTimer {
+    ShaderStage stage;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-    CompileTimer() = default;
+    explicit CompileTimer(ShaderStage stage) : stage(stage) {}
     CompileTimer(const CompileTimer&) = delete;
     CompileTimer& operator=(const CompileTimer&) = delete;
     ~CompileTimer() {
-        if (const auto* sink = Diagnostics(); sink != nullptr && sink->compileTime != nullptr) {
-            sink->compileTime(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-        }
+        const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+        ShaderDiskCache::NoteCompileTime(stage, static_cast<std::uint64_t>(nanoseconds));
+        if (const auto* sink = Diagnostics(); sink != nullptr && sink->compileTime != nullptr) sink->compileTime(nanoseconds);
     }
 };
 
 template <typename Compile>
-auto CountedCompile(Compile&& compile) {
-    const CompileTimer timer;
+auto CountedCompile(ShaderStage stage, Compile&& compile) {
+    const CompileTimer timer(stage);
     try {
         auto result = compile();
         NoteShader(0);
@@ -2288,6 +2375,94 @@ bool validateCompressedSIntExportsIfMemoized(SourceEntry& source, const Recompil
     return true;
 }
 
+std::atomic<TranslationObserver> translationObserver{nullptr};
+
+void observeTranslation(const RecompileRequest& request, std::span<const std::byte> diskKey, const CompiledVariant& variant, const SourceEntry& source, bool hit) noexcept {
+    const auto observer = translationObserver.load(std::memory_order_acquire);
+    if (observer == nullptr) return;
+    TranslationEvent event;
+    event.request = &request;
+    event.diskKey = diskKey;
+    event.entryAddress = variant.info.shaderHash;
+    event.planAddress = source.planKey.empty() ? 0u : source.planShaderHash;
+    event.variantId = variant.artifact.variantId;
+    event.spirvWords = variant.artifact.spirv.size();
+    event.hit = hit;
+    observer(event);
+}
+
+// APS5_VERIFY_SHADER_CACHE_HITS=N translates every N-th disk hit again at the entry's code address
+// and compares the entry's bytes, and the plan's bytes when the plan came from disk, with what this
+// process would write. Nothing is stored; a mismatch uses the new translation.
+std::uint64_t VerifyShaderCacheHits() {
+    static const std::uint64_t every = [] {
+        const char* value = std::getenv("APS5_VERIFY_SHADER_CACHE_HITS");
+        return value != nullptr && *value != '\0' ? static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) : std::uint64_t{0};
+    }();
+    return every;
+}
+
+struct HitVerification {
+    std::atomic<std::uint64_t> seen{0};
+    std::atomic<std::uint64_t> checked{0};
+    std::atomic<std::uint64_t> mismatches{0};
+    std::atomic<std::uint64_t> plansChecked{0};
+    std::atomic<std::uint64_t> planMismatches{0};
+    std::atomic<std::uint64_t> failures{0};
+};
+
+HitVerification& hitVerification() {
+    static HitVerification counts;
+    return counts;
+}
+
+bool sameBytes(std::span<const std::byte> left, std::span<const std::byte> right) {
+    return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin());
+}
+
+std::optional<CompiledVariant> verifyHit(const SourceEntry& source, const RecompileRequest& request, std::span<const std::byte> diskKey, const CompiledVariant& loaded) {
+    const auto every = VerifyShaderCacheHits();
+    auto& counts = hitVerification();
+    if (every == 0u || counts.seen.fetch_add(1, std::memory_order_relaxed) % every != 0u) return std::nullopt;
+    const auto stored = ShaderDiskCache::ReadEntryFile(diskKey);
+    if (!stored.has_value()) return std::nullopt;
+    auto at = request;
+    at.shader.codeAddress = loaded.info.shaderHash;
+    std::optional<CompiledVariant> fresh;
+    try {
+        fresh = compileVariant(at, PrepareResourceProgram(at));
+        fresh->layout = request.layout;
+    } catch (const std::exception& error) {
+        if (counts.failures.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[shader-disk-cache] verify could not translate stage %u at 0x%llx: %s\n", static_cast<unsigned>(request.shader.stage), static_cast<unsigned long long>(at.shader.codeAddress), error.what());
+        return std::nullopt;
+    }
+    counts.checked.fetch_add(1, std::memory_order_relaxed);
+    const auto bytes = ShaderDiskCache::EncodeEntry(diskKey, *fresh);
+    const bool same = sameBytes(bytes, *stored);
+    if (!same) {
+        const auto count = counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+        if (count < 20u) std::fprintf(stderr, "[shader-disk-cache] verify mismatch: stage %u at 0x%llx, entry %s, %zu stored bytes (hash %016llx) against %zu translated (hash %016llx)\n", static_cast<unsigned>(request.shader.stage), static_cast<unsigned long long>(at.shader.codeAddress), ShaderDiskCache::EntryName(diskKey).c_str(), stored->size(), static_cast<unsigned long long>(HashBytes(*stored)), bytes.size(), static_cast<unsigned long long>(HashBytes(bytes)));
+    }
+    if (!source.planKey.empty() && source.planShaderHash != 0u) {
+        if (const auto storedPlan = ShaderDiskCache::ReadEntryFile(source.planKey)) {
+            auto planRequest = request;
+            planRequest.shader.codeAddress = source.planShaderHash;
+            try {
+                const ResourceProgram resource(planRequest);
+                counts.plansChecked.fetch_add(1, std::memory_order_relaxed);
+                if (!sameBytes(ShaderDiskCache::EncodePlanEntry(source.planKey, *resource.plan), *storedPlan)) {
+                    const auto count = counts.planMismatches.fetch_add(1, std::memory_order_relaxed);
+                    if (count < 20u) std::fprintf(stderr, "[shader-disk-cache] verify mismatch: resource plan of stage %u at 0x%llx, entry %s\n", static_cast<unsigned>(request.shader.stage), static_cast<unsigned long long>(planRequest.shader.codeAddress), ShaderDiskCache::EntryName(source.planKey).c_str());
+                }
+            } catch (const std::exception&) {
+                counts.failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (same) return std::nullopt;
+    return fresh;
+}
+
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
     validateCompressedSIntExports(source, request);
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
@@ -2310,6 +2485,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         CompiledVariant loaded;
         if (ShaderDiskCache::Load(diskKey, loaded, request.target.nonConstantImageOffsets)) {
             loaded.layout = request.layout;
+            if (auto fresh = verifyHit(source, request, diskKey, loaded)) loaded = std::move(*fresh);
             if (loaded.artifact.bindlessHeap) ResourceMaterializer::RegisterBindlessInterfaces(loaded.info.info, loaded.info.stage);
             loaded.artifact.variantId = nextVariantId();
             ShaderDiskCache::ReleaseMapped(loaded.artifact.spirv);
@@ -2319,6 +2495,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
                 source.nanSpeculated = true;
                 MarkNanSpeculationApplied(request.shader.codeAddress);
             }
+            observeTranslation(request, diskKey, *variant, source, true);
         }
     }
     if (variant == nullptr) {
@@ -2326,10 +2503,11 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         std::exception_ptr emissionFailure;
         try {
             auto compiled = [&] {
-                if (layoutPair && preparation != nullptr) return CountedCompile([&] { return PreparedInterface::Compile(source, request, *preparation, &emissionFailure); });
+                if (layoutPair && preparation != nullptr) return CountedCompile(request.shader.stage, [&] { return PreparedInterface::Compile(source, request, *preparation, &emissionFailure); });
+                dropProgramAtOtherAddress(source, request);
                 auto program = source.program != nullptr ? std::move(*source.program) : PrepareResourceProgram(request, preparation);
                 source.program.reset();
-                return CountedCompile([&] { return compileVariant(request, std::move(program), &emissionFailure); });
+                return CountedCompile(request.shader.stage, [&] { return compileVariant(request, std::move(program), &emissionFailure); });
             }();
             variant = std::make_shared<const CompiledVariant>(std::move(compiled));
         } catch (...) {
@@ -2339,7 +2517,8 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         if (NanSpeculationApplied(request.shader.codeAddress)) source.nanSpeculated = true;
         if (disk) {
             if (auto persisted = ShaderDiskCache::Persist(diskKey, *variant)) variant = std::move(persisted);
-            else ShaderDiskCache::Store(std::move(diskKey), variant);
+            else ShaderDiskCache::Store(diskKey, variant);
+            observeTranslation(request, diskKey, *variant, source, false);
         }
     }
     source.program.reset();
@@ -2370,7 +2549,7 @@ RecompileResult recompileOnce(const RecompileRequest& request) {
         auto program = PrepareResourceProgram(request);
         const auto plan = materializer.ExtractPlan(program);
         materializer.Materialize(plan, runtime, snapshot);
-        const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
+        const auto variant = CountedCompile(request.shader.stage, [&] { return compileVariant(request, std::move(program)); });
         return materializeResult(variant, request, snapshot);
     }
     const auto source = getSource(request);
@@ -2444,11 +2623,39 @@ struct ResultMemoCounters {
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
 };
 
+void patchImageAddress(std::span<std::uint32_t, 8> words, const DescriptorValue& descriptor) {
+    if (descriptor.dwordCount != 8u) throw std::runtime_error("a patched guest image descriptor is not eight dwords");
+    words[0] = descriptor.dwords[0];
+    words[1] = (words[1] & ~0xffu) | (descriptor.dwords[1] & 0xffu);
+    words[7] = descriptor.dwords[7];
+}
+
 void applyMemoPatch(RecompileResult& result, const MemoPatch& patch, const ResourceSnapshot& snapshot) {
     for (const auto& [binding, resources] : patch.buffers) {
         auto& words = result.bindings.at(binding).guestDescriptor;
         if (words.size() != resources.size() * 4u) throw std::runtime_error("a patched guest buffer binding changed its width");
         for (std::size_t element = 0; element < resources.size(); ++element) std::copy_n(snapshot.buffers.at(resources[element]).dwords.begin(), 4u, words.begin() + element * 4u);
+    }
+    for (const auto& [binding, resources] : patch.images) {
+        auto& words = result.bindings.at(binding).guestDescriptor;
+        if (words.size() != resources.size() * 8u) throw std::runtime_error("a patched guest image binding changed its width");
+        for (std::size_t element = 0; element < resources.size(); ++element) {
+            if (resources[element] != MemoPatch::NoBinding) patchImageAddress(std::span<std::uint32_t, 8>(words.data() + element * 8u, 8u), snapshot.images.at(resources[element]));
+        }
+    }
+    for (const auto& [dword, resource] : patch.imageMetadata) {
+        const auto& descriptor = snapshot.images.at(resource);
+        if (patch.pushData) {
+            if ((static_cast<std::size_t>(dword) + 8u) * sizeof(std::uint32_t) > result.pushConstants.size()) throw std::runtime_error("patched image metadata lies outside the push data");
+            std::array<std::uint32_t, 8> words{};
+            std::memcpy(words.data(), result.pushConstants.data() + dword * sizeof(std::uint32_t), sizeof(words));
+            patchImageAddress(words, descriptor);
+            std::memcpy(result.pushConstants.data() + dword * sizeof(std::uint32_t), words.data(), sizeof(words));
+        } else {
+            auto& words = result.bindings.at(patch.shaderData).guestDescriptor;
+            if (static_cast<std::size_t>(dword) + 8u > words.size()) throw std::runtime_error("patched image metadata lies outside the shader data");
+            patchImageAddress(std::span<std::uint32_t, 8>(words.data() + dword, 8u), descriptor);
+        }
     }
     if (!patch.userWords.empty()) {
         if (patch.pushData) {
@@ -2480,6 +2687,7 @@ const char* patchedResultDifference(const RecompileResult& patched, const Recomp
         if (left.role != right.role || left.binding != right.binding || left.count != right.count) return "binding shape";
         if (left.guestDescriptor != right.guestDescriptor) return "binding words";
         if (left.bufferReadExtent != right.bufferReadExtent) return "buffer read extent";
+        if (left.bufferStoreBounds != right.bufferStoreBounds) return "buffer store bounds";
     }
     return nullptr;
 }
@@ -2507,7 +2715,7 @@ std::uint64_t vectorBytes(const ElementFlags& values) {
 }
 
 std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
-    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerScaledUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.imageUnnormalizedScaled) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
+    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerScaledUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.imageUnnormalizedScaled) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips) + vectorBytes(binding.bufferStoreBounds);
 }
 
 std::uint64_t resultBytes(const RecompileResult& result) {
@@ -2520,8 +2728,9 @@ std::uint64_t resultBytes(const RecompileResult& result) {
 }
 
 std::uint64_t patchBytes(const MemoPatch& patch) {
-    auto total = static_cast<std::uint64_t>(sizeof(MemoPatch)) + vectorBytes(patch.buffers) + vectorBytes(patch.userWords);
+    auto total = static_cast<std::uint64_t>(sizeof(MemoPatch)) + vectorBytes(patch.buffers) + vectorBytes(patch.images) + vectorBytes(patch.imageMetadata) + vectorBytes(patch.userWords);
     for (const auto& buffer : patch.buffers) total += vectorBytes(buffer.second);
+    for (const auto& image : patch.images) total += vectorBytes(image.second);
     return total;
 }
 
@@ -2809,6 +3018,10 @@ void reportResultMemo() {
     const auto ghostHits = counters.ghostHits.exchange(0, std::memory_order_relaxed);
     const auto total = static_cast<double>(hits + patched + misses);
     ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed, %llu misses of trimmed results; %llu results held, %.1f MiB of a %.1f MiB budget (%llu growths)\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(ghostHits), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resultMemoBudget()) / 1048576.0, static_cast<unsigned long long>(counters.growths.load(std::memory_order_relaxed)));
+    const auto facts = ResourceMaterializer::BindlessFacts();
+    static BindlessFactsCounts reported{};
+    ProfileLine("[recompile] bindless facts (10 s): %llu identity hits, %llu content hits, %llu built, %llu mismatches\n", static_cast<unsigned long long>(facts.identityHits - reported.identityHits), static_cast<unsigned long long>(facts.contentHits - reported.contentHits), static_cast<unsigned long long>(facts.built - reported.built), static_cast<unsigned long long>(facts.mismatches - reported.mismatches));
+    reported = facts;
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
@@ -2856,7 +3069,33 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         const auto fields = BufferSpecializationFields(snapshot.buffers.at(index));
         mix(BaseFormattedReadExtent(buffer, fields.word3, snapshot));
     }
-    mixDescriptors(snapshot.images);
+    if (masked) {
+        const bool metadataAddress = !GcnGuestShaders();
+        mix(snapshot.images.size());
+        for (std::size_t index = 0; index < snapshot.images.size(); ++index) {
+            const auto& value = snapshot.images[index];
+            mix(value.dwordCount);
+            mix(value.availableDwordMask);
+            if (index >= info.images.size() || info.images[index].table != NoTable || value.dwordCount != 8u) {
+                for (std::uint32_t i = 0; i < value.dwordCount && i < value.dwords.size(); ++i) mix(value.dwords[i]);
+                continue;
+            }
+            mix(value.dwords[0] != 0u || (value.dwords[1] & 0xffu) != 0u ? 1u : 0u);
+            mix(value.dwords[1] & ~0xffu);
+            for (std::uint32_t i = 2; i < 7u; ++i) mix(value.dwords[i]);
+            mix(metadataAddress ? (value.dwords[7] != 0u ? 1u : 0u) : value.dwords[7]);
+            auto same = index;
+            for (std::size_t other = 0; other < index; ++other) {
+                if (snapshot.images[other] == value) {
+                    same = other;
+                    break;
+                }
+            }
+            mix(same);
+        }
+    } else {
+        mixDescriptors(snapshot.images);
+    }
     mixDescriptors(snapshot.samplers);
     mix(snapshot.registeredImages.size());
     for (const auto& view : snapshot.registeredImages) {
@@ -3099,7 +3338,7 @@ std::shared_ptr<const RecompileResult> RecompileImpl(const RecompileRequest& req
     if (capture.runtimeBufferDescriptors != request.target.runtimeBufferDescriptors) throw std::runtime_error("ShaderRecompiler: resource capture was made with the other buffer descriptor mode");
     if (!request.useCache || capture.source == nullptr) {
         auto program = PrepareResourceProgram(request);
-        const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
+        const auto variant = CountedCompile(request.shader.stage, [&] { return compileVariant(request, std::move(program)); });
         return std::make_shared<const RecompileResult>(materializeResult(variant, request, capture.snapshot));
     }
     if (!ResultMemo()) return std::make_shared<const RecompileResult>(materializeVariant(*capture.source, request, capture.snapshot));
@@ -3407,6 +3646,134 @@ std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest&
     return result;
 }
 
+std::optional<SpecializedCacheKeyFields> ParseSpecializedCacheKey(std::span<const std::byte> key) {
+    constexpr std::string_view tag = "specialized-spirv";
+    if (key.size() < tag.size() || std::memcmp(key.data(), tag.data(), tag.size()) != 0) return std::nullopt;
+    std::size_t position = tag.size();
+    bool ok = true;
+    const auto take = [&]() -> std::uint64_t {
+        std::uint64_t value = 0;
+        if (!ok || key.size() - position < sizeof(value)) {
+            ok = false;
+            return 0;
+        }
+        std::memcpy(&value, key.data() + position, sizeof(value));
+        position += sizeof(value);
+        return value;
+    };
+    const auto count = [&](std::uint64_t perItem) -> std::size_t {
+        const auto items = take();
+        if (!ok || items > (key.size() - position) / (perItem * sizeof(std::uint64_t))) {
+            ok = false;
+            return 0;
+        }
+        return static_cast<std::size_t>(items);
+    };
+    SpecializedCacheKeyFields fields;
+    fields.base.low = take();
+    fields.base.high = take();
+    const auto patches = count(4u);
+    for (std::size_t index = 0; ok && index < patches * 4u; ++index) static_cast<void>(take());
+    const auto stencil = count(1u);
+    for (std::size_t index = 0; ok && index < stencil; ++index) static_cast<void>(take());
+    static_cast<void>(take());
+    fields.hostSubgroupSize = static_cast<std::uint32_t>(take());
+    static_cast<void>(take());
+    static_cast<void>(take());
+    const auto classes = count(1u);
+    fields.classes.reserve(classes);
+    for (std::size_t index = 0; ok && index < classes; ++index) fields.classes.push_back(static_cast<std::uint32_t>(take()));
+    const auto constants = count(1u);
+    fields.constants.reserve(constants);
+    for (std::size_t index = 0; ok && index < constants; ++index) {
+        const auto word = take();
+        fields.constants.push_back({static_cast<std::uint32_t>(word >> 32u), static_cast<std::uint32_t>(word)});
+    }
+    if (!ok) return std::nullopt;
+    return fields;
+}
+
+std::vector<RecordedBinding> RecordedBindingsOf(const RecompileResult& result) {
+    std::vector<RecordedBinding> bindings;
+    bindings.reserve(result.bindings.size());
+    for (const auto& binding : result.bindings) bindings.push_back({binding.descriptorSet, binding.binding, binding.kind, binding.role, binding.count});
+    return bindings;
+}
+
+RecordedMaterialization MaterializeRecordedSpecialization(const RecompileRequest& request, const SourceHandle& handle, const RecordedSpecialization& recorded) {
+    RecordedMaterialization materialized;
+    const auto refuse = [&](RecordedRefusal refusal) {
+        materialized.refusal = refusal;
+        return materialized;
+    };
+    if (request.shader.stage != ShaderStage::Compute) return refuse(RecordedRefusal::NotCompute);
+    if (handle.artifact == nullptr || !MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
+    const auto& variant = *handle.artifact;
+    const auto& artifact = variant.artifact;
+    const bool pushData = variant.bindings.layout.UsesPushData();
+    const bool earlier = recorded.layout != RecordedConstantLayout;
+    if (!earlier && (recorded.pushConstantBytes != 0u) != pushData) return refuse(RecordedRefusal::PushConstants);
+    auto module = recorded.module;
+    auto bindings = recorded.bindings;
+    auto pushConstantBytes = recorded.pushConstantBytes;
+    if (earlier) {
+        const auto before = module != nullptr ? std::span<const PipelineSpecializationConstant>(module->constants) : std::span<const PipelineSpecializationConstant>{};
+        const auto plan = DescriptorBindingBuilder{}.PrepareRecorded(variant.bindings.layout, variant.info.info, before, request.target.shaderImageMinLod, materialized.filledIds);
+        materialized.renumbered = true;
+        if (module != nullptr || !plan.specialization.empty() || pushData || artifact.bindlessHeap) {
+            ModuleSpecialization current;
+            if (module != nullptr) current.classes = module->classes;
+            else current.classes.assign(ShaderVertexStageInfo::MaxResources, 0u);
+            current.constants = plan.specialization;
+            current.constants.push_back({PipelineSpecialization::MeshLayerBase, 0u});
+            current.constants.push_back({PipelineSpecialization::MeshLayerCount, 0xffffffffu});
+            if (pushData) current.constants.push_back({PipelineSpecialization::PushDataOffset, request.layout.pushConstantOffsetBytes / 4u});
+            module = std::make_shared<const ModuleSpecialization>(std::move(current));
+        }
+        bindings.clear();
+        for (const auto& binding : plan.bindings) bindings.push_back({binding.descriptor.descriptorSet, binding.descriptor.binding, binding.descriptor.kind, binding.descriptor.role, binding.descriptor.count});
+        pushConstantBytes = pushData ? artifact.shaderDataDwords * static_cast<std::uint32_t>(sizeof(std::uint32_t)) : 0u;
+    }
+    auto result = std::make_shared<RecompileResult>();
+    static_cast<CompiledShaderArtifact&>(*result) = artifactFields(artifact);
+    if (module == nullptr) {
+        if (!declaresRecordedIds(artifact.spirv.Words(), {})) return refuse(RecordedRefusal::SpecializationIds);
+        result->spirv = artifact.spirv;
+    } else {
+        if (module->classes.size() != ShaderVertexStageInfo::MaxResources || std::ranges::any_of(module->classes, [](std::uint32_t value) { return value != 0u; })) return refuse(RecordedRefusal::Classes);
+        if (!declaresRecordedIds(artifact.spirv.Words(), module->constants)) return refuse(RecordedRefusal::SpecializationIds);
+        auto specialized = specializeModule(artifact, module->classes, module->constants, request.target);
+        const auto& built = specialized.module;
+        if (pushData && !built->pushData) return refuse(RecordedRefusal::PushConstants);
+        const std::set<std::uint32_t> kept(built->bindings.begin(), built->bindings.end());
+        if (earlier) std::erase_if(bindings, [&](const RecordedBinding& binding) { return !kept.contains(binding.binding); });
+        std::set<std::uint32_t> shape;
+        for (const auto& binding : bindings) shape.insert(binding.binding);
+        if (shape != kept || shape.size() != bindings.size()) return refuse(RecordedRefusal::BindingShape);
+        result->specializationId = built->specializationId;
+        result->spirv = std::move(specialized.spirv);
+        result->specialization = built->specialization;
+        result->moduleSpecialization = built->key;
+    }
+    result->workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
+    result->bindings.reserve(bindings.size());
+    for (const auto& binding : bindings) {
+        DescriptorBinding described{};
+        described.kind = binding.kind;
+        described.role = binding.role;
+        described.descriptorSet = binding.descriptorSet;
+        described.binding = binding.binding;
+        described.count = binding.count;
+        result->bindings.push_back(std::move(described));
+    }
+    if (std::ranges::none_of(result->bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::BdaPagetable || binding.role == DescriptorRole::FaultBuffer; })) result->bdaAbiVersion = 0u;
+    result->pushConstants.assign(pushConstantBytes, std::byte{0});
+    appendDispatchSpecialization(*result, artifact, ShaderStage::Compute);
+    result->cacheHit = true;
+    materialized.result = std::move(result);
+    return materialized;
+}
+
 std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime, const SourceHandle& handle) {
     const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     if (handle.source == nullptr) throw std::runtime_error("ShaderRecompiler: source handle is missing");
@@ -3442,7 +3809,7 @@ std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request
             request, [&] { return RecompileImpl(request, capture, memoHit); },
             [&] {
                 auto program = PrepareResourceProgram(request);
-                const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
+                const auto variant = CountedCompile(request.shader.stage, [&] { return compileVariant(request, std::move(program)); });
                 return std::make_shared<const RecompileResult>(materializeResult(variant, request, capture.snapshot));
             });
     });
@@ -3518,9 +3885,93 @@ SpecializedWordsCounters SpecializedWordsTotals() {
     return {counts.rebuilt.load(std::memory_order_relaxed), counts.reloadedFile.load(std::memory_order_relaxed) + pending, counts.reloadedBytes.load(std::memory_order_relaxed), pending, counts.diskMisses.load(std::memory_order_relaxed), counts.mismatches.load(std::memory_order_relaxed)};
 }
 
+std::uint64_t ResourcePlanBytes(const IrResourcePlan& plan) {
+    const auto* tape = Detail::SrtTape::Compiled(plan);
+    return resourcePlanBytes(plan) + (tape != nullptr ? tape->Bytes() : 0u);
+}
+
 ResourcePlanCounters ResourcePlanTotals() {
     auto& plans = resourcePlans();
     return {plans.heldBytes.load(std::memory_order_relaxed), plans.heldPlans.load(std::memory_order_relaxed), plans.evictions.load(std::memory_order_relaxed), plans.reloads.load(std::memory_order_relaxed)};
+}
+
+
+void SetTranslationObserver(TranslationObserver observer) noexcept {
+    translationObserver.store(observer, std::memory_order_release);
+}
+
+VerifiedShaderCacheHits VerifiedHits() {
+    const auto& counts = hitVerification();
+    return {counts.checked.load(std::memory_order_relaxed), counts.mismatches.load(std::memory_order_relaxed), counts.plansChecked.load(std::memory_order_relaxed), counts.planMismatches.load(std::memory_order_relaxed), counts.failures.load(std::memory_order_relaxed)};
+}
+
+std::uint32_t HostSubgroupSizeOf(const RecompileRequest& request) {
+    return HostSubgroupSize(request);
+}
+
+std::uint64_t AddressPreparations() {
+    return addressPreparations.load(std::memory_order_relaxed);
+}
+
+CacheTranslation TranslateForCache(const RecompileRequest& request, std::uint64_t planAddress, CacheTranslationMode mode) {
+    CacheTranslation result;
+    if (!ShaderDiskCache::Enabled() || DebugProbeActive()) {
+        result.refused = "the shader disk cache is off";
+        return result;
+    }
+    // The NaN-suppression marker comes from a runtime failure registry, not from the request.
+    if (NanSpeculationSuppressed(request.shader.codeAddress)) {
+        result.refused = "runtime state";
+        return result;
+    }
+    const bool write = mode == CacheTranslationMode::Write;
+    const auto hostSubgroupSize = HostSubgroupSize(request);
+    ShaderDiskCache::BuildKey(request, hostSubgroupSize, result.key);
+    result.present = write && ShaderDiskCache::Contains(result.key);
+    std::optional<ResourceProgram> planned;
+    if (planAddress == 0u || !diskPlans()) {
+        result.planWithheld = true;
+    } else {
+        auto planRequest = request;
+        planRequest.shader.codeAddress = planAddress;
+        std::vector<std::byte> variantPlanKey;
+        ShaderDiskCache::BuildPlanKey(request, hostSubgroupSize, variantPlanKey);
+        ShaderDiskCache::BuildPlanKey(planRequest, HostSubgroupSize(planRequest), result.planKey);
+        if (!sameBytes(variantPlanKey, result.planKey)) {
+            result.planWithheld = true;
+            result.planKey.clear();
+        } else if (write && ShaderDiskCache::Contains(result.planKey)) {
+            result.planPresent = true;
+        } else {
+            // As getSource builds it for the program's first requester: the program is kept for
+            // that requester's variant.
+            planned.emplace(planRequest);
+            result.planEntry = ShaderDiskCache::EncodePlanEntry(result.planKey, *planned->plan);
+            if (result.planEntry.empty()) throw std::runtime_error("TranslateForCache: the resource plan does not encode");
+            result.planBytes = result.planEntry.size();
+            if (planAddress != request.shader.codeAddress) planned.reset();
+        }
+    }
+    if (!result.present) {
+        auto program = [&] {
+            if (planned.has_value() && planned->program != nullptr) return std::move(*planned->program);
+            return PrepareResourceProgram(request);
+        }();
+        planned.reset();
+        const CompileTimer timer(request.shader.stage);
+        auto variant = compileVariant(request, std::move(program));
+        variant.layout = request.layout;
+        result.spirvWords = variant.artifact.spirv.size();
+        result.entry = ShaderDiskCache::EncodeEntry(result.key, variant);
+        result.entryBytes = result.entry.size();
+    }
+    if (write) {
+        if (!result.entry.empty() && !ShaderDiskCache::WriteEntryFile(result.key, result.entry, ShaderDiskCache::EntryKind::Variant)) throw std::runtime_error("TranslateForCache: cannot write " + ShaderDiskCache::EntryName(result.key));
+        if (!result.planEntry.empty() && !ShaderDiskCache::WriteEntryFile(result.planKey, result.planEntry, ShaderDiskCache::EntryKind::Plan)) throw std::runtime_error("TranslateForCache: cannot write " + ShaderDiskCache::EntryName(result.planKey));
+        std::vector<std::byte>().swap(result.entry);
+        std::vector<std::byte>().swap(result.planEntry);
+    }
+    return result;
 }
 
 }

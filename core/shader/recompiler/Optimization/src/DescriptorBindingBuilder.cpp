@@ -46,6 +46,7 @@ static_assert(PipelineSpecialization::GatherBorderBase + ShaderInfo::MaxSamplers
 static_assert(PipelineSpecialization::ImageComponentBase + ShaderInfo::MaxImages <= PipelineSpecialization::NormalizedImageBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::CompareReferenceFormatBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::D16TowardZeroBase);
+static_assert((PipelineSpecialization::ImageNormalizedValues << RuntimeAbi::SampledImageComponentShift) == RuntimeAbi::SampledImageNormalizedBit);
 static_assert(PipelineSpecialization::GatherImageShapeBase + ShaderInfo::MaxImages <= PipelineSpecialization::PackedStoreSwizzleModeBase);
 static_assert(PipelineSpecialization::PackedStoreSwizzleModeBase + ShaderInfo::MaxImages <= PipelineSpecialization::ImageComponentBase);
 static_assert(PipelineSpecialization::HalfBorderUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::RectListCullNan);
@@ -535,6 +536,20 @@ std::uint32_t BaseFormattedReadExtent(const BufferResource& buffer, std::uint32_
     return bufferReadExtent(buffer, word3, snapshot);
 }
 
+namespace {
+
+// Whether a sample of the image may read a format the shader converts itself, so it also carries compare words.
+bool ConvertsSamples(const ShaderInfo& info, std::uint32_t index) {
+    return !info.images[index].srgbDecodeCompatible && index < info.runtimeImageModes.size() && std::ranges::any_of(info.runtimeImageModes.at(index), [](const ImageResource& mode) { return IsConvertedUnormTextureFormat(mode.conversionFormat); });
+}
+
+// Bit 0: the image mode samples with the guest's filter; bit 1: it needs the point-filtered copy of the sampler.
+std::uint32_t SamplerModeOf(const ImageResource& image) {
+    return !image.constantSwizzle && (image.numericClass == IrTextureNumericClass::Uint || image.numericClass == IrTextureNumericClass::Sint || image.conversionFormat != IrBufferFormat::Invalid || image.depthBits) ? 2u : 1u;
+}
+
+}
+
 BufferFields BufferSpecializationFields(const DescriptorValue& descriptor) {
     const auto stride = (descriptor.dwords[1] >> 16u) & 0x3fffu;
     const auto tail = (stride == 0u ? descriptor.dwords[2] : stride * descriptor.dwords[2]) & 3u;
@@ -619,7 +634,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     }
     std::vector<std::uint32_t> compareStates(info.images.size());
     for (std::uint32_t index = 0; index < info.images.size(); ++index) {
-        const bool convertedSample = !info.images[index].srgbDecodeCompatible && index < info.runtimeImageModes.size() && std::ranges::any_of(info.runtimeImageModes.at(index), [](const ImageResource& mode) { return IsConvertedUnormTextureFormat(mode.conversionFormat); });
+        const bool convertedSample = ConvertsSamples(info, index);
         if (info.images[index].volumeGather) {
             if (info.images[index].depthCompare || convertedSample) fail("a 3D gather of a compared or converted image is not implemented");
             compareStates[index] = ResourceMaterializer::VolumeGatherState(info, snapshot, index);
@@ -711,16 +726,15 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     std::vector<std::uint32_t> samplerIntegerModes(info.samplers.size(), 0u);
     std::vector<std::uint32_t> samplerFloatModes(info.samplers.size(), 0u);
     std::vector<std::uint32_t> directSamplerModes(info.samplers.size(), 0u);
-    const auto samplerMode = [](const ImageResource& image) { return !image.constantSwizzle && (image.numericClass == IrTextureNumericClass::Uint || image.numericClass == IrTextureNumericClass::Sint || image.conversionFormat != IrBufferFormat::Invalid || image.depthBits) ? 2u : 1u; };
     const auto pairSampler = [&](std::uint32_t sampler, const ImageResource& image) {
-        const auto mode = samplerMode(image);
+        const auto mode = SamplerModeOf(image);
         samplerModes.at(sampler) |= mode;
         (image.numericClass == IrTextureNumericClass::Uint || image.numericClass == IrTextureNumericClass::Sint ? samplerIntegerModes : samplerFloatModes).at(sampler) |= mode;
     };
     for (const auto& pair : info.sampledPairs) {
         const auto& image = info.images.at(pair.image);
         if (image.table == NoTable) {
-            const auto mode = samplerMode(info.runtimeImageModes.at(pair.image).at(imageModes[pair.image]));
+            const auto mode = SamplerModeOf(info.runtimeImageModes.at(pair.image).at(imageModes[pair.image]));
             pairSampler(pair.sampler, info.runtimeImageModes.at(pair.image).at(imageModes[pair.image]));
             directSamplerModes.at(pair.sampler) |= mode;
         } else {
@@ -734,10 +748,10 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             const auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
             if (plan.sampledImageState.empty()) {
                 plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, overrides});
+                plan.specialization.push_back({PipelineSpecialization::NormalizedImageBase + index, (flags & PipelineSpecialization::ImageNormalizedValues) != 0u ? 1u : 0u});
             } else {
-                plan.sampledImageState.at(index) = (snapshot.images.at(index).dwords[3] & 0xfffu) | (overrides << RuntimeAbi::SampledImageComponentShift);
+                plan.sampledImageState.at(index) = (snapshot.images.at(index).dwords[3] & 0xfffu) | (flags << RuntimeAbi::SampledImageComponentShift);
             }
-            plan.specialization.push_back({PipelineSpecialization::NormalizedImageBase + index, (flags & PipelineSpecialization::ImageNormalizedValues) != 0u ? 1u : 0u});
         }
         if (info.images[index].mipMode != ImageMipMode::DynamicStorage) continue;
         const auto word = snapshot.images.at(index).dwords[3];
@@ -796,6 +810,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 physical.bufferExtent.push_back(buffer.maxByteExtent);
                 physical.bufferReadBound.push_back(buffer.dynamicAccess || buffer.written || buffer.atomic ? 0u : buffer.staticReadExtent);
                 physical.bufferReadExtent.push_back(BaseFormattedReadExtent(buffer, BufferSpecializationFields(snapshot.buffers.at(resource)).word3, snapshot));
+                physical.bufferStoreBounds.push_back(buffer.storeBound);
                 if (buffer.written || buffer.atomic) ++entry.writtenBuffers;
                 else ++entry.readOnlyBuffers;
             }
@@ -878,6 +893,158 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     }
     for (auto& binding : plan.bindings) {
         if (binding.descriptor.role == DescriptorRole::ImageTable || binding.descriptor.role == DescriptorRole::ImageStorageTable) binding.tableSamplerMasks = samplerMasks;
+    }
+    return plan;
+}
+
+namespace {
+
+// Constant layout 0 gave each binding kind 128 descriptor slots.
+constexpr std::uint32_t EarlierDescriptorIndexStride = 128u;
+static_assert(EarlierDescriptorIndexStride < PipelineSpecialization::DescriptorIndexStride);
+
+// Constant layout 0 counted an image's modes without the converted signed formats and the descriptor-only query.
+std::uint32_t CurrentImageMode(const ImageModeList& modes, std::uint32_t recorded) {
+    for (std::uint32_t mode = 0; mode < modes.size(); ++mode) {
+        if (IsConvertedSignedTextureFormat(modes.at(mode).conversionFormat) || ResourceMaterializer::DescriptorOnlyQuery(modes.at(mode))) continue;
+        if (recorded == 0u) return mode;
+        --recorded;
+    }
+    fail("a recorded image mode is not one this build offers");
+}
+
+}
+
+DescriptorBindingPlan DescriptorBindingBuilder::PrepareRecorded(const IrBindingLayout& layout, const ShaderInfo& info, std::span<const PipelineSpecializationConstant> recorded, bool shaderImageMinLod, std::uint32_t& filled) const {
+    namespace Ids = PipelineSpecialization;
+    DescriptorBindingPlan plan;
+    std::map<std::uint32_t, std::uint32_t> values;
+    for (const auto& constant : recorded) values.emplace(constant.id, constant.value);
+    const auto recordedValue = [&](std::uint32_t id) {
+        const auto found = values.find(id);
+        return found != values.end() ? found->second : 0u;
+    };
+    const auto push = [&](std::uint32_t id, std::uint32_t value) {
+        if (!values.contains(id)) ++filled;
+        plan.specialization.push_back({id, value});
+    };
+    const auto keep = [&](std::uint32_t id, std::uint32_t words = 1u) {
+        for (std::uint32_t word = 0; word < words; ++word) push(id + word, recordedValue(id + word));
+    };
+    const bool sampledImageState = layout.sampledImageStateCount != 0u;
+    std::vector<std::uint32_t> imageModes(info.images.size());
+    for (std::uint32_t index = 0; index < info.images.size(); ++index) {
+        if (info.images[index].table == NoTable) imageModes[index] = CurrentImageMode(info.runtimeImageModes.at(index), recordedValue(Ids::ImageBase + index * Ids::ImageWords));
+    }
+    for (std::uint32_t index = 0; index < info.samplers.size(); ++index) {
+        const auto& sampler = info.samplers[index];
+        if (FoldsTexelOffsets(sampler)) keep(Ids::FoldOffsetBase + index);
+        if (SamplesBaseLevelIfUnnormalized(sampler)) keep(Ids::UnnormalizedBaseLevelBase + index);
+        if (SamplesScaledIfUnnormalized(sampler)) keep(Ids::UnnormalizedScaledBase + index);
+        if (MirrorsIfUnnormalized(sampler)) {
+            keep(Ids::MirrorUnnormalizedBase + index);
+            keep(Ids::HalfBorderUnnormalizedBase + index);
+        }
+        if (sampler.table != NoTable) continue;
+        if (AppliesLodBiasInShader(sampler)) keep(Ids::SamplerLodBiasBase + index);
+        if ((sampler.uses & SamplerUseGatherLod) != 0u) {
+            const auto state = recordedValue(Ids::GatherLodBase + index);
+            push(Ids::GatherLodBase + index, SamplerMinLod(state) | (SamplerMaxLod(state) << 12u) | (state & 0xff000000u));
+            keep(Ids::GatherLodBiasBase + index);
+            keep(Ids::GatherBorderBase + index);
+        }
+    }
+    std::set<std::uint32_t> gathered;
+    for (const auto& pair : info.sampledPairs) {
+        if ((info.samplers.at(pair.sampler).uses & SamplerUseGatherLod) == 0u || info.images.at(pair.image).table != NoTable || !gathered.insert(pair.image).second) continue;
+        keep(Ids::GatherImageMinLodBase + pair.image);
+        keep(Ids::GatherImageShapeBase + pair.image);
+    }
+    for (std::uint32_t index = 0; index < info.images.size(); ++index) {
+        const auto& image = info.images[index];
+        if (image.volumeGather) {
+            keep(Ids::VolumeGatherBase + index);
+            continue;
+        }
+        if (!image.depthCompare && !ConvertsSamples(info, index)) continue;
+        keep(Ids::CompareReferenceFormatBase + index);
+        keep(Ids::CompareBase + index * Ids::CompareWords, Ids::CompareWords);
+    }
+    for (std::uint32_t index = 0; index < info.buffers.size(); ++index) {
+        const auto& buffer = info.buffers[index];
+        const bool readOnly = !buffer.written && !buffer.atomic;
+        const auto first = Ids::BufferBase + index * Ids::BufferWords;
+        if (!Ids::RuntimeBufferStride(true)) keep(first);
+        if (!Ids::RuntimeBufferFormat(true, buffer.descriptorFormatted || buffer.formattedReadMask != 0u, buffer.formatted, readOnly)) keep(first + 1u);
+        if (!Ids::RuntimeBufferAlignment(true, readOnly)) keep(first + 2u, 2u);
+    }
+    for (std::uint32_t index = 0; index < info.images.size(); ++index) {
+        const auto& image = info.images[index];
+        if (image.table != NoTable) continue;
+        const auto& modes = info.runtimeImageModes.at(index);
+        if (std::ranges::any_of(modes, [](const ImageResource& mode) { return mode.conversionFormat == FmaskExpansion; })) keep(Ids::FmaskFormatBase + index);
+        if (std::ranges::any_of(modes, [](const ImageResource& mode) { return mode.packed && mode.written && mode.byElements != 0u; })) keep(Ids::PackedStoreSwizzleModeBase + index);
+        if (std::ranges::any_of(modes, ResourceMaterializer::DescriptorOnlyQuery)) keep(Ids::DescriptorQueryBase + 4u * index, 4u);
+        const auto first = Ids::ImageBase + index * Ids::ImageWords;
+        push(first, imageModes[index]);
+        if (!sampledImageState) keep(first + 1u, 4u);
+        if (!image.depthBitsCompatible) keep(Ids::D16TowardZeroBase + index);
+        keep(Ids::CubeFaceLimitBase + index);
+        if (shaderImageMinLod) keep(Ids::MinLodBase + index);
+        if (const auto storage = ResourceMaterializer::StorageReadImage(info, index); storage != NoTable) {
+            const auto read = recordedValue(Ids::StorageReadBase + index);
+            push(Ids::StorageReadBase + index, read != 0u ? CurrentImageMode(info.runtimeImageModes.at(storage), read - 1u) + 1u : 0u);
+        }
+        if (image.resourceClass == ImageResourceClass::Storage && image.written && !image.atomic) keep(Ids::StoreQuantizeBase + index * Ids::StoreQuantizeWords, Ids::StoreQuantizeWords);
+    }
+    std::vector<std::uint32_t> samplerModes(info.samplers.size(), 0u);
+    for (const auto& pair : info.sampledPairs) {
+        const auto& image = info.images.at(pair.image);
+        samplerModes.at(pair.sampler) |= image.table == NoTable ? SamplerModeOf(info.runtimeImageModes.at(pair.image).at(imageModes[pair.image])) : 3u;
+    }
+    for (std::uint32_t index = 0; index < info.images.size(); ++index) {
+        if (info.images[index].table == NoTable && !sampledImageState) {
+            keep(Ids::ImageComponentBase + index);
+            keep(Ids::NormalizedImageBase + index);
+        }
+        if (info.images[index].mipMode == ImageMipMode::DynamicStorage) keep(Ids::MipCountBase + index);
+    }
+    plan.bindings.reserve(layout.descriptors.size());
+    for (const auto& logical : layout.descriptors) {
+        const bool imageHeap = ImageBindingResourceClass(logical.kind) != ImageResourceClass::None;
+        const bool samplerHeap = logical.kind == DescriptorBindingKind::Samplers;
+        auto count = static_cast<std::uint32_t>(logical.resources.size());
+        if (imageHeap || samplerHeap) {
+            const auto kind = static_cast<std::uint32_t>(logical.kind);
+            count = 0;
+            std::uint32_t previous = UINT32_MAX;
+            std::uint32_t mip = 0;
+            for (std::uint32_t element = 0; element < logical.resources.size(); ++element) {
+                const auto resource = logical.resources[element];
+                bool active = true;
+                if (imageHeap) {
+                    const auto& mode = info.runtimeImageModes.at(resource).at(imageModes[resource]);
+                    mip = previous == resource ? mip + 1u : 0u;
+                    previous = resource;
+                    active = DescriptorBindingForImage(mode) == logical.kind && !mode.constantSwizzle && !ResourceMaterializer::DescriptorOnlyQuery(mode) && (info.images.at(resource).mipMode != ImageMipMode::DynamicStorage || mip < recordedValue(Ids::MipCountBase + resource));
+                } else {
+                    active = (samplerModes.at(resource) & (1u << (element & 1u))) != 0u;
+                }
+                const auto id = Ids::DescriptorIndex(kind, element);
+                if (!values.contains(Ids::DescriptorIndexBase + kind * EarlierDescriptorIndexStride + element)) ++filled;
+                plan.specialization.push_back({id, active ? count : 0u});
+                if (active) ++count;
+            }
+            push(Ids::HeapCountBase + kind, std::max(1u, count));
+            if (count == 0u) continue;
+        }
+        PreparedDescriptorBinding entry{};
+        entry.descriptor.descriptorSet = RuntimeAbi::DescriptorSet;
+        entry.descriptor.binding = NativeBinding(IrShaderStage::Compute, logical.kind);
+        entry.descriptor.count = std::max(1u, count);
+        entry.descriptor.kind = PhysicalKindFor(logical.kind);
+        entry.descriptor.role = RoleFor(logical.kind);
+        plan.bindings.push_back(std::move(entry));
     }
     return plan;
 }

@@ -1,6 +1,5 @@
 #include "BdaShader.hpp"
 #include "BdaAbi.hpp"
-#include "PipelineSpecialization.hpp"
 #include "IntermediateRepresentation/IrMetadata/ShaderStage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -18,6 +17,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <spirv/unified1/spirv.hpp>
 
 namespace {
 
@@ -66,11 +66,8 @@ public:
             moduleInfo.codeSize = code.size_bytes();
             moduleInfo.pCode = code.data();
             Check(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule")(context.device, &moduleInfo, nullptr, &module), "vkCreateShaderModule");
-            const std::uint32_t storePages = 1u;
-            const VkSpecializationMapEntry entry{ShaderRecompiler::PipelineSpecialization::StorePages, 0u, sizeof(storePages)};
-            const VkSpecializationInfo specialization{1u, &entry, sizeof(storePages), &storePages};
             VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", &specialization};
+            pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
             pipelineInfo.layout = layout;
             Check(context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateComputePipelines");
         } catch (...) { release(); throw; }
@@ -731,10 +728,12 @@ static void RunBdaStorePageTests(const Context& context) {
     constexpr std::uint64_t guest = 0x7fff12400000ULL;
     Buffer unbound(context, 2 * page, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer masked(context, page, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer plain(context, page, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer pool(context, Abi::StorePagePoolBytes(slots), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-    std::array<Abi::Range, 2> ranges{{
+    std::array<Abi::Range, 3> ranges{{
         {guest, guest + 2 * page, unbound.DeviceAddress(), Abi::Read | Abi::Write | Abi::Spill, 0},
         {guest + 2 * page, guest + 3 * page, masked.DeviceAddress(), Abi::Read | Abi::Write | Abi::Masked, 0},
+        {guest + 3 * page, guest + 4 * page, plain.DeviceAddress(), Abi::Read | Abi::Write, 0},
     }};
     Require(Abi::AssignWrittenBlocks(ranges.data(), ranges.size()), "the store page test ranges did not get written-page blocks");
     Buffer table(context, sizeof(Abi::Header) + sizeof(ranges), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -747,6 +746,7 @@ static void RunBdaStorePageTests(const Context& context) {
     const auto reset = [&](bool attached) {
         std::memset(unbound.Bytes().data(), 0x77, unbound.Bytes().size());
         std::memset(masked.Bytes().data(), 0xcd, masked.Bytes().size());
+        std::memset(plain.Bytes().data(), 0x55, plain.Bytes().size());
         std::memset(pool.Bytes().data(), 0, pool.Bytes().size());
         std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
         std::memset(output.Bytes().data(), 0, output.Bytes().size());
@@ -758,6 +758,7 @@ static void RunBdaStorePageTests(const Context& context) {
         faultWords[Abi::StorePageBaseWord] = static_cast<std::uint32_t>(guest);
         faultWords[Abi::StorePageBaseWord + 1] = static_cast<std::uint32_t>(guest >> 32u);
         faultWords[Abi::StorePageSlotsWord] = slots;
+        faultWords[Abi::StorePagesAttachedWord] = 1;
     };
     const auto slotOf = [&](std::uint64_t address) -> std::optional<std::uint32_t> {
         const auto key = Abi::StorePageKey(guest, address);
@@ -781,6 +782,11 @@ static void RunBdaStorePageTests(const Context& context) {
         const auto bytes = buffer.Bytes();
         return std::all_of(bytes.begin(), bytes.end(), [&](std::byte value) { return value == fill; });
     };
+    const auto declared = MakeBdaStoreLoadTestShader(guest + 0x104, guest + 0x104, 0xa1b2c3d4u, 32);
+    for (std::size_t cursor = 5; cursor < declared.size() && (declared[cursor] >> 16u) != 0u; cursor += declared[cursor] >> 16u) {
+        const bool specialized = (declared[cursor] & 0xffffu) == spv::OpDecorate && (declared[cursor] >> 16u) == 4u && declared[cursor + 2u] == spv::DecorationSpecId;
+        Require(!specialized, "a compute module storing through addresses declares specialization constant " + std::to_string(specialized ? declared[cursor + 3u] : 0u) + ", so a use with store pages would need a pipeline of its own");
+    }
     reset(true);
     auto [stored, loaded] = run(MakeBdaStoreLoadTestShader(guest + 0x104, guest + 0x104, 0xa1b2c3d4u, 32));
     Require(stored.state == Abi::FaultState::Empty, "a store into an unbound heap mirror block published a fault");
@@ -839,10 +845,34 @@ static void RunBdaStorePageTests(const Context& context) {
     Require(noWrites(), "a store refused for want of a store page was recorded as written");
     Require(untouched(unbound, std::byte{0x77}), "a refused store reached the unbound block's memory");
     reset(false);
+    words(fault)[Abi::StorePagesAttachedWord] = 1;
     std::tie(stored, loaded) = run(MakeBdaStoreLoadTestShader(guest + 8, guest + 8, 0xa1b2c3d4u, 32));
-    Require(stored.state == Abi::FaultState::Ready && stored.reason == Abi::FaultReason::StorePages, "a store into an unbound block without a store page table did not fault");
-    Require(untouched(unbound, std::byte{0x77}), "a store without a store page table reached the unbound block's memory");
+    Require(stored.state == Abi::FaultState::Ready && stored.reason == Abi::FaultReason::StorePages && stored.address == guest + 8, "a store into an unbound block with store pages attached but no store page table did not fault");
+    Require(words(fault)[Abi::StorePageOverflowWord] == 1, "a store with store pages attached but no store page table did not mark the overflow");
+    Require(untouched(unbound, std::byte{0x77}), "a store with store pages attached but no store page table reached the unbound block's memory");
     Require(noWrites(), "a store refused without a store page table was recorded as written");
+    reset(false);
+    std::tie(stored, loaded) = run(MakeBdaStoreLoadTestShader(guest + 8, guest + 8, 0xa1b2c3d4u, 32));
+    Require(stored.state == Abi::FaultState::Ready && stored.reason == Abi::FaultReason::StorePages && stored.address == guest + 8, "a store into an unbound block without store pages attached did not fault");
+    Require(words(fault)[Abi::StorePageOverflowWord] == 0, "a store without store pages attached searched the store page table");
+    Require(untouched(unbound, std::byte{0x77}), "a store without store pages attached reached the unbound block's memory");
+    reset(false);
+    std::tie(stored, loaded) = run(MakeBdaStoreLoadTestShader(guest + 2 * page + 0x10, guest + 2 * page + 0x10, 0xa1b2c3d4u, 32));
+    Require(stored.state == Abi::FaultState::Ready && stored.reason == Abi::FaultReason::StorePages && stored.address == guest + 2 * page + 0x10, "a store into a copy-backed heap mirror without store pages attached did not fault");
+    Require(untouched(masked, std::byte{0xcd}), "a store into a copy-backed heap mirror without store pages attached reached its memory");
+    for (const bool attached : {false, true}) {
+        reset(attached);
+        std::tie(stored, loaded) = run(MakeBdaStoreLoadTestShader(guest + 3 * page + 0x40, guest + 0x20, 0x13572468u, 32));
+        std::uint32_t direct = 0;
+        std::memcpy(&direct, plain.Bytes().data() + 0x40, sizeof(direct));
+        Require(direct == 0x13572468u, std::string("a store into a range without heap mirror flags did not reach its memory ") + (attached ? "with" : "without") + " store pages attached");
+        if (attached) {
+            Require(stored.state == Abi::FaultState::Empty && loaded == 0x77777777u, "a read of an unbound block with store pages attached did not read its memory (got " + Hex(loaded) + ")");
+        } else {
+            Require(stored.state == Abi::FaultState::Ready && stored.reason == Abi::FaultReason::StorePages && stored.address == guest + 0x20 && stored.bytes == 1, "a read of an unbound block without store pages attached did not fault at its first byte");
+        }
+        Require(!slotOf(guest + 0x20).has_value(), "a read claimed a store page");
+    }
 }
 
 static void RunStorePageGatherTests(const Context& context) {

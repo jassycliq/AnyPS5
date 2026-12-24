@@ -46,6 +46,7 @@ enum class PipelineLibraryPath : std::uint32_t {
     InterlockEpilog,
     GeometryStage,
     EmptyIdentity,
+    KeptPixelPatch,
     Count,
 };
 

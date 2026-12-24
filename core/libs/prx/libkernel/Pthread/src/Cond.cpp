@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -133,6 +134,11 @@ int finishWait(std::shared_ptr<TimedWait::Condition>& condition, bool timedOut) 
     return timedOut ? sceTimedOut : 0;
 }
 
+void describeCondition(const void* object, WaitNotes::Described& out) {
+    std::snprintf(out.text, sizeof(out.text), "condition variable, mutex in parentheses");
+    out.signal = &static_cast<const TimedWait::Condition*>(object)->lastSignal;
+}
+
 int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mutex, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
     if (!condition)
         return SCE_KERNEL_ERROR_EINVAL;
@@ -145,6 +151,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         const void* caller; const bool& timedOut; std::chrono::steady_clock::time_point start;
         ~Trace() { KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
     } trace{caller, timedOut, waitStart};
+    WaitNotes::Scope note("scePthreadCondWait", condition.get(), describeCondition, caller, reinterpret_cast<std::uintptr_t>(m));
     if (m->_type == MutexType::Recursive) {
         const auto waiter = AddWaiter(condition.get());
         WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
@@ -290,6 +297,7 @@ int APS5_VABI scePthreadCondSignal(PthreadCond* cond) {
     const auto resolved = resolveCond(cond);
     if (!resolved)
         return SCE_KERNEL_ERROR_EINVAL;
+    WaitNotes::Signal(resolved->lastSignal);
     resolved->NotifyOne();
     return 0;
 }
@@ -298,6 +306,7 @@ int APS5_VABI scePthreadCondBroadcast(PthreadCond* cond) {
     const auto resolved = resolveCond(cond);
     if (!resolved)
         return SCE_KERNEL_ERROR_EINVAL;
+    WaitNotes::Signal(resolved->lastSignal);
     resolved->NotifyAll();
     return 0;
 }
@@ -310,6 +319,7 @@ int APS5_VABI scePthreadCondSignalto(PthreadCond* cond, Pthread thread) {
         return SCE_KERNEL_ERROR_ESRCH;
     if (!IsWaiting(resolved.get(), thread))
         return SCE_KERNEL_ERROR_EPERM;
+    WaitNotes::Signal(resolved->lastSignal);
     resolved->NotifyAll();
     return 0;
 }

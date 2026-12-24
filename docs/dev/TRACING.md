@@ -216,6 +216,22 @@ For example, save these instrumented records as `jobs.json` and run
 The miss waits 3 ms in the queue and runs for 5 ms, so `longest_ms.vs0` is 5. Only the part of
 the execution interval inside a slow frame contributes to that frame's `by_phase_ms.job`.
 The hit brings `hit_rate` to 0.5 without adding a second execution interval.
+## Profile records
+
+Every profile line (`[present]`, `[import-heat]`, `[hooksync]` and the other periodic reports) is also written as one
+JSON record: its time in seconds since the first report, its tag, its format string and the values it printed. When
+stderr is redirected to a file the records go beside it as `<log stem>.profile.jsonl`; otherwise they go to
+`aps5-profile.jsonl` in `APS5_TRACE_DIR` when it is set, and without either no records are written. The text log is
+unchanged apart from one `[profile-output]` line naming the file.
+
+```sh
+python tools/profile_summary.py stderr.profile.jsonl            # headline medians, last minute and whole run
+python tools/profile_summary.py stderr.profile.jsonl --tag lock # every value of one report, named by its format
+```
+
+An event trace (`APS5_TRACE_SECONDS`) also marks the recorder's waits for the GPU (`Recorder.lockedWait`,
+`Recorder.unlockedWait`, `Recorder.hookWait`, each named by its sync source) next to the GPU mutex waits, so the
+threads' waits can be lined up with the GPU's idle gaps.
 
 ## Shader registers
 

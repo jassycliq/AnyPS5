@@ -2769,6 +2769,11 @@ const ShaderRecompiler::ImageOverwriteDispatch*& OverwriteDispatch() {
     return dispatch;
 }
 
+const StoreBoundDispatch*& CurrentStoreBoundDispatch() {
+    thread_local const StoreBoundDispatch* dispatch = nullptr;
+    return dispatch;
+}
+
 std::shared_ptr<StorageTexture> CachedStorageSurface(const Context& context, const GuestTextureResource& resource) {
     return cachedStorageTexture(context, {}, resource, 0);
 }
@@ -3020,7 +3025,7 @@ VkDescriptorPool CreateSetPool(const Context& context, std::span<const VkDescrip
 // ends), so no build takes the shared mutex per phase; the totals lag by up to 999 builds per
 // worker.
 constexpr std::size_t BuildPhaseCount = static_cast<std::size_t>(ShaderResources::BuildPhase::Count);
-constexpr std::array<const char*, BuildPhaseCount> BuildPhaseNames{"bindings", "precollect", "guest memory upload", "descriptors", "stage A", "images", "bda", "stage B"};
+constexpr std::array<const char*, BuildPhaseCount> BuildPhaseNames{"bindings", "precollect", "guest memory upload", "descriptors", "stage A", "images", "bda", "image tables", "stage B"};
 
 struct BuildProfile {
     AgcDriver::Mutex mutex;
@@ -3073,6 +3078,15 @@ struct BufferWriteCounters {
     std::atomic<std::uint64_t> elements{0};
     std::atomic<std::uint64_t> readOnly{0};
     std::atomic<std::uint64_t> notesSkipped{0};
+    // Store bounds (narrowProvenWrites): written-element notes cut to the bytes the dispatch can
+    // store, the bytes cut, and the notes kept whole by reason.
+    std::atomic<std::uint64_t> boundNarrowed{0};
+    std::atomic<std::uint64_t> boundBytesCut{0};
+    std::atomic<std::uint64_t> boundNoFacts{0};
+    std::atomic<std::uint64_t> boundAddressStores{0};
+    std::atomic<std::uint64_t> boundRangeRefused{0};
+    std::atomic<std::uint64_t> boundShared{0};
+    std::atomic<std::uint64_t> boundNotInPlace{0};
     std::atomic<std::int64_t> lastReport{0};
 };
 
@@ -3093,17 +3107,80 @@ MovedInPlaceCounters& MovedInPlace() {
 
 }
 
+namespace {
+
+const char* ProfiledStageName(ShaderRecompiler::ShaderStage stage) {
+    switch (stage) {
+        case ShaderRecompiler::ShaderStage::Compute: return "compute";
+        case ShaderRecompiler::ShaderStage::Vertex: return "vertex";
+        case ShaderRecompiler::ShaderStage::TessellationControl: return "tessellation-control";
+        case ShaderRecompiler::ShaderStage::TessellationEvaluation: return "tessellation-evaluation";
+        case ShaderRecompiler::ShaderStage::Geometry: return "geometry";
+        case ShaderRecompiler::ShaderStage::Fragment: return "fragment";
+        case ShaderRecompiler::ShaderStage::Local: return "local";
+        case ShaderRecompiler::ShaderStage::Mesh: return "mesh";
+    }
+    return "other";
+}
+
+std::string DescribeProfiledShaders(std::span<const CompiledShader> shaders) {
+    bool mesh = false;
+    std::string stages;
+    for (const auto& shader : shaders) {
+        if (shader.program == nullptr) continue;
+        mesh = mesh || shader.stage == ShaderRecompiler::ShaderStage::Mesh;
+        std::size_t tables = 0;
+        std::size_t elements = 0;
+        for (const auto& binding : shader.program->bindings) {
+            if (binding.role != ShaderRecompiler::DescriptorRole::ImageTable && binding.role != ShaderRecompiler::DescriptorRole::ImageStorageTable) continue;
+            ++tables;
+            elements += binding.count;
+        }
+        stages += std::string(stages.empty() ? "" : " ") + ProfiledStageName(shader.stage) + ":heap=" + (shader.program->bindlessHeap ? "1" : "0") + ",per-draw-tables=" + std::to_string(tables) + "/" + std::to_string(elements);
+    }
+    return std::string(" [mesh-pipeline=") + (mesh ? "1" : "0") + (stages.empty() ? "" : " ") + stages + "]";
+}
+
+}
+
 double ShaderResources::phase(BuildPhase which) {
     if (!BuildProfiled()) return 0.0;
     const auto now = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration<double, std::milli>(now - phaseStart).count();
     addBuildPhase(which, ms);
-    if (ms > 50) AgcDriver::ProfilePrint_nid_no_patch("[resources] %s took %.0f ms (%zu textures, %zu storage images, %zu buffers, bda %d)\n", BuildPhaseNames[static_cast<std::size_t>(which)], ms, textures.size(), storageTextures.size(), allocations.size(), usesBda ? 1 : 0);
+    if (ms > 50) AgcDriver::ProfilePrint_nid_no_patch("[resources] %s took %.0f ms (%zu textures, %zu storage images, %zu buffers, bda %d)%s\n", BuildPhaseNames[static_cast<std::size_t>(which)], ms, textures.size(), storageTextures.size(), allocations.size(), usesBda ? 1 : 0, profiledShaders.c_str());
     phaseStart = now;
     return ms;
 }
 
 namespace {
+
+// Under APS5_PROFILE_DRAW: the first 64 distinct buffer ranges of 64 MiB or more a build binds, with where they came
+// from and how far the registered allocation at their base reaches, to tell a wide descriptor from a merge of many.
+constexpr std::uint64_t WideTraceBytes = 64ull << 20u;
+constexpr std::size_t WideTraceLines = 64;
+
+bool firstWide(std::uint64_t base, std::uint64_t bytes, std::uint64_t program) {
+    static std::mutex mutex;
+    static std::set<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> seen;
+    std::lock_guard lock(mutex);
+    return seen.size() < WideTraceLines && seen.emplace(base, bytes, program).second;
+}
+
+void traceWideBindless(std::uint64_t base, std::uint64_t bytes, std::uint64_t program) {
+    if (bytes < WideTraceBytes || !BuildProfiled() || !firstWide(base, bytes, program)) return;
+    const auto mappedEnd = RegisteredReadableEnd(base);
+    AgcDriver::ProfilePrint_nid_no_patch("[wide-buffer] bindless read range 0x%llx+0x%llx (%.1f MiB) in program 0x%llx; registered readable memory from its base reaches 0x%llx (%.1f MiB)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), bytes / 1048576.0, static_cast<unsigned long long>(program), static_cast<unsigned long long>(mappedEnd), mappedEnd > base ? (mappedEnd - base) / 1048576.0 : 0.0);
+}
+
+void traceWideDescriptor(std::span<const std::uint32_t> words, std::uint64_t boundBytes, std::uint64_t program, std::uint32_t binding, std::uint32_t element, bool written, bool read, bool atomic, std::uint32_t readBound, std::uint32_t extent) {
+    if (boundBytes < WideTraceBytes || !BuildProfiled()) return;
+    const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
+    const auto base = descriptor.Base48();
+    if (!firstWide(base, boundBytes, program)) return;
+    const auto mappedEnd = RegisteredReadableEnd(base);
+    AgcDriver::ProfilePrint_nid_no_patch("[wide-buffer] V# 0x%llx+0x%llx (%.1f MiB bound) in program 0x%llx binding %u element %u: stride %u, records %u, declared 0x%llx, swizzle %d, add tid %d, format %u, out of bounds %u; written %d read %d atomic %d, read bound %u, extent %u; registered readable memory from its base reaches 0x%llx (%.1f MiB)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(boundBytes), boundBytes / 1048576.0, static_cast<unsigned long long>(program), binding, element, static_cast<unsigned>(descriptor.Stride()), descriptor.NumRecords(), static_cast<unsigned long long>(descriptor.GetSize()), descriptor.SwizzleEnabled() ? 1 : 0, descriptor.AddTid() ? 1 : 0, static_cast<unsigned>(descriptor.RawFormat()), static_cast<unsigned>(descriptor.OutOfBounds()), written ? 1 : 0, read ? 1 : 0, atomic ? 1 : 0, readBound, extent, static_cast<unsigned long long>(mappedEnd), mappedEnd > base ? (mappedEnd - base) / 1048576.0 : 0.0);
+}
 
 std::uint32_t IrStage(ShaderRecompiler::ShaderStage stage) {
     using Ir = ShaderRecompiler::IrShaderStage;
@@ -3425,6 +3502,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
     if (BuildProfiled()) {
         auto& profile = ThreadBuilds();
         if (++profile.builds % 1000 == 0) profile.merge();
+        profiledShaders = DescribeProfiledShaders(shaders);
     }
     try {
         Require(!shaders.empty() && context.limits.maxBoundDescriptorSets >= 1, "shader descriptor set exceeds device limits");
@@ -3451,9 +3529,11 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 const auto flat = std::find_if(programBindings.begin(), programBindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::FlattenedSrt; });
                 if (flat != programBindings.end()) srtGuardFaults.push_back({IrStage(shader.stage), flat->guestDescriptor});
             }
+            if (shader.programAddress != 0u && std::find(stagePrograms.begin(), stagePrograms.end(), shader.programAddress) == stagePrograms.end()) stagePrograms.push_back(shader.programAddress);
             const VkShaderStageFlags flags = VulkanStage(shader.stage);
             for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) {
-                guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
+                traceWideBindless(base, bytes, shader.programAddress);
+                guestMemory.AddReadable(base, static_cast<std::size_t>(bytes), true);
                 bindlessReads.emplace_back(base, base + bytes);
             }
             const std::uint64_t heapHeader = shader.program->bindlessHeap ? 1u : 0u;
@@ -3532,7 +3612,15 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                         const bool atomic = element < binding.bufferAtomic.size() && binding.bufferAtomic[element];
                         const bool read = element < binding.bufferRead.size() && binding.bufferRead[element];
                         const std::uint32_t extent = element < binding.bufferExtent.size() ? binding.bufferExtent[element] : 0u;
+                        const std::uint32_t readBound = element < binding.bufferReadBound.size() ? binding.bufferReadBound[element] : 0u;
                         const auto index = addGuestBuffer(binding, element, target, indexAddress, indexBytes, written, atomic, read, extent);
+                        if (element < binding.bufferStoreBounds.size() && binding.bufferStoreBounds[element].proved && allocations[index].guest && allocations[index].written) {
+                            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4);
+                            const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+                            // A swizzled, ADD_TID or indexed V# addresses bytes the affine bound does not model.
+                            if (descriptor.Type() == 0u && !descriptor.SwizzleEnabled() && !descriptor.AddTid()) storeBounds.push_back({allocations[index].address, allocations[index].size, descriptor.Stride(), binding.bufferStoreBounds[element]});
+                        }
+                        traceWideDescriptor(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4), allocations[index].size, shader.programAddress, binding.binding, element, written, read, atomic, readBound, extent);
                         const bool classified = element < binding.bufferWritten.size() && element < binding.bufferRead.size() && element < binding.bufferAtomic.size();
                         allocations[index].writeOnly = classified && allocations[index].guest && allocations[index].written && binding.bufferWritten[element] && !read && !atomic;
                         const auto& push = shader.program->pushConstants;
@@ -3899,6 +3987,8 @@ void ShaderResources::buildComplete() {
         if (bda) bda->SetSrtGuards(std::move(srtGuardFaults));
         finishImageTables();
         phase(BuildPhase::Bda);
+        finishImageTables();
+        phase(BuildPhase::ImageTables);
         if (_set != VK_NULL_HANDLE || fragment.set != VK_NULL_HANDLE) {
             // One update call for the whole set: the info arrays are sized up front so every write's
             // pointer into them stays valid until the call.
@@ -4110,6 +4200,7 @@ void ShaderResources::noteReusable() {
     const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && guestMemory.SpaceOnly() && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
     // Taken whether or not the object turns out reusable: the lookups' records are this build's.
     captureValidation(spaceReusable);
+    if (drawBuild && usesBda && bdaReadOnly && !guestMemory.SpaceOnly()) guestMemory.TraceSpaceBlockers();
     reusable = false;
     perUseTextures = false;
     importsReconcilable = false;
@@ -5226,7 +5317,10 @@ bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std
     };
     if ((context.copiedWriters != nullptr && overlaps(*context.copiedWriters)) || overlaps(*drawWriters) || (labels && recorder->CompletionLabelIn(address, bytes))) {
         Recorder::CountSync(4);
-        recorder->SyncThrough(address, bytes);
+        // APS5_NO_UNLOCKED_RESOURCE_SYNC off: the wait without the GpuMutex when this thread's acquisition
+        // is the outermost one and no pass or dispatch run of the open batch is open; the recorder
+        // is not touched after it (callers read Recorder::Active() again).
+        recorder->SyncThrough(address, bytes, Recorder::UnlockedResourceSync() && recorder->OpenWorkBarriered());
         return true;
     }
     return false;
@@ -5507,17 +5601,17 @@ ShaderResources::IndexOutcome ShaderResources::indexRevalidate(std::span<const C
     auto& bumped = ShaderRecompiler::ThreadOwned(bumpedSlot);
     thread_local std::vector<std::size_t>* lookedSlot = nullptr;
     auto& looked = ShaderRecompiler::ThreadOwned(lookedSlot);
-    thread_local std::vector<std::uint64_t>* blocksSlot = nullptr;
+    thread_local std::vector<GuestMemory::BlockRange>* blocksSlot = nullptr;
     auto& blocks = ShaderRecompiler::ThreadOwned(blocksSlot);
-    thread_local std::vector<std::uint64_t>* lookupBlocksSlot = nullptr;
+    thread_local std::vector<GuestMemory::BlockRange>* lookupBlocksSlot = nullptr;
     auto& lookupBlocks = ShaderRecompiler::ThreadOwned(lookupBlocksSlot);
     check = perElementTextures;
     bumped.clear();
     looked.clear();
-    const auto elementsOf = [&](const std::vector<std::uint64_t>& from, std::vector<std::size_t>& into) {
-        for (const auto block : from) {
-            auto entry = std::lower_bound(subscribedBlocks.begin(), subscribedBlocks.end(), std::pair<std::uint64_t, std::size_t>{block, 0});
-            for (; entry != subscribedBlocks.end() && entry->first == block; ++entry) {
+    const auto elementsOf = [&](const std::vector<GuestMemory::BlockRange>& from, std::vector<std::size_t>& into) {
+        for (const auto& range : from) {
+            auto entry = std::lower_bound(subscribedBlocks.begin(), subscribedBlocks.end(), std::pair<std::uint64_t, std::size_t>{range.first, 0});
+            for (; entry != subscribedBlocks.end() && entry->first <= range.last; ++entry) {
                 if (entry->second == TableSpanElement) return false;
                 into.push_back(entry->second);
             }
@@ -7722,6 +7816,11 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
                 Sampler::Validate(context, resource);
                 Require(!Sampler::ShaderAppliesLodBias(resource), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
                 Require(!Sampler::ReadsOpaqueBlackBorder(resource), "a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
+                const bool border = resource.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || resource.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || resource.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+                for (const auto shift : {0u, 3u, 6u}) {
+                    const auto clamp = (elementWords[0] >> shift) & 7u;
+                    Require(!border || clamp <= 3u || clamp == 6u, "a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented");
+                }
                 Require(!SingleLevelSamplerWords(elementWords, true, false).has_value(), "a sampler table entry with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
             } catch (const std::runtime_error& error) {
                 rejected = error.what();
@@ -9419,8 +9518,335 @@ void ShaderResources::WriteBack() {
     if (unaligned) std::rethrow_exception(unaligned);
 }
 
-bool ShaderResources::StorePages() const {
-    return bda != nullptr && bda->StorePages();
+namespace {
+
+// Store-reach narrowing (APS5_NARROW_STORE_REACH): an address-based dispatch notes every writable
+// region its address table reaches as pending GPU writes, so a CPU read anywhere in those heaps
+// waits for it. Each program's checked uses report what they really stored (their written ranges
+// and resident store pages); once a program's span set stops growing for APS5_NARROW_STORE_SOAK
+// finished uses in a row, its later uses note only those spans (or nothing, for a program that
+// stored nothing in all of them). A finished use that stored outside its spans is a miss: the
+// program goes back to learning when the missed span lies in a mapping newer than its learned
+// ones (a remap, at most three times), and keeps full reach for good otherwise, as it does when a
+// check overflowed or did not run for a narrowed use. "shadow" learns and counts the same way but
+// still notes full reach. Draws are keyed by their stage programs (DrawStoreKey) and learn the
+// same way when they complete; other uses without a program keep full reach. Spans default to
+// 16 MiB (APS5_NARROW_STORE_SPAN_KIB), so allocations sliding inside a pool stay in one span.
+namespace StoreReach {
+
+enum class Mode { Off, Shadow, Live, Ceiling };
+
+Mode ModeSetting() {
+    static const Mode mode = [] {
+        const char* value = std::getenv("APS5_NARROW_STORE_REACH");
+        if (value == nullptr || *value == '\0' || std::string_view(value) == "0") return Mode::Off;
+        if (std::string_view(value) == "ceiling") return Mode::Ceiling;
+        return std::string_view(value) == "shadow" ? Mode::Shadow : Mode::Live;
+    }();
+    return mode;
+}
+
+unsigned SpanShift() {
+    static const unsigned shift = [] {
+        const char* value = std::getenv("APS5_NARROW_STORE_SPAN_KIB");
+        const auto kib = value != nullptr ? std::strtoull(value, nullptr, 10) : 16384ull;
+        return kib >= 4 ? static_cast<unsigned>(std::min<std::uint64_t>(std::bit_width(kib) - 1, 30)) + 10u : 24u;
+    }();
+    return shift;
+}
+
+unsigned Soak() {
+    static const unsigned soak = [] {
+        const char* value = std::getenv("APS5_NARROW_STORE_SOAK");
+        const auto runs = value != nullptr ? std::strtoul(value, nullptr, 10) : 8ul;
+        return runs != 0 ? static_cast<unsigned>(runs) : 8u;
+    }();
+    return soak;
+}
+
+constexpr std::size_t MaxSpans = 4096;
+constexpr unsigned MaxRelearns = 3;
+constexpr unsigned MaxMissPrints = 32;
+
+struct Program {
+    std::vector<std::uint64_t> spans; // sorted span indices (address >> SpanShift)
+    unsigned quietRuns = 0;
+    unsigned relearns = 0;
+    bool narrowed = false;
+    bool demoted = false;
+    const char* demotedBy = nullptr;
+    std::uint64_t narrowedSerial = 0;
+    std::uint64_t fullSubmissions = 0; // in this report window
+    std::uint64_t firstStage = 0; // a draw key's first stage program, for the report
+};
+
+struct Window {
+    std::uint64_t narrowedSubmissions = 0;
+    std::uint64_t emptySubmissions = 0;
+    std::uint64_t fullNoProgram = 0;
+    std::uint64_t fullNoCompletion = 0;
+    std::uint64_t fullLearning = 0;
+    std::uint64_t fullDemoted = 0;
+    std::uint64_t reachBytes = 0;
+    std::uint64_t keptBytes = 0;
+    std::uint64_t verified = 0;
+    std::uint64_t unverified = 0;
+    std::uint64_t missesOutside = 0;
+    std::uint64_t missesOverflow = 0;
+    std::uint64_t relearned = 0;
+    std::uint64_t mirrorBytes = 0; // writable heap mirror spans an address-storing use would note whole
+    std::uint64_t mirrorKept = 0;
+};
+
+struct State {
+    AgcDriver::Mutex mutex;
+    std::unordered_map<std::uint64_t, Program> programs;
+    Window window;
+    unsigned missPrints = 0;
+    bool ceilingNamed = false;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+State& state() {
+    static auto* value = new State;
+    return *value;
+}
+
+bool contains(const Program& program, std::uint64_t span) {
+    return std::binary_search(program.spans.begin(), program.spans.end(), span);
+}
+
+void demote(Program& program, const char* why) {
+    program.demoted = true;
+    program.narrowed = false;
+    program.demotedBy = why;
+    program.spans.clear();
+    program.spans.shrink_to_fit();
+}
+
+std::uint64_t newestSerial(const Program& program) {
+    std::uint64_t newest = 0;
+    std::uint64_t lastEnd = 0;
+    for (const auto span : program.spans) {
+        const auto address = span << SpanShift();
+        if (address < lastEnd) continue;
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+        if (range == nullptr) continue;
+        newest = std::max(newest, range->backingSerial);
+        lastEnd = range->address + range->bytes;
+    }
+    return newest;
+}
+
+void printMiss(State& reach, std::uint64_t programAddress, std::uint64_t address, const char* outcome) {
+    if (reach.missPrints >= MaxMissPrints) return;
+    ++reach.missPrints;
+    const auto& entry = reach.programs[programAddress];
+    if (entry.firstStage != 0) std::fprintf(stderr, "[store-reach] miss: draw with stage 0x%llx stored at 0x%llx outside its %llu KiB spans: %s%s\n", static_cast<unsigned long long>(entry.firstStage), static_cast<unsigned long long>(address), static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), outcome, reach.missPrints == MaxMissPrints ? " (no more miss lines)" : "");
+    else std::fprintf(stderr, "[store-reach] miss: program 0x%llx stored at 0x%llx outside its %llu KiB spans: %s%s\n", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(address), static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), outcome, reach.missPrints == MaxMissPrints ? " (no more miss lines)" : "");
+}
+
+// ranges clipped to a narrowed program's spans.
+std::vector<std::pair<std::uint64_t, std::uint64_t>> clipToSpans(const Program& program, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    const auto shift = SpanShift();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+    for (std::size_t at = 0; at < program.spans.size();) {
+        auto last = at;
+        while (last + 1 < program.spans.size() && program.spans[last + 1] == program.spans[last] + 1) ++last;
+        const auto begin = program.spans[at] << shift;
+        const auto end = (program.spans[last] + 1) << shift;
+        for (const auto& [rangeBegin, rangeEnd] : ranges) {
+            const auto clippedBegin = std::max(begin, rangeBegin);
+            const auto clippedEnd = std::min(end, rangeEnd);
+            if (clippedBegin < clippedEnd) kept.emplace_back(clippedBegin, clippedEnd);
+        }
+        at = last + 1;
+    }
+    return kept;
+}
+
+// One finished use of a program: what it stored, or nothing when its check overflowed or did not run.
+void Learn(std::uint64_t programAddress, const std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>& stores) {
+    auto& reach = state();
+    std::lock_guard lock(reach.mutex);
+    auto& program = reach.programs[programAddress];
+    if (program.demoted) return;
+    if (!stores) {
+        ++reach.window.unverified;
+        if (program.narrowed) {
+            ++reach.window.missesOverflow;
+            printMiss(reach, programAddress, 0, "its store check overflowed or did not run, full reach from now on");
+            demote(program, "unchecked use");
+        } else {
+            program.quietRuns = 0;
+        }
+        return;
+    }
+    ++reach.window.verified;
+    const auto shift = SpanShift();
+    std::vector<std::uint64_t> used;
+    for (const auto& [begin, end] : *stores) {
+        if (end <= begin) continue;
+        for (auto span = begin >> shift; span <= (end - 1) >> shift; ++span) {
+            used.push_back(span);
+            if (used.size() > MaxSpans * 4) break;
+        }
+    }
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+    if (program.narrowed) {
+        const auto missed = std::find_if(used.begin(), used.end(), [&](std::uint64_t span) { return !contains(program, span); });
+        if (missed == used.end()) return;
+        ++reach.window.missesOutside;
+        const auto address = *missed << shift;
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+        const bool remapped = range == nullptr || range->backingSerial > program.narrowedSerial;
+        if (remapped && program.relearns < MaxRelearns) {
+            ++program.relearns;
+            ++reach.window.relearned;
+            program.narrowed = false;
+            program.quietRuns = 0;
+            printMiss(reach, programAddress, address, "in a newer mapping, learning again");
+        } else {
+            printMiss(reach, programAddress, address, remapped ? "in a newer mapping after three re-learns, full reach from now on" : "mappings unchanged, full reach from now on");
+            demote(program, remapped ? "re-learn limit" : "store outside spans");
+            return;
+        }
+    }
+    std::vector<std::uint64_t> merged;
+    merged.reserve(program.spans.size() + used.size());
+    std::set_union(program.spans.begin(), program.spans.end(), used.begin(), used.end(), std::back_inserter(merged));
+    if (merged.size() > MaxSpans) {
+        ++reach.window.missesOverflow;
+        demote(program, "too many spans");
+        return;
+    }
+    program.quietRuns = merged.size() == program.spans.size() ? program.quietRuns + 1 : 0;
+    program.spans = std::move(merged);
+    if (!program.narrowed && program.quietRuns >= Soak()) {
+        program.narrowed = true;
+        program.narrowedSerial = newestSerial(program);
+    }
+}
+
+// The reach a use of programAddress notes. Ranges come back clipped to the program's spans when it
+// is narrowed (Live only; Shadow counts the same but returns the reach unchanged).
+void Narrow(std::uint64_t programAddress, std::uint64_t firstStage, bool completes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reachable) {
+    const auto mode = ModeSetting();
+    auto& reach = state();
+    std::lock_guard lock(reach.mutex);
+    std::uint64_t reachBytes = 0;
+    for (const auto& [begin, end] : reachable) reachBytes += end - begin;
+    reach.window.reachBytes += reachBytes;
+    Program* program = programAddress != 0 ? &reach.programs[programAddress] : nullptr;
+    if (program != nullptr && firstStage != 0) program->firstStage = firstStage;
+    const auto full = [&](std::uint64_t& counter) {
+        ++counter;
+        reach.window.keptBytes += reachBytes;
+        if (program != nullptr) ++program->fullSubmissions;
+    };
+    if (mode == Mode::Ceiling) {
+        ++reach.window.emptySubmissions;
+        if (!std::exchange(reach.ceilingNamed, true)) std::fprintf(stderr, "[store-reach] ceiling (measurement only): the first address-storing use noted none of its %llu KiB reach, and no later use notes any\n", static_cast<unsigned long long>(reachBytes >> 10u));
+        reachable.clear();
+    } else if (program == nullptr) full(reach.window.fullNoProgram);
+    else if (!completes) full(reach.window.fullNoCompletion);
+    else if (program->demoted) full(reach.window.fullDemoted);
+    else if (!program->narrowed) full(reach.window.fullLearning);
+    else {
+        ++(program->spans.empty() ? reach.window.emptySubmissions : reach.window.narrowedSubmissions);
+        auto kept = clipToSpans(*program, reachable);
+        for (const auto& [begin, end] : kept) reach.window.keptBytes += end - begin;
+        if (mode == Mode::Live) reachable = std::move(kept);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - reach.lastReport < std::chrono::seconds(10)) return;
+    reach.lastReport = now;
+    std::size_t learning = 0, narrowed = 0, empty = 0, demoted = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> busiest; // full-reach submissions, program
+    for (auto& [address, entry] : reach.programs) {
+        if (entry.demoted) ++demoted;
+        else if (entry.narrowed) ++(entry.spans.empty() ? empty : narrowed);
+        else ++learning;
+        if (entry.fullSubmissions != 0) busiest.emplace_back(entry.fullSubmissions, address);
+        entry.fullSubmissions = 0;
+    }
+    std::sort(busiest.begin(), busiest.end(), std::greater<>());
+    const auto& w = reach.window;
+    const auto fullTotal = w.fullNoProgram + w.fullNoCompletion + w.fullLearning + w.fullDemoted;
+    std::fprintf(stderr, "[store-reach] %s, %llu KiB spans, soak %u: programs learning %zu, narrowed %zu, empty-store %zu, demoted %zu; submissions narrowed %llu, empty %llu, full reach %llu (no program %llu, no completion %llu, learning %llu, demoted %llu); reach noted %llu of %llu MiB%s; heap mirror spans noted %llu of %llu MiB; finished uses checked %llu, unchecked %llu; misses outside spans %llu, overflow or unchecked %llu; re-learns on remap %llu\n",
+        mode == Mode::Ceiling ? "ceiling (measurement only: no use notes its address-store reach)" : mode == Mode::Live ? "live" : "shadow", static_cast<unsigned long long>((1ull << SpanShift()) >> 10u), Soak(), learning, narrowed, empty, demoted,
+        static_cast<unsigned long long>(w.narrowedSubmissions), static_cast<unsigned long long>(w.emptySubmissions), static_cast<unsigned long long>(fullTotal),
+        static_cast<unsigned long long>(w.fullNoProgram), static_cast<unsigned long long>(w.fullNoCompletion), static_cast<unsigned long long>(w.fullLearning), static_cast<unsigned long long>(w.fullDemoted),
+        static_cast<unsigned long long>(w.keptBytes >> 20u), static_cast<unsigned long long>(w.reachBytes >> 20u), mode == Mode::Shadow ? " (would be; shadow notes all)" : "",
+        static_cast<unsigned long long>(w.mirrorKept >> 20u), static_cast<unsigned long long>(w.mirrorBytes >> 20u),
+        static_cast<unsigned long long>(w.verified), static_cast<unsigned long long>(w.unverified), static_cast<unsigned long long>(w.missesOutside), static_cast<unsigned long long>(w.missesOverflow), static_cast<unsigned long long>(w.relearned));
+    if (!busiest.empty()) {
+        std::string line = "[store-reach] full-reach submissions by program (top 5):";
+        char item[128];
+        for (std::size_t at = 0; at < busiest.size() && at < 5; ++at) {
+            const auto& entry = reach.programs[busiest[at].second];
+            const char* stateName = entry.demoted ? entry.demotedBy : entry.narrowed ? "narrowed" : "learning";
+            if (entry.firstStage != 0) std::snprintf(item, sizeof(item), " draw(0x%llx..) %llu (%s, %u/%u quiet)", static_cast<unsigned long long>(entry.firstStage), static_cast<unsigned long long>(busiest[at].first), stateName, entry.quietRuns, Soak());
+            else std::snprintf(item, sizeof(item), " 0x%llx %llu (%s, %u/%u quiet)", static_cast<unsigned long long>(busiest[at].second), static_cast<unsigned long long>(busiest[at].first), stateName, entry.quietRuns, Soak());
+            line += item;
+        }
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+    reach.window = {};
+}
+
+// The writable heap mirror spans a use of programAddress notes as written. A narrowed program's
+// stores were learned from the same store pages that gather its mirror stores back, so its spans
+// bound these too; anything else keeps the whole mirrors. Counted in the report's own line; Shadow
+// counts and returns the spans unchanged.
+void ClipMirrorSpans(std::uint64_t programAddress, bool completes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans) {
+    auto& reach = state();
+    std::lock_guard lock(reach.mutex);
+    std::uint64_t bytes = 0;
+    for (const auto& [begin, end] : spans) bytes += end - begin;
+    reach.window.mirrorBytes += bytes;
+    const auto found = programAddress != 0 ? reach.programs.find(programAddress) : reach.programs.end();
+    if (found == reach.programs.end() || !completes || found->second.demoted || !found->second.narrowed) {
+        reach.window.mirrorKept += bytes;
+        return;
+    }
+    auto kept = clipToSpans(found->second, spans);
+    for (const auto& [begin, end] : kept) reach.window.mirrorKept += end - begin;
+    if (ModeSetting() == Mode::Live) spans = std::move(kept);
+}
+
+void Abandon(std::uint64_t key) {
+    auto& reach = state();
+    std::lock_guard lock(reach.mutex);
+    auto& program = reach.programs[key];
+    if (program.demoted) return;
+    ++reach.window.unverified;
+    demote(program, "no completion");
+}
+
+} // namespace StoreReach
+
+} // namespace
+
+std::uint64_t ShaderResources::DrawStoreKey() const {
+    if (StoreReach::ModeSetting() == StoreReach::Mode::Off || stagePrograms.empty() || bda == nullptr || !usesBda || bdaReadOnly) return 0;
+    std::uint64_t key = 0x9e3779b97f4a7c15ull;
+    for (const auto stage : stagePrograms) {
+        key ^= stage + 0x9e3779b97f4a7c15ull + (key << 6u) + (key >> 2u);
+        key *= 0xff51afd7ed558ccdull;
+    }
+    return key | (std::uint64_t{1} << 63u);
+}
+
+void ShaderResources::AbandonStoreReach(std::uint64_t key) const {
+    if (StoreReach::ModeSetting() == StoreReach::Mode::Off || key == 0) return;
+    StoreReach::Abandon(key);
+}
+
+void ShaderResources::LearnStoreReach(std::uint64_t program) const {
+    if (StoreReach::ModeSetting() == StoreReach::Mode::Off || program == 0 || bda == nullptr || !usesBda || bdaReadOnly) return;
+    StoreReach::Learn(program, bda->TakeUseStores());
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftInPlace(const DrawBindings& bindings) const {
@@ -9449,7 +9875,67 @@ void ShaderResources::RequireStorageDccKeysWritable() const {
     }
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* drawBindings, const CompiledShader* compute) {
+bool ShaderResources::narrowProvenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, const ShaderRecompiler::ImageOverwriteDispatch& facts, std::vector<std::pair<std::uint64_t, std::uint64_t>>& narrowed) const {
+    // One entry per bound range: the union of its proved elements' store ranges. A range is cut
+    // only when every declared write of exactly that range comes from a proved element (another
+    // element or descriptor may bind the same bytes unproved) and the GPU stores it in place, so
+    // no copy-back or write-back can touch the bytes left out.
+    struct Cut {
+        std::uint64_t begin;
+        std::uint64_t end;
+        std::uint64_t low = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t high = 0;
+        std::size_t proved = 0;
+        bool refused = false;
+    };
+    std::vector<Cut> cuts;
+    for (const auto& element : storeBounds) {
+        const std::uint64_t begin = element.address;
+        const std::uint64_t end = element.address + element.size;
+        auto found = std::find_if(cuts.begin(), cuts.end(), [&](const Cut& cut) { return cut.begin == begin && cut.end == end; });
+        if (found == cuts.end()) found = cuts.insert(cuts.end(), Cut{begin, end});
+        ++found->proved;
+        const auto range = ShaderRecompiler::BufferStoreRange(element.proof, facts, element.stride);
+        if (!range) {
+            found->refused = true;
+            continue;
+        }
+        // Whole 16-byte granules: a narrow store may be done as a wider read-modify-write.
+        const std::uint64_t low = std::max(begin, (begin + range->first) & ~std::uint64_t{15});
+        const std::uint64_t high = std::min(end, (begin + range->second + 15u) & ~std::uint64_t{15});
+        if (low >= high) continue;
+        found->low = std::min(found->low, low);
+        found->high = std::max(found->high, high);
+    }
+    const bool profiled = BuildProfiled();
+    auto& counters = BufferWrites();
+    bool changed = false;
+    narrowed.assign(declared.begin(), declared.end());
+    for (const auto& cut : cuts) {
+        const auto same = static_cast<std::size_t>(std::count_if(declared.begin(), declared.end(), [&](const auto& write) { return write.first == cut.begin && write.second == cut.end; }));
+        if (same == 0) continue;
+        const char* refusal = cut.refused ? "range" : same != cut.proved ? "shared" : !guestMemory.WrittenInPlace(cut.begin, cut.end) ? "copied" : nullptr;
+        if (refusal != nullptr) {
+            if (profiled) (refusal[0] == 'r' ? counters.boundRangeRefused : refusal[0] == 's' ? counters.boundShared : counters.boundNotInPlace).fetch_add(same, std::memory_order_relaxed);
+            continue;
+        }
+        // No store can land in the range at all (every store out of bounds): note nothing for it.
+        const bool none = cut.low >= cut.high;
+        for (auto& write : narrowed) {
+            if (write.first != cut.begin || write.second != cut.end) continue;
+            write = none ? std::pair<std::uint64_t, std::uint64_t>{cut.begin, cut.begin} : std::pair<std::uint64_t, std::uint64_t>{cut.low, cut.high};
+        }
+        if (profiled) {
+            counters.boundNarrowed.fetch_add(same, std::memory_order_relaxed);
+            counters.boundBytesCut.fetch_add(same * ((cut.end - cut.begin) - (none ? 0 : cut.high - cut.low)), std::memory_order_relaxed);
+        }
+        changed = true;
+    }
+    if (changed) std::erase_if(narrowed, [](const auto& write) { return write.second <= write.first; });
+    return changed;
+}
+
+void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint64_t storeKey, const DrawBindings* drawBindings, const ShaderRecompiler::ImageOverwriteDispatch* storeFacts, const CompiledShader* compute) {
     if (bda != nullptr && recorder.Device() == context.device) {
         bda->KeepBytes(recorder);
         bda->NoteUse(recorder.OpenSerial());
@@ -9500,10 +9986,34 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     if (bda) bda->RecordStorePageGather(recorder);
     // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
-    recorder.NotePendingWrites(guestMemory.Writes());
+    const auto& writes = guestMemory.Writes();
+    const auto declared = guestMemory.DeclaredWriteCount();
+    // The pending-write notes of proved written elements cover only the bytes this dispatch can
+    // store; the direct-write marks below stay whole. A use that also stores through addresses
+    // keeps them whole too: an address store may land anywhere in its reach.
+    std::span<const std::pair<std::uint64_t, std::uint64_t>> noted = std::span(writes).first(declared);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> narrowed;
+    if (!storeBounds.empty()) {
+        const bool addressStores = usesBda && !bdaReadOnly;
+        if (storeFacts != nullptr && !addressStores) {
+            if (narrowProvenWrites(noted, *storeFacts, narrowed)) noted = narrowed;
+        } else if (BuildProfiled()) {
+            (addressStores ? BufferWrites().boundAddressStores : BufferWrites().boundNoFacts).fetch_add(storeBounds.size(), std::memory_order_relaxed);
+        }
+    }
+    if (StoreReach::ModeSetting() != StoreReach::Mode::Off && declared < writes.size()) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans(writes.begin() + static_cast<std::ptrdiff_t>(declared), writes.end());
+        StoreReach::ClipMirrorSpans(program != 0 ? program : storeKey, NeedsCompletion(), spans);
+        recorder.NotePendingWrites(noted);
+        recorder.NotePendingMirrorSpans(spans);
+    } else {
+        recorder.NotePendingWrites(noted);
+        recorder.NotePendingMirrorSpans(std::span(writes).subspan(declared));
+    }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
     if (usesBda && !bdaReadOnly) {
         guestMemory.AddressStores(reachable);
+        if (StoreReach::ModeSetting() != StoreReach::Mode::Off) StoreReach::Narrow(program != 0 ? program : storeKey, program != 0 || stagePrograms.empty() ? 0 : stagePrograms.front(), NeedsCompletion(), reachable);
         recorder.NotePendingReach(reachable);
     }
     guestMemory.MarkDirectWrites(recorder);
@@ -9521,6 +10031,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     const auto readOnly = counters.readOnly.load();
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] descriptor elements bound (cumulative): %llu total, %llu written, %llu read-only; %llu pending-write notes skipped\n", static_cast<unsigned long long>(elements), static_cast<unsigned long long>(elements - readOnly), static_cast<unsigned long long>(readOnly), static_cast<unsigned long long>(counters.notesSkipped.load()));
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] moved read-only elements under a recorded GPU write (cumulative): %llu read in place on a cached set, %llu refused and rebuilt\n", static_cast<unsigned long long>(MovedInPlace().taken.load()), static_cast<unsigned long long>(MovedInPlace().refused.load()));
+    AgcDriver::ProfilePrint_nid_no_patch("[buffers] store bounds (cumulative): %llu written-element notes cut to the dispatch's stores, %.1f MiB left out; kept whole: %llu no direct grid, %llu address stores, %llu grid refused, %llu range shared, %llu not in place\n", static_cast<unsigned long long>(counters.boundNarrowed.load()), static_cast<double>(counters.boundBytesCut.load()) / 1048576.0, static_cast<unsigned long long>(counters.boundNoFacts.load()), static_cast<unsigned long long>(counters.boundAddressStores.load()), static_cast<unsigned long long>(counters.boundRangeRefused.load()), static_cast<unsigned long long>(counters.boundShared.load()), static_cast<unsigned long long>(counters.boundNotInPlace.load()));
 }
 
 void ShaderResources::CheckFaults() const {
@@ -9642,6 +10153,19 @@ void ShaderResources::StorageImages(std::vector<std::pair<VkImage, bool>>& out) 
     for (const auto& texture : textures) {
         if (texture != nullptr && texture->StorageSource() != nullptr) out.emplace_back(texture->StorageSource()->Image(), false);
     }
+}
+
+ShaderResources::StoredSurfaces ShaderResources::Stores() const {
+    StoredSurfaces stored;
+    for (std::size_t index = 0; index < storageTextures.size(); ++index) {
+        if (storageTextures[index] == nullptr || !storageWritten[index]) continue;
+        if (stored.images++ == 0u) stored.image = storageTextures[index]->Descriptor();
+    }
+    for (const auto& range : guestMemory.Writes()) {
+        if (stored.buffers++ == 0u) stored.buffer = range;
+        stored.readBack = stored.readBack || std::ranges::find(writeOnlyRanges, range) == writeOnlyRanges.end();
+    }
+    return stored;
 }
 
 bool ShaderResources::HasCachedStorageImages() const {

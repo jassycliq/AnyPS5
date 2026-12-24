@@ -45,7 +45,7 @@ std::vector<ShaderRecompiler::MemoryRegion> Driver::dispatchRegions(std::span<co
     return srtRegions;
 }
 
-void Driver::storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVariant> fresh, const std::shared_ptr<DispatchEntry>& missedEntry, std::shared_ptr<DispatchVariant>& attachVariant) {
+void Driver::storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVariant> fresh, const std::shared_ptr<DispatchEntry>& missedEntry, std::shared_ptr<DispatchVariant>& attachVariant, bool profile) {
     if (!fresh->chunks.empty()) static_cast<void>(dispatchCacheChunks.Intern(*fresh));
     attachVariant = fresh;
     const auto found = dispatchCache.find(key);
@@ -85,6 +85,7 @@ void Driver::storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVar
     if (over()) {
         if (lru) {
             while (over()) {
+                if (profile) traceInsert(dispatchKeysEvicted, dispatchOrder.back());
                 eraseDispatchEntry(dispatchCache.find(dispatchOrder.back()));
                 ++dispatchCacheEvictions;
             }
@@ -188,7 +189,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             entryCounters.dataLeavesMismatched += dataCounts.mismatched;
             entryCounters.dataLeavesAliased += dataCounts.aliased;
             const auto inserted = fresh;
-            storeDispatchVariant(key, std::move(fresh), missedEntry, attachVariant);
+            storeDispatchVariant(key, std::move(fresh), missedEntry, attachVariant, profile);
             if (relocatable && attachVariant == inserted) learnDispatchRelocation(identity, key, *inserted, userData);
         } else {
             ++entryCounters.unstable;

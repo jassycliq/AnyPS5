@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <bit>
 #include <chrono>
 #include <cstdio>
@@ -17,7 +19,9 @@
 #include <list>
 #include <mutex>
 #include <iomanip>
+#include <set>
 #include <span>
+#include <tuple>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -72,12 +76,102 @@ void classifyFirstEntry(TableCache& cache, std::uint64_t hash, const std::vector
     while (at < common && std::memcmp(&first.ranges[at], &ranges[at], sizeof(ranges[at])) == 0) ++at;
     const auto begin = at < ranges.size() ? ranges[at].begin : at < first.ranges.size() ? first.ranges[at].begin : 0;
     ++(begin < 0x10000000ull ? classes.firstDiffersLow : classes.firstDiffersHeap);
+    if (begin < 0x10000000ull) return;
+    if (first.ranges.size() != ranges.size()) ++classes.heapCountChanged;
+    const auto same = [](const ShaderRecompiler::BdaAbi::Range& left, const ShaderRecompiler::BdaAbi::Range& right) { return std::memcmp(&left, &right, sizeof(left)) == 0; };
+    if (at >= common) {
+        ++classes.heapTail;
+        return;
+    }
+    const auto& now = ranges[at];
+    const auto& before = first.ranges[at];
+    // The distinct ranges behind the two largest classes, by guest range and class, a few per class
+    // in each 10 s window (the window's set starts empty, so steady-state ranges print after a busy
+    // startup; the 10 s counts are in [bda-table]). The device addresses say whether the new table
+    // points at another buffer at the same guest bounds.
+    static std::set<std::tuple<std::uint64_t, std::uint64_t, bool>> traced;
+    static std::array<std::size_t, 2> printed{};
+    static auto window = std::chrono::steady_clock::now();
+    constexpr std::size_t PerWindow = 4;
+    if (const auto clock = std::chrono::steady_clock::now(); clock - window >= std::chrono::seconds(10)) {
+        traced.clear();
+        printed.fill(0);
+        window = clock;
+    }
+    const auto trace = [&](bool deviceOnly) {
+        auto& count = printed[deviceOnly ? 0 : 1];
+        if (count >= PerWindow || !traced.insert({now.begin, now.end - now.begin, deviceOnly}).second) return;
+        ++count;
+        if (deviceOnly) {
+            std::fprintf(stderr, "[bda-miss] device address only: 0x%llx+0x%llx device 0x%llx -> 0x%llx (guest range now: %s)\n", static_cast<unsigned long long>(now.begin), static_cast<unsigned long long>(now.end - now.begin), static_cast<unsigned long long>(before.deviceAddress), static_cast<unsigned long long>(now.deviceAddress), GuestRangeCover(now.begin, now.end));
+        } else {
+            std::fprintf(stderr, "[bda-miss] other bounds: 0x%llx+0x%llx device 0x%llx, was 0x%llx+0x%llx device 0x%llx (guest range now: %s)\n", static_cast<unsigned long long>(now.begin), static_cast<unsigned long long>(now.end - now.begin), static_cast<unsigned long long>(now.deviceAddress), static_cast<unsigned long long>(before.begin), static_cast<unsigned long long>(before.end - before.begin), static_cast<unsigned long long>(before.deviceAddress), GuestRangeCover(now.begin, now.end));
+        }
+    };
+    if (now.begin == before.begin && now.end == before.end && now.permissions == before.permissions) {
+        ++classes.heapDeviceOnly;
+        trace(true);
+    } else if (at + 1 < ranges.size() && same(ranges[at + 1], before)) {
+        ++classes.heapInserted;
+    } else if (at + 1 < first.ranges.size() && same(now, first.ranges[at + 1])) {
+        ++classes.heapRemoved;
+    } else if (now.begin != before.begin || now.end != before.end) {
+        ++classes.heapBounds;
+        trace(false);
+    } else {
+        ++classes.heapPermissions;
+    }
 }
 
 TableCache& Tables() {
     static TableCache cache;
     return cache;
 }
+
+enum class TableStep : std::size_t { Setup, Gather, Lookup, Alloc, Write, Cache, Count };
+
+struct TableStepTotals {
+    std::atomic<std::uint64_t> tables{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(TableStep::Count)> ns{};
+};
+
+TableStepTotals& TableSteps() {
+    static TableStepTotals totals;
+    return totals;
+}
+
+static_assert(std::tuple_size_v<decltype(BdaResources::TableCacheStats::stepNs)> == static_cast<std::size_t>(TableStep::Count));
+
+bool tableStepsProfiled() {
+    static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profiled;
+}
+
+class TableStepTimer {
+public:
+    // A table step timer counts one table unless it times only the setup ahead of takeTable.
+    explicit TableStepTimer(bool table = true) : on(tableStepsProfiled()), counted(table), last(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    TableStepTimer(const TableStepTimer&) = delete;
+    TableStepTimer& operator=(const TableStepTimer&) = delete;
+    ~TableStepTimer() {
+        if (!on) return;
+        auto& totals = TableSteps();
+        if (counted) totals.tables.fetch_add(1, std::memory_order_relaxed);
+        for (std::size_t step = 0; step < ns.size(); ++step) totals.ns[step].fetch_add(ns[step], std::memory_order_relaxed);
+    }
+    void Mark(TableStep step) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        ns[static_cast<std::size_t>(step)] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count());
+        last = now;
+    }
+
+private:
+    bool on;
+    bool counted;
+    std::chrono::steady_clock::time_point last;
+    std::array<std::uint64_t, static_cast<std::size_t>(TableStep::Count)> ns{};
+};
 
 bool tableCacheEnabled() {
     static const bool disabled = std::getenv("APS5_NO_BDA_TABLE_CACHE") != nullptr;
@@ -404,10 +498,12 @@ std::uint32_t BdaResources::StorePageSlots() {
 
 BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memory, bool reportOnly) : reportOnly(reportOnly), textureService(context.textureService) {
     namespace Abi = ShaderRecompiler::BdaAbi;
+    TableStepTimer timer(false);
     static_assert(std::endian::native == std::endian::little);
     Require(Abi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA fault buffer exceeds storage buffer range limit");
     const auto spans = memory.AddressStoreSpans();
     privateSlot = !spans.empty();
+    timer.Mark(TableStep::Setup);
     takeTable(context, memory);
     if (!spans.empty()) {
         pageSlots = StorePageSlots();
@@ -472,6 +568,7 @@ void BdaResources::Retable(const Context& context, const GuestBufferMemory& memo
 }
 
 void BdaResources::takeTable(const Context& context, const GuestBufferMemory& memory) {
+    TableStepTimer timer;
     const bool trackWrites = memory.AllowsAddressStores();
     const auto cached = memory.CachedAddressTable();
     std::vector<ShaderRecompiler::BdaAbi::Range> built;
@@ -479,6 +576,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
     const auto& addressRanges = cached.has_value() ? *cached->ranges : built;
     const auto serial = cached.has_value() ? cached->serial : 0;
     auto guardSerial = MultisampleTargetRangeGeneration();
+    timer.Mark(TableStep::Gather);
     if (tableCacheEnabled() && serial != 0) {
         auto& cache = Tables();
         std::lock_guard lock(cache.mutex);
@@ -497,12 +595,14 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
                 writtenWords = it->writtenWords;
                 table = std::move(shared);
                 cache.entries.splice(cache.entries.begin(), cache.entries, it);
+                timer.Mark(TableStep::Lookup);
                 return;
             }
             cache.entries.erase(it);
             break;
         }
     }
+    timer.Mark(TableStep::Lookup);
     auto filtered = ExcludeMultisampleTargetRanges(context.device, addressRanges, guardSerial);
     tableGuardSerial = guardSerial;
     const auto& ranges = filtered.has_value() ? *filtered : addressRanges;
@@ -510,9 +610,14 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
     Require(ranges.size() <= (std::numeric_limits<std::size_t>::max() - sizeof(ShaderRecompiler::BdaAbi::Header)) / sizeof(ShaderRecompiler::BdaAbi::Range), "BDA table size overflow");
     tableBytes = sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size() * sizeof(ShaderRecompiler::BdaAbi::Range);
     Require(tableBytes <= context.limits.maxStorageBufferRange && ShaderRecompiler::BdaAbi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA descriptors exceed storage buffer range limit");
+    timer.Mark(TableStep::Gather);
     auto& cache = Tables();
     std::uint64_t hash = 0;
-    if (tableCacheEnabled()) {
+    // A filled table keeps one serial per set of slot addresses while that set stays among the
+    // recent fills, so the serial lookup above finds its repeats; hashing ~1k ranges to look for
+    // an older fill would cost more than the write it saves.
+    const bool filledTable = cached.has_value() && cached->filled;
+    if (tableCacheEnabled() && !filledTable) {
         std::lock_guard lock(cache.mutex);
         // Another device's tables are not this one's (their buffers are dead or foreign).
         if (cache.device != context.device) {
@@ -551,11 +656,13 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
                 writtenWords = it->writtenWords;
                 table = std::move(shared);
                 cache.entries.splice(cache.entries.begin(), cache.entries, it);
+                timer.Mark(TableStep::Lookup);
                 return;
             }
             ++it;
         }
     }
+    timer.Mark(TableStep::Lookup);
     Require(ShaderRecompiler::BdaAbi::RangesOrdered(ranges.data(), ranges.size()), "BDA table ranges do not ascend by begin");
     std::vector<ShaderRecompiler::BdaAbi::Range> annotated;
     writtenWords = 0;
@@ -567,10 +674,13 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
         noteTableAssignment(annotated.size(), assignment);
     }
     const auto& uploaded = trackWrites ? annotated : ranges;
+    timer.Mark(TableStep::Write);
     table = std::make_shared<Buffer>(context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    timer.Mark(TableStep::Alloc);
     const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
     std::memcpy(table->Bytes().data(), &header, sizeof(header));
     if (!uploaded.empty()) std::memcpy(table->Bytes().data() + sizeof(header), uploaded.data(), uploaded.size() * sizeof(uploaded.front()));
+    timer.Mark(TableStep::Write);
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         ++cache.misses;
@@ -578,11 +688,14 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
             cache.entries.clear();
             cache.device = context.device;
         }
-        auto cachedRanges = filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built);
+        // A filled table's entry is found by its serial alone (its hash stays 0 and no hash lookup
+        // compares its ranges), so it keeps no copy of them.
+        auto cachedRanges = filledTable ? std::vector<ShaderRecompiler::BdaAbi::Range>{} : filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built);
         cache.entries.push_front({hash, std::move(cachedRanges), table, writtenWords, trackWrites, {}});
         if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
         while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();
     }
+    timer.Mark(TableStep::Cache);
 }
 
 BdaResources::TableCacheStats BdaResources::TableCacheCounters() {
@@ -592,6 +705,9 @@ BdaResources::TableCacheStats BdaResources::TableCacheCounters() {
     stats.hits = cache.hits;
     stats.misses = cache.misses;
     stats.held = cache.entries.size();
+    auto& steps = TableSteps();
+    stats.timedTables = steps.tables.load(std::memory_order_relaxed);
+    for (std::size_t step = 0; step < stats.stepNs.size(); ++step) stats.stepNs[step] = steps.ns[step].load(std::memory_order_relaxed);
     return stats;
 }
 
@@ -611,6 +727,7 @@ void BdaResources::attachStorePages() const {
     words[Abi::StorePageBaseWord + 1] = static_cast<std::uint32_t>(pageBase >> 32u);
     words[Abi::StorePageSlotsWord] = pageSlots;
     words[Abi::StorePageOverflowWord] = 0;
+    words[Abi::StorePagesAttachedWord] = 1;
 }
 
 void BdaResources::RecordStorePageGather(Recorder& recorder) const {
@@ -644,6 +761,7 @@ void BdaResources::collectStorePages() const {
         storePages.push_back(std::move(page));
     }
     if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Device() == poolDevice) recorder->KeepStorePagePool(std::move(pages));
+    if (pages == nullptr) faultWords[Abi::StorePagesAttachedWord] = 0;
 }
 
 std::span<const std::byte> BdaResources::TableBytes() const {
@@ -695,7 +813,11 @@ void BdaResources::CheckFault(const GuestBufferMemory* memory) const {
 
 void BdaResources::CheckUse(const BdaResources* record) const {
     const auto& checked = record != nullptr ? *record : *this;
-    if (checked.faultChunk == nullptr) return;
+    if (checked.faultChunk == nullptr) {
+        useChecked = false;
+        useStores.clear();
+        return;
+    }
     const struct Cleared {
         std::span<std::byte> bytes;
         ~Cleared() {
@@ -706,9 +828,16 @@ void BdaResources::CheckUse(const BdaResources* record) const {
 }
 
 void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemory* memory) const {
+    // Reset first: a check that reads nothing must not leave an earlier use's stores to be taken.
+    useChecked = false;
+    useStores.clear();
     if (record.faultChunk == nullptr) return;
     record.collectStorePages();
-    if (!reportOnly) markWrittenPages(record, memory);
+    if (!reportOnly) {
+        markWrittenPages(record, memory);
+        for (const auto& page : record.storePages) useStores.emplace_back(page.address, page.address + ShaderRecompiler::BdaAbi::StorePageBytes);
+        useChecked = !record.pagesOverflowed && record.faultBytes().size() >= ShaderRecompiler::BdaAbi::FaultBufferBytes;
+    }
     ShaderRecompiler::BdaAbi::Fault report{};
     std::memcpy(&report, record.faultBytes().data(), sizeof(report));
     if (report.state == ShaderRecompiler::BdaAbi::FaultState::Empty) {
@@ -834,6 +963,11 @@ void BdaResources::checkSrtGuard(const BdaResources& faults) const {
     throw std::runtime_error(message.str());
 }
 
+std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> BdaResources::TakeUseStores() const {
+    if (!std::exchange(useChecked, false)) return std::nullopt;
+    return std::exchange(useStores, {});
+}
+
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BdaResources::TakeWrittenPages() const {
     return std::exchange(writtenPages, {});
 }
@@ -882,6 +1016,7 @@ void BdaResources::markWrittenPages(const BdaResources& record, const GuestBuffe
                 }
             }
             collected.emplace_back(begin, end);
+            useStores.emplace_back(begin, end);
             markedPages += pagesOf(begin, size);
         }), "invalid BDA written-page record");
     }

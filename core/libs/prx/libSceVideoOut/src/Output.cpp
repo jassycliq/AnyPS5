@@ -1,4 +1,5 @@
 #include "prx/libSceVideoOut/include/VideoOut.hpp"
+#include "prx/libkernel/Pthread/include/WaitNotes.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -394,6 +395,7 @@ int APS5_VABI sceVideoOutCursorSet2xMagnify(int32_t handle, int32_t index, bool)
 }
 
 int APS5_VABI sceVideoOutWaitVblank(int handle) try {
+    LibkernelNoteGuestCall_nid_no_patch("sceVideoOutWaitVblank");
     if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;

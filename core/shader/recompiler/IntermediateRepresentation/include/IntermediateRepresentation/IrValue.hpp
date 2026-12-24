@@ -187,6 +187,7 @@ public:
     [[nodiscard]] IrValue* Argument(std::size_t index) const;
     [[nodiscard]] IrBlock* PhiBlock(std::size_t index) const;
     [[nodiscard]] const IrUseList& OperandUses() const;
+    [[nodiscard]] std::size_t HeapBytes() const;
     void MoveUses(IrUseArena& arena);
     [[nodiscard]] std::uint64_t ImmediateU64() const;
     [[nodiscard]] std::uint16_t ImmediateF16Bits() const;
@@ -211,6 +212,7 @@ public:
 
 private:
     IrOpcode opcode;
+    bool hasImmediate;
     IrType type;
     std::uint32_t id;
     std::uint64_t immediateBits = 0;
@@ -218,7 +220,6 @@ private:
     std::uint64_t flags = 0;
     std::vector<IrBlock*> phiBlocks;
     IrUseList operandUses;
-    bool hasImmediate;
     IrOperands arguments;
     IrBlock* parent;
 };

@@ -1113,6 +1113,47 @@ void ComputeInputIdentityTests() {
     Require(!check().readable, "a torn input store was accepted as complete");
 }
 
+void ComputeDefaultReplaysEveryRecord() {
+    using namespace NarrowConstantStoreFixture;
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto code = ComputeCode(0);
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device recording the journal could not be opened");
+        device->WaitForPipelineJournalReplay();
+        device->Dispatch(CompileCompute(*device, code, words, 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    constexpr std::uint64_t Unbuildable = 1100;
+    {
+        std::vector<std::byte> file;
+        for (std::uint64_t index = 0; index < Unbuildable; ++index) {
+            std::vector<std::byte> record(17u, std::byte{0});
+            const std::uint64_t low = 0x6b6b000000000000ull + index;
+            const std::uint64_t high = 0x6b6bu;
+            std::memcpy(record.data(), &low, sizeof(low));
+            std::memcpy(record.data() + 8, &high, sizeof(high));
+            AppendJournalRecord(file, JournalComputeRecord, record);
+        }
+        std::ofstream out(path, std::ios::binary | std::ios::app);
+        Require(static_cast<bool>(out), "the compute records without modules could not be written");
+        out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        out.flush();
+        Require(!out.fail(), "the compute records without modules could not be written");
+    }
+    const auto before = Snapshot();
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device replaying the journal could not be opened");
+    device->WaitForPipelineJournalReplay();
+    const auto replayed = Snapshot();
+    const auto rejected = replayed.journal.replayRejected - before.journal.replayRejected;
+    const auto built = replayed.journal.replayedCompute - before.journal.replayedCompute;
+    Require(rejected == Unbuildable && built == 1 && device->ComputePipelinesCreated() == 1, "a replay of 1101 compute records under the default bound rejected " + std::to_string(rejected) + " and built " + std::to_string(built) + ": the default left out the oldest records, the one recorded by a dispatch among them");
+}
+
 std::uint64_t PeakResidentBytes() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS counters{};
@@ -1540,6 +1581,11 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {
             UndecodableModuleIsNotExpanded();
             std::puts("pipeline journal undecodable module passed");
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--compute-default") {
+            ComputeDefaultReplaysEveryRecord();
+            std::puts("pipeline journal compute default passed");
             return 0;
         }
         JournalTests();

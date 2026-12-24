@@ -12,10 +12,12 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/KeptPixelCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/StagedMerge.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RecordingPool.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessRepeat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -31,6 +33,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/General.hpp"
@@ -495,7 +498,7 @@ std::array<std::byte, 16> clearTexel(const ColorTarget& color, DccKeys keys) {
         Require(elementBytes <= sizeof(color.clearWords), "the DCC register clear of a texel over 64 bits is not modeled");
         std::memcpy(texel.data(), color.clearWords.data(), elementBytes);
     } else {
-        Require(FillDccClear(color.format, keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
+        Require(FillDccClear(ColorTargetDccClearFormat(color), keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
     }
     return texel;
 }
@@ -544,15 +547,29 @@ void storeSingleTexels(const Context& context, const ColorTarget& color) {
     MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
 }
 
+bool clearNeedsTargetLayout(const ColorTarget& color, DccKeys keys) {
+    return ColorTargetDccClearFormat(color) != color.format && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110);
+}
+
 void materializeRegisterClear(const Context& context, const ColorTarget& color, StorageTexture& resident) {
     if (color.dccAddress == 0 || resident.Descriptor().dccAddress != color.dccAddress) return;
-    if (ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof()) != DccKeys::ClearRegister) return;
+    const auto provedKeys = ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof());
+    const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
+    if (clearNeedsTargetLayout(color, provedKeys)) {
+        if (auto* recorder = Recorder::Active(); keyBytes != 0 && recorder != nullptr && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
+            Recorder::CountSync(2);
+            recorder->SyncThrough(color.dccAddress, keyBytes);
+        }
+        storeClearTexels(context, color, clearTexel(color, DccKeys::ClearRegister));
+        resident.Refresh();
+        return;
+    }
+    if (provedKeys != DccKeys::ClearRegister) return;
     RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
     const char* refusal = nullptr;
     const bool pendingKeysKnown = KnownPendingDccKeys(color.dccAddress, color.bytes) == DccKeys::ClearRegister;
     bool cleared = clearToTexel(resident, texel, color.elementBytes, refusal, pendingKeysKnown);
-    const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
     if (!cleared && keyBytes != 0) {
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
             Recorder::CountSync(2);
@@ -1078,6 +1095,16 @@ struct DrawProfile {
     std::uint64_t indirectRewritten = 0;
     std::uint64_t indirectEmpty = 0;
     double indirectReadUs = 0;
+    // CPU record reads whose lease finish ran under the draw's hold with writing leases pending, and
+    // the unlocked lease finishes run before taking the hold (APS5_NO_INDIRECT_LEASE_PREWAIT unset).
+    std::uint64_t indirectLeaseLocked = 0;
+    double indirectLeaseLockedUs = 0;
+    // Of those: the variant was not marked yet (no early finish was tried), or it was and leases
+    // were noted again after the early finish.
+    std::uint64_t indirectLeaseLockedUnmarked = 0;
+    std::uint64_t indirectLeaseLockedAfterPrewait = 0;
+    std::uint64_t indirectLeasePrewaits = 0;
+    double indirectLeasePrewaitUs = 0;
     // Draw packets that drew nothing, by DrawSkip, and their time.
     std::array<std::uint64_t, static_cast<std::size_t>(DrawSkip::Count)> skips{};
     std::array<double, static_cast<std::size_t>(DrawSkip::Count)> skipUs{};
@@ -1244,6 +1271,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
             if (profile.indirect[i] != 0) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", IndirectDrawPathNames[i], static_cast<unsigned long long>(profile.indirect[i]));
         }
         if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "), empty skipped before their stages %llu, argument reads %.1f ms", static_cast<unsigned long long>(profile.indirectEmpty), profile.indirectReadUs / 1000.0);
+        if (room() && (profile.indirectLeaseLocked != 0 || profile.indirectLeasePrewaits != 0)) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), ", lease finishes under the draw's hold %llu (%.1f ms; variant not yet marked %llu, leases noted after the early finish %llu), unlocked early %llu (%.1f ms)", static_cast<unsigned long long>(profile.indirectLeaseLocked), profile.indirectLeaseLockedUs / 1000.0, static_cast<unsigned long long>(profile.indirectLeaseLockedUnmarked), static_cast<unsigned long long>(profile.indirectLeaseLockedAfterPrewait), static_cast<unsigned long long>(profile.indirectLeasePrewaits), profile.indirectLeasePrewaitUs / 1000.0);
     }
     if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; skipped packets:");
     for (std::size_t i = 0; i < profile.skips.size() && room(); ++i) {
@@ -1690,6 +1718,10 @@ void CountEmptyIndirectDraw(double readMs) {
 struct IndirectRecordReads {
     std::mutex mutex;
     std::unordered_map<std::uint64_t, bool> onCpu;
+    // Whether a CPU record read of the variant has found writing leases pending. Sticky: once the
+    // driver finishes them before the draw's hold, the read finds none, which says nothing about
+    // the next draw. Cleared when the variant's draws move to the GPU-side indirect path.
+    std::unordered_map<std::uint64_t, bool> leaseWait;
 };
 
 IndirectRecordReads& RecordReads() {
@@ -1697,11 +1729,49 @@ IndirectRecordReads& RecordReads() {
     return *reads;
 }
 
-void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu) {
+void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu, bool gpuPath) {
     if (variant == 0) return;
     auto& reads = RecordReads();
     std::lock_guard lock(reads.mutex);
     reads.onCpu[variant] = onCpu;
+    // Only the GPU-side path reads no records on the CPU, so it alone ends the early finish.
+    if (gpuPath) reads.leaseWait.erase(variant);
+}
+
+void NoteIndirectLeaseWait(std::uint64_t variant, bool waited, double ms) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!waited) return;
+    bool marked = false;
+    if (variant != 0) {
+        auto& reads = RecordReads();
+        std::lock_guard lock(reads.mutex);
+        auto& entry = reads.leaseWait[variant];
+        marked = entry;
+        entry = true;
+    }
+    if (!profile) return;
+    auto& stats = Profile();
+    std::lock_guard lock(stats.mutex);
+    ++stats.indirectLeaseLocked;
+    stats.indirectLeaseLockedUs += ms * 1000.0;
+    ++(marked ? stats.indirectLeaseLockedAfterPrewait : stats.indirectLeaseLockedUnmarked);
+}
+
+bool IndirectLeaseWaitLikely(std::uint64_t variant) {
+    if (variant == 0) return false;
+    auto& reads = RecordReads();
+    std::lock_guard lock(reads.mutex);
+    const auto found = reads.leaseWait.find(variant);
+    return found != reads.leaseWait.end() && found->second;
+}
+
+void CountIndirectLeasePrewait(double ms) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    auto& stats = Profile();
+    std::lock_guard lock(stats.mutex);
+    ++stats.indirectLeasePrewaits;
+    stats.indirectLeasePrewaitUs += ms * 1000.0;
 }
 
 bool IndirectRecordsReadOnCpu(std::uint64_t variant) {
@@ -2162,8 +2232,58 @@ struct DrawInputs {
     std::uint32_t meshLayerStride = 0;
     std::vector<std::uint32_t> restartTable;
     std::uint32_t expandedIndexCount = 0;
+    bool keptPixelCounted = false;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
 };
+
+std::string countState(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders) {
+    char control[48];
+    if (draw.countControl.has_value()) std::snprintf(control, sizeof(control), "0x%08x", *draw.countControl);
+    else std::snprintf(control, sizeof(control), "unknown");
+    return KeptPixelState(context, state, shaders) + ", DB_COUNT_CONTROL " + control;
+}
+
+constexpr const char* MaskedPixelsCounted = "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels";
+constexpr const char* KilledPixelsCounted = "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills";
+
+void requireCountedSamples(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const Recorder& recorder) {
+    const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
+    const auto point = KeptPixelCountPoint(context, state, shaders);
+    if (point == KeptPixelPoint::None) {
+        const bool maskInShader = PartialSampleMask(state) && !(UniformSampleMask(state) && !SampleMaskInShader(state, HostSampleLocationsFor(context, state).order, context.staticSampleMaskStopsShading));
+        if (maskAfterEarlyTests || !state.pixelEarlyZ || !maskInShader || state.rasterizerDiscard) return;
+        const auto facts = FragmentModuleFacts(shaders);
+        if (facts.earlyFragmentTests) {
+            Recorder::NoteInexactSampledDraw("a draw under a sample mask the pixel program applies, whose module declares early tests: the host's early tests count the samples the mask removes, which the console does not count (" + countState(context, state, draw, shaders) + ")");
+            return;
+        }
+        if (!(state.pixelKill || state.alphaToCoverage || facts.sampleMaskOutput)) return;
+        Recorder::NoteInexactSampledDraw("a draw under a sample mask the pixel program applies, with early tests on the console and late ones on the host, whose program kills, exports a sample mask or converts alpha to coverage: the host does not count the samples it removes, which the console counts at its early tests (" + countState(context, state, draw, shaders) + ")");
+        return;
+    }
+    auto reason = KeptPixelCounterRefusal(context, state, shaders);
+    if (reason.empty() && !recorder.CellsAvailable()) reason = "the recorder counts samples with one query per batch";
+    if (reason.empty()) return;
+    if (point == KeptPixelPoint::Exit && !state.pixelKill) {
+        Recorder::NoteInexactSampledDraw("a merge into a packed color target under late tests without KILL_ENABLE, whose program can kill, is counted by the host's early tests, which count the pixels it kills, because the pixel program cannot count them itself: " + reason + " (" + countState(context, state, draw, shaders) + ")");
+        return;
+    }
+    Require(false, std::string(point == KeptPixelPoint::Entry ? MaskedPixelsCounted : KilledPixelsCounted) + ", and the pixel program cannot count them itself: " + reason + " (" + countState(context, state, draw, shaders) + ")");
+}
+
+void requireRecordedCount(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, SyncReason reason) {
+    const auto point = KeptPixelCountPoint(context, state, shaders);
+    if (point == KeptPixelPoint::None || (point == KeptPixelPoint::Exit && !state.pixelKill)) return;
+    const char* const why = reason == SyncNotResident ? "its targets are not all resident" : reason == SyncDisabled ? "a switch keeps it synchronous" : reason == SyncLease ? "it holds a build's lease" : reason == SyncCopiedWrites ? "its completion writes copied guest buffers" : "no recorder is active";
+    Require(false, std::string(point == KeptPixelPoint::Entry ? MaskedPixelsCounted : KilledPixelsCounted) + ", and the pixel program cannot count them itself: the draw is not recorded into the recorder's batch (" + why + "), so no recorder cell can take its count (" + countState(context, state, draw, shaders) + ")");
+}
+
+bool secondChannelSampled(const Context& context, Recorder& recorder, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders) {
+    if (!recorder.CountingSamples()) return true;
+    if (recorder.NoteUncountedDraw(commands)) return false;
+    Recorder::NoteInexactSampledDraw("a draw that blends the second channel of a two-channel color target with the alternate component order in a second pass over the same pixels, which the recorder's one occlusion query per batch counts again (" + countState(context, state, draw, shaders) + ")");
+    return true;
+}
 
 bool StripPatches(const State& state, std::span<const CompiledShader> shaders) {
     return state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && BarycentricPatches(state, shaders);
@@ -2589,16 +2709,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
     APS5_LOG_CHARS_OUT_DEBUG("Index buffer range OK");
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
-    const bool partialWriteWithLateKill = state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; });
-    const bool sampleMaskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
-    const auto requireCompatibleSampleCounting = [&] {
-        if (!partialWriteWithLateKill && !sampleMaskAfterEarlyTests) return;
-        const auto* recorder = Recorder::Active();
-        if (recorder == nullptr || !recorder->CountingSamples()) return;
-        Require(!partialWriteWithLateKill, "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
-        Require(!sampleMaskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
-    };
-    requireCompatibleSampleCounting();
+    if (const auto* recorder = Recorder::Active(); recorder != nullptr && recorder->CountingSamples()) requireCountedSamples(context, state, draw, shaders, *recorder);
     timer.phase(PhaseValidate);
     timing.Mark("validate");
     inputs.maxIndex = draw.indexed ? 0u : draw.firstVertex + draw.indexCount - 1u;
@@ -2734,7 +2845,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                 inputs.result = DrawResult::RecorderLost;
                 return inputs;
             }
-            requireCompatibleSampleCounting();
+            if (const auto* recorder = Recorder::Active(); recorder != nullptr && recorder->CountingSamples()) requireCountedSamples(context, state, draw, shaders, *recorder);
         }
         const auto* import = behindWriter != nullptr ? behindWriter : InPlaceDrawInput(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, nullptr, static_cast<std::size_t>(indexBytes), reads);
         DrawInputCopy copy;
@@ -3264,7 +3375,7 @@ void CompactIndirectListRestart(const Context& context, const Pm4::DrawParameter
 
 // The draw commands of one draw: the vertex and index buffer binds, then the direct draw, the
 // GPU-side indirect draw from `argumentBuffer` or the CPU-read records with the driver's rules.
-bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt) {
+bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex) {
     bool emitted = false;
     const auto recorded = [&](std::uint32_t index) {
         if (trace != nullptr && trace->token != 0 && context.recorder != nullptr) {
@@ -3359,61 +3470,14 @@ struct DrawNotes {
     bool guestWork = false;
 };
 
-void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, DrawNotes* notes = nullptr) {
+void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, DrawNotes* notes = nullptr, bool sampled = true) {
     const DrawStatistics::Scope counted(context, commands, trace, state.stages.mesh.has_value());
-    if (notes != nullptr) notes->sampled = true;
-    else if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
+    if (inputs.keptPixelCounted) Require(context.recorder == nullptr || !context.recorder->SegmentActive(), "an occlusion segment is open across a draw whose pixel program counts its samples");
+    else if (sampled && notes != nullptr) notes->sampled = true;
+    else if (sampled && context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
     if (!recordDrawCommandsImpl(context, commands, state, draw, inputs, indirect, argumentBuffer, argumentOffset, trace, subdraw, pieceFirstIndex)) return;
     if (notes != nullptr) notes->guestWork = true;
     else NoteGuestWorkIn(context, commands);
-}
-
-VkRect2D ProbedPixel(const DrawProbe& probe, VkExtent2D extent) {
-    const auto pixel = [](float at, std::uint32_t size) { return static_cast<std::int32_t>(std::min(static_cast<std::uint32_t>(at * static_cast<float>(size)), size - 1u)); };
-    return {{pixel(probe.x, extent.width), pixel(probe.y, extent.height)}, {1u, 1u}};
-}
-
-VkRect2D IfInside(const VkRect2D& pixel, const VkRect2D& scissor) {
-    const auto inside = [](std::int32_t at, std::int32_t first, std::uint32_t size) { return at >= first && static_cast<std::uint32_t>(at - first) < size; };
-    const bool kept = inside(pixel.offset.x, scissor.offset.x, scissor.extent.width) && inside(pixel.offset.y, scissor.offset.y, scissor.extent.height);
-    return kept ? pixel : VkRect2D{pixel.offset, {0u, 0u}};
-}
-
-template <class DrawAgain>
-void recordProbes(const Context& context, CommandState& recording, const Pipeline& pipeline, const State& state, const State* masked, const DrawTraceContext* trace, const DrawAgain& drawAgain) {
-    const auto probes = DrawStatistics::Probes();
-    if (probes.empty() || context.drawStatistics == nullptr || trace == nullptr || state.rasterizerDiscard || !pipeline.MasksStencilReplayPasses(state)) return;
-    const auto commands = recording.Commands();
-    auto* const counting = context.recorder != nullptr && context.recorder->CountingSamples() ? context.recorder : nullptr;
-    if (counting != nullptr && !counting->CanHoldSampledDraws(1)) return;
-    if (counting != nullptr) counting->HoldSampledDraws();
-    auto tested = state;
-    tested.depthWrite = false;
-    tested.stencilFront.writeMask = 0;
-    tested.stencilBack.writeMask = 0;
-    for (auto& blend : tested.blends) blend.colorWriteMask = 0;
-    auto covered = tested;
-    covered.depthTest = false;
-    covered.minDepthBounds = 0.0f;
-    covered.maxDepthBounds = 1.0f;
-    covered.stencilTest = false;
-    covered.cullMode = VK_CULL_MODE_NONE;
-    const auto count = [&](const State& probed, std::size_t probe, bool tests) {
-        pipeline.Continue(recording, probed, &probed);
-        const DrawStatistics::Scope counted(*context.drawStatistics, commands, *trace, probe, tests);
-        drawAgain(probed);
-    };
-    for (std::size_t probe = 0; probe < probes.size(); ++probe) {
-        const auto pixel = ProbedPixel(probes[probe], state.renderExtent);
-        tested.scissor = IfInside(pixel, state.scissor);
-        for (std::size_t view = 0; view < state.viewportScissors.size(); ++view) tested.viewportScissors[view] = IfInside(pixel, state.viewportScissors[view]);
-        covered.scissor = pixel;
-        std::ranges::fill(covered.viewportScissors, pixel);
-        count(tested, probe, true);
-        count(covered, probe, false);
-    }
-    pipeline.Continue(recording, state, masked);
-    if (counting != nullptr) counting->ResumeSampledDraws();
 }
 
 VkRect2D ProbedPixel(const DrawProbe& probe, VkExtent2D extent) {
@@ -3625,7 +3689,9 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
     // next serial), or waited for by the caller (any wait releases it at once).
     if (resources->HoldsLease()) CountLeaseOutcome(outcome.waited, outcome.waited ? 0 : recorder.Submissions() + 1, !resources->BdaReadOnly());
     // Every use of a (possibly shared) resources object registers its GPU writes anew.
-    resources->MarkGpuWrites(recorder, bindings);
+    const auto storeKey = completion || (listed && resources->HasCopiedWrites()) ? resources->DrawStoreKey() : 0;
+    bool learns = false;
+    resources->MarkGpuWrites(recorder, 0, storeKey, bindings);
     if (spaceKeep != nullptr) *spaceKeep = resources->ReleaseSpace();
     // The write-back (fault check, copied buffers) runs when the batch completed; a fault is
     // reported by the recorder ("deferred write-back failed") instead of thrown out of the draw.
@@ -3634,18 +3700,33 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
         // (one that fails must not keep indirect dispatches on the CPU), listed after the
         // registration (a throw there leaves nothing behind).
         auto writers = DrawCopiedWriters();
-        recorder.OnComplete([resources, writers] {
+        recorder.OnComplete([resources, writers, storeKey] {
             writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end());
             resources->WriteBackBuffers();
+            resources->LearnStoreReach(storeKey);
         });
-        recorder.OnDiscard([resources, writers] { writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end()); });
+        learns = true;
+        recorder.OnDiscard([resources, writers] {
+            writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end());
+        });
         writers->push_back(resources);
         GuestMemory::BreakProofs(GuestMemory::StoreSite::CopiedWriters);
     } else if (completion) {
-        if (use != nullptr) recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); });
-        else if (resources->Reusable()) recorder.OnComplete([resources] { resources->CheckFaults(); });
-        else recorder.OnComplete([resources] { resources->WriteBackBuffers(); });
+        if (use != nullptr) recorder.OnComplete([resources, use, storeKey] {
+            resources->CompleteDrawUse(*use);
+            resources->LearnStoreReach(storeKey);
+        });
+        else if (resources->Reusable()) recorder.OnComplete([resources, storeKey] {
+            resources->CheckFaults();
+            resources->LearnStoreReach(storeKey);
+        });
+        else recorder.OnComplete([resources, storeKey] {
+            resources->WriteBackBuffers();
+            resources->LearnStoreReach(storeKey);
+        });
+        learns = true;
     }
+    if (storeKey != 0 && !learns) resources->AbandonStoreReach(storeKey);
     InlineList<std::uint8_t, 8> storeFlags;
     for (std::size_t index = 0; index < residents.size(); ++index) storeFlags.EmplaceBack(0);
     auto storeNow = storeFlags.Span();
@@ -3710,6 +3791,7 @@ struct BorrowedDraw {
     const DepthAnchorExpand* anchor = nullptr;
     std::optional<MaskedDepth> maskedDepth;
     std::shared_ptr<std::shared_ptr<const void>>* spaceKeep = nullptr;
+    BindlessRepeat* trial = nullptr;
 };
 
 // A remapped viewport depth range reads its scale and offset from the draw's push block (the vertex shader's
@@ -4004,7 +4086,38 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     return true;
 }
 
-void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
+void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr);
+
+bool beginRepeat(const Context& context, const State& state, std::span<const CompiledShader> shaders, const BorrowedDraw& record, std::optional<BindlessRepeat>& repeat) {
+    if (record.trial != nullptr || BindlessRepeat::Requested() == BindlessRepeat::Mode::Off || BindlessHeapStages(shaders) == 0u) return false;
+    repeat.emplace(context, *record.recorder, shaders, DescribeTargets(state));
+    repeat->NoteStores(*record.resources);
+    if (!record.pipeline->MasksStencilReplayPasses(state)) repeat->Refuse(BindlessRepeat::Reason::FixedMasks);
+    if (std::ranges::any_of(state.colors, &ColorTarget::UnclampedBlend)) repeat->Refuse(BindlessRepeat::Reason::BlendsInShader);
+    if (record.recorder->CountingSamples() && (!record.recorder->QueuesSampleDumps() || !record.stencilReplay.empty())) repeat->Refuse(BindlessRepeat::Reason::SampleCount);
+    return repeat->Repeats();
+}
+
+void recordTrials(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawTimer& timer, BindlessRepeat& repeat) {
+    const auto trial = WithoutWrites(state);
+    const auto* const masked = std::exchange(record.masked, nullptr);
+    record.trial = &repeat;
+    double waitedMs = 0;
+    do {
+        DrawOutcome outcome;
+        recordDraw(context, trial, draw, shaders, inputs, record, outcome, timer, waitedMs, nullptr);
+    } while (repeat.Again());
+    record.trial = nullptr;
+    record.masked = masked;
+}
+
+void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace) {
+    std::optional<BindlessRepeat> repeat;
+    if (beginRepeat(context, state, shaders, record, repeat)) {
+        recordTrials(context, state, draw, shaders, inputs, record, timer, *repeat);
+        repeat.reset();
+    }
+    const bool trial = record.trial != nullptr;
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
@@ -4107,9 +4220,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
-    const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && trace == nullptr && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
+    const bool parallelThis = ParallelAtlasEnabled() && !trial && !DrawFaultTokens() && trace == nullptr && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
     const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
-    if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
+    if (record.spaceKeep != nullptr && !trial) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
     outcome.passContinued = continued;
@@ -4159,6 +4272,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             pushBytes = &movedPush;
         }
     }
+    const bool keptCells = !trial && recorder->CountingSamples() && recorder->CellsAvailable();
+    const auto keptSink = record.pipeline->CountsKeptPixels() && !keptCells ? KeptPixelSink(context) : nullptr;
+    if (keptSink != nullptr) recorder->Keep(keptSink);
     const auto recordPassSetup = [&](CommandState& rec) {
     const auto cb = rec.Commands();
     if (!continued) {
@@ -4233,6 +4349,21 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     APS5_LOG_CHARS_OUT_DEBUG("Resources bound");
     pushDrawConstants(*record.pipeline, cb, state, draw, shaders, resources, pushBytes, pushStages, meshArguments != nullptr ? meshArguments->DeviceAddress() : 0, !inputs.restartTable.empty(), inputs.meshLayerStride);
     APS5_LOG_CHARS_OUT_DEBUG("Push constants recorded");
+    if (keptCells && KeptPixelCountPoint(context, state, shaders) != KeptPixelPoint::None && KeptPixelCounterRefusal(context, state, shaders).empty()) Require(record.pipeline->CountsKeptPixels(), "a draw whose pixel program must count its samples got a pipeline that does not count them");
+    inputs.keptPixelCounted = false;
+    if (record.pipeline->CountsKeptPixels()) {
+        Require(record.stencilReplay.empty(), "a pixel program that counts its samples is drawn once per stencil reference");
+        KeptPixelCell cell;
+        if (keptCells) {
+            Require(!parallelThis, "a draw whose pixel program counts its samples is recorded into a secondary command buffer");
+            cell = recorder->CellForCountedDraw(cb);
+            inputs.keptPixelCounted = true;
+        } else {
+            Require(keptSink != nullptr, "a pipeline that counts its samples has no sink to count into");
+            cell = {keptSink->Handle(), 0};
+        }
+        PushKeptPixelCell(context, cb, record.pipeline->Layout(), cell);
+    }
     if (timeEachDraw && Recorder::GpuTimingEnabled()) {
         if (Recorder::DrawStageTimingEnabled()) {
             std::vector<std::pair<std::uint32_t, std::uint64_t>> stages;
@@ -4249,12 +4380,13 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
     }
     noteDrawFaultToken(context, *recorder, cb, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), record.indirect != nullptr ? record.indirect->args : nullptr);
+    if (trial) Require(recorder->NoteUncountedDraw(cb), "a trial draw is counted by the title's own sample count");
     if (record.stencilReplay.empty()) {
         recordProbes(context, rec, *record.pipeline, state, record.masked, trace, [&](const State& probed) {
             std::uint32_t unusedSubdraw = 0;
-            recordDrawCommands(context, cb, probed, draw, inputs, record.indirect, argumentBuffer, argumentOffset, nullptr, unusedSubdraw, std::nullopt, notes);
+            recordDrawCommands(context, cb, probed, draw, inputs, record.indirect, argumentBuffer, argumentOffset, nullptr, unusedSubdraw, std::nullopt, notes, !trial);
         });
-        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes);
+        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes, !trial);
     } else {
         if (!recorder->CountingSamples()) recordProbes(context, rec, *record.pipeline, state, record.masked, trace, [&](const State& probed) {
             recordStencilReplay(context, rec, probed, &probed, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, true, nullptr, pushBytes, pushStages, notes);
@@ -4264,11 +4396,11 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     if (record.pipeline->SplitsFaces()) {
         record.pipeline->ContinueBackFaces(rec, state, record.masked);
-        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes);
+        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes, !trial);
     }
     if (record.pipeline->SplitsSecondChannel()) {
         record.pipeline->ContinueSecondChannel(rec, state, record.masked);
-        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes);
+        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes, !trial && secondChannelSampled(context, *recorder, cb, state, draw, shaders));
     }
     };
     if (drawBindings == nullptr) resources.PrepareDrawUse(drawUse.get());
@@ -4347,6 +4479,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     recorder->LeaveRenderPassOpen(passKey, drawTiming, fenced, passAccess, std::move(storeProxies), parallelThis);
     timer.phase(PhaseRecord);
+    if (trial) {
+        record.trial->Wait();
+        return;
+    }
     keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get());
     timer.phase(PhaseKeep);
     if (heap || !record.staged.empty()) {
@@ -4356,13 +4492,15 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             recorder->Keep(write.temporary);
         }
     }
+    if (repeat.has_value()) static_cast<void>(repeat->Again());
     if (record.waited) {
         // The wait the dispatch path makes for such work (source 3, "address-based"): the
         // write-back runs before the next packet, so the CPU never reads copied results or
         // touches a leased allocation before they landed.
         Recorder::CountSync(3);
         const auto ownBefore = timer.profile ? Recorder::ThreadWaitedMs() : 0.0;
-        recorder->Sync();
+        // The draw's last use of the recorder: its GPU wait may run without the GpuMutex.
+        static_cast<void>(recorder->SyncUnlockedIfOutermost());
         if (timer.profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
         timer.phase(PhaseSync);
     }
@@ -5318,7 +5456,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                     if (keys == DccKeys::ClearRegister) {
                         const auto texel = clearTexel(color, keys);
                         for (std::size_t offset = 0; offset + color.elementBytes <= pixels.size(); offset += color.elementBytes) std::memcpy(pixels.data() + offset, texel.data(), color.elementBytes);
-                    } else if (!FillDccClear(color.format, keys, color.dccAlphaOnMsb, pixels)) {
+                    } else if (!FillDccClear(ColorTargetDccClearFormat(color), keys, color.dccAlphaOnMsb, pixels)) {
                         static std::set<std::pair<std::uint64_t, int>> reported;
                         if (reported.size() < 32 && reported.insert({color.address, static_cast<int>(keys)}).second) std::fprintf(stderr, "[gpu] color target 0x%llx (VkFormat %d) has %s DCC keys; its stored texels are used\n", static_cast<unsigned long long>(color.address), static_cast<int>(color.format), DccKeysName(keys));
                         if (binding.gpuTiling) std::memcpy(pixels.data(), binding.original.data(), binding.original.size());
@@ -5523,13 +5661,18 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
         if (!shaders.empty() && shaders.front().program != nullptr) {
             const bool writerPending = indirect.path == IndirectDrawPath::PendingImage || indirect.path == IndirectDrawPath::PendingLabelOrCopy;
-            NoteIndirectRecordsRead(shaders.front().program->variantId, indirect.path != IndirectDrawPath::Gpu && indirect.path != IndirectDrawPath::QuadList && !writerPending);
+            NoteIndirectRecordsRead(shaders.front().program->variantId, indirect.path != IndirectDrawPath::Gpu && indirect.path != IndirectDrawPath::QuadList && !writerPending, indirect.path == IndirectDrawPath::Gpu);
         }
         if (indirect.path != IndirectDrawPath::Gpu) {
             // The reads wait for the producing batch through the flush hook, as the driver's
             // resolve did for every indirect dispatch before its GPU path.
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            // Under the draw's hold (see IndirectLeaseWaitLikely: the driver finishes them unlocked
+            // before taking it for a variant that waited here last time).
+            const bool leasesPending = LeaseWritesMayBePending();
+            const auto leaseStart = leasesPending ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             FinishLeaseWrites();
+            NoteIndirectLeaseWait(!shaders.empty() && shaders.front().program != nullptr ? shaders.front().program->variantId : 0, leasesPending, leasesPending ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - leaseStart).count() : 0.0);
             const auto count = std::min(args->countIndirect ? Pm4::ReadDrawCount(*args) : args->count, args->count);
             records.reserve(count);
             for (std::uint32_t record = 0; record < count; ++record) records.push_back(Pm4::ReadDrawArguments(*args, record));
@@ -5598,6 +5741,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         else outcome.recorded = false;
     }
     const bool recorded = prepared.recorded = outcome.recorded;
+    if (!recorded && recorder != nullptr && recorder->CountingSamples()) requireRecordedCount(context, state, draw, shaders, outcome.reason);
     // A build this recorded draw can share with later identical ones goes into the cache (a cache
     // hit is reusable by construction, so `recorded` holds for it; one with completion work is
     // never reusable).
@@ -5858,6 +6002,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
             recorder->Submit();
             recorder->Sync();
         }
+        if (BindlessRepeat::Requested() != BindlessRepeat::Mode::Off) BindlessRepeat::NoteSynchronousDraw();
     }
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
@@ -5992,6 +6137,16 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     APS5_LOG_CHARS_OUT_DEBUG("Resources bound");
     pushDrawConstants(*pipeline, commands, state, draw, shaders, *resources, nullptr, 0, meshArguments != nullptr ? meshArguments->DeviceAddress() : 0, !inputs.restartTable.empty(), inputs.meshLayerStride);
     APS5_LOG_CHARS_OUT_DEBUG("Push constants recorded");
+    const bool countedHere = recorded && recorder->CountingSamples() && recorder->CellsAvailable();
+    if (countedHere && KeptPixelCountPoint(context, state, shaders) != KeptPixelPoint::None && KeptPixelCounterRefusal(context, state, shaders).empty()) Require(pipeline->CountsKeptPixels(), "a draw whose pixel program must count its samples got a pipeline that does not count them");
+    inputs.keptPixelCounted = false;
+    if (pipeline->CountsKeptPixels()) {
+        Require(stencilReplay.empty(), "a pixel program that counts its samples is drawn once per stencil reference");
+        inputs.keptPixelCounted = countedHere;
+        const auto sink = countedHere ? nullptr : KeptPixelSink(context);
+        if (sink != nullptr && recorded) recorder->Keep(sink);
+        PushKeptPixelCell(context, commands, pipeline->Layout(), countedHere ? recorder->CellForCountedDraw(commands) : KeptPixelCell{sink->Handle(), 0});
+    }
     std::uint32_t subdraw = 0;
     if (recorded) noteDrawFaultToken(context, *recorder, commands, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), args);
     if (stencilReplay.empty()) {
@@ -6014,7 +6169,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     }
     if (pipeline->SplitsSecondChannel()) {
         pipeline->ContinueSecondChannel(recording, state, masked.has_value() ? &*masked : nullptr);
-        recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
+        recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw, std::nullopt, nullptr, !recorded || secondChannelSampled(context, *recorder, commands, state, draw, shaders));
     }
     if (meshArguments != nullptr && recorded) recorder->Keep(meshArguments);
     if (argumentSnapshot != nullptr && recorded) recorder->Keep(argumentSnapshot);
@@ -6104,7 +6259,8 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
             // touches a leased allocation before they landed.
             Recorder::CountSync(3);
             const auto ownBefore = profile ? Recorder::ThreadWaitedMs() : 0.0;
-            recorder->Sync();
+            // The draw's last use of the recorder: its GPU wait may run without the GpuMutex.
+            static_cast<void>(recorder->SyncUnlockedIfOutermost());
             if (profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
             timer.phase(PhaseSync);
         }
@@ -6658,7 +6814,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         const auto resident = metadataPassResident(context, color);
         if (resident != nullptr) {
             const char* refusal = nullptr;
-            const bool current = keys == DccKeys::ClearRegister ? clearToTexel(*resident, texel, color.elementBytes, refusal, true) : StorageTexture::FindPending(color.address, color.bytes) == resident || resident->UploadedKeys() == keys;
+            const bool current = keys == DccKeys::ClearRegister ? clearToTexel(*resident, texel, color.elementBytes, refusal, true) : StorageTexture::FindPending(color.address, color.bytes) == resident || (!clearNeedsTargetLayout(color, keys) && resident->UploadedKeys() == keys);
             if (current) {
                 resident->MarkDirty();
                 MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
@@ -6670,6 +6826,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
             if (materializeMipClear(context, color, chain)) continue;
         }
         storeClearTexels(context, color, texel);
+        if (resident != nullptr && clearNeedsTargetLayout(color, keys)) resident->Refresh();
     }
 }
 

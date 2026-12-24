@@ -131,6 +131,7 @@ std::string_view PipelineLibraryPathName(PipelineLibraryPath path) {
         "interlock-epilog",
         "geometry-stage",
         "empty-identity",
+        "kept-pixel-patch",
     };
     const auto index = static_cast<std::size_t>(path);
     Require(index < names.size(), "unknown pipeline library path");

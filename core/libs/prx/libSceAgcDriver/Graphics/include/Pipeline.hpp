@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_PIPELINE_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/KeptPixelCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include <set>
 
@@ -61,6 +62,8 @@ public:
     // construction: the attachment formats alone decide).
     void Continue(CommandState& recording, const State& state, const State* masked = nullptr) const;
     bool SplitsFaces() const { return backFaces != VK_NULL_HANDLE; }
+    bool CountsKeptPixels() const { return keptPixels.point != KeptPixelPoint::None; }
+    const KeptPixelPatch& KeptPixels() const { return keptPixels; }
     bool Optimized() const { return optimized != nullptr && optimized->handle.load() != VK_NULL_HANDLE; }
     void ContinueBackFaces(CommandState& recording, const State& state, const State* masked = nullptr) const;
     bool SplitsSecondChannel() const { return secondChannel != VK_NULL_HANDLE; }
@@ -129,6 +132,7 @@ private:
     bool sampleLocationsEnabled = false;
     VkExtent2D sampleLocationGrid{1, 1};
     SampleOrder sampleOrder{};
+    KeptPixelPatch keptPixels;
     std::vector<CachedFramebuffer> framebuffers;
 };
 
@@ -197,6 +201,7 @@ void ValidateShaderPair(const ShaderRecompiler::RecompileResult& vertex, const S
 bool ShadersWriteMemory(std::span<const CompiledShader> shaders);
 bool DeclaresEarlyFragmentTests(const ShaderRecompiler::RecompileResult& program);
 bool SampleMaskAfterEarlyTests(const Context& context, const State& state, std::span<const CompiledShader> shaders);
+bool QuantizesDepth16(const Context& context, const State& state);
 std::vector<std::uint32_t> WithEarlyFragmentTests(std::span<const std::uint32_t> words);
 void ValidateSampleMask(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 void ValidateLeadingSamples(const State& state, std::span<const CompiledShader> shaders);

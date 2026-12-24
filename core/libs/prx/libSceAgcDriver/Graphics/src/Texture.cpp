@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -55,6 +56,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <stdexcept>
 #include <vector>
 #include <atomic>
@@ -657,7 +659,6 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         const auto linearBytes = sliceLinearBytes * uploaded.size();
         const std::uint64_t copyScale = decodeBc1 ? 8u : 1u;
         Require(std::max(sliceLinearBytes, linearBytes) <= std::numeric_limits<std::size_t>::max() / copyScale, "sampled texture upload buffer size overflows");
-
         const bool depth1D = depthCompare && (descriptor.dimension == TextureDimension::k1D || descriptor.dimension == TextureDimension::k1DArray);
         const auto rowLayers = layerRows ? geometry.imageLayers - descriptor.baseArray : 0u;
         Require(!layerRows || (descriptor.baseArray < geometry.imageLayers && rowLayers <= context.limits.maxImageDimension2D / 2u), "a 1D array past maxImageArrayLayers whose viewed slices need more than maxImageDimension2D rows is not implemented");
@@ -2420,6 +2421,12 @@ public:
         return !textures.empty() && Overlaps(ranges, address, bytes);
     }
     std::uint64_t Version() const { return version; }
+    std::uint64_t Changes() const { return changes.load(std::memory_order_acquire); }
+    std::shared_ptr<const Ranges> CurrentRanges() {
+        if (indexed != version) rebuild();
+        const auto current = published.load(std::memory_order_acquire);
+        return std::shared_ptr<const Ranges>(current, &current->ranges);
+    }
     bool SurelyClear(std::uint64_t address, std::size_t bytes) const {
         const auto current = published.load(std::memory_order_acquire);
         return current != nullptr && current->version == changes.load(std::memory_order_acquire) && !Overlaps(current->ranges, address, bytes);
@@ -3138,6 +3145,57 @@ namespace {
 bool& GpuOrderedFlush();
 bool& GpuOrderedSkipped();
 std::atomic<std::uint64_t> orderedFlushSkips{0};
+
+// FlushPending's GPU waits (APS5_PROFILE_DRAW), by reason: the open-batch syncs and the finishes up
+// to an earlier writer, their time, how many ran nested under another hold of the GPU mutex (a draw's
+// or a dispatch's: those cannot drop the mutex for the wait), and why the GPU-ordered store did not
+// apply instead.
+enum class FlushOrderedMiss : std::uint8_t { Off, NoRecorder, InCompletion, OtherDevice, NoHostImport, LiveShadowed, PendingLease, Count };
+constexpr const char* FlushOrderedMissNames[] = {"ordered flush off", "no recorder", "in completion", "other device", "no host import", "live shadowed ranges", "pending lease writer"};
+struct FlushSyncReason {
+    const char* reason = nullptr;
+    std::uint64_t syncs = 0;
+    std::uint64_t finishes = 0;
+    std::uint64_t nested = 0;
+    double ms = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(FlushOrderedMiss::Count)> missed{};
+};
+struct FlushSyncStats {
+    std::mutex mutex;
+    std::array<FlushSyncReason, 12> reasons{};
+    FlushSyncReason other;
+};
+FlushSyncStats& FlushSyncs() {
+    static auto* stats = new FlushSyncStats();
+    return *stats;
+}
+bool flushSyncsProfiled() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+void noteFlushSync(const char* reason, bool sync, bool nested, double ms, FlushOrderedMiss miss) {
+    auto& stats = FlushSyncs();
+    std::lock_guard lock(stats.mutex);
+    auto* entry = &stats.other;
+    // By text: the same reason can come from literals in different translation units.
+    const std::string_view name = reason != nullptr ? reason : "unnamed";
+    for (auto& slot : stats.reasons) {
+        if (slot.reason == nullptr || std::string_view(slot.reason) == name) {
+            if (slot.reason == nullptr) slot.reason = reason != nullptr ? reason : "unnamed";
+            entry = &slot;
+            break;
+        }
+    }
+    ++(sync ? entry->syncs : entry->finishes);
+    if (nested) ++entry->nested;
+    entry->ms += ms;
+    ++entry->missed[static_cast<std::size_t>(miss)];
+}
+// PrewaitReadbackBeforeLabel (APS5_PROFILE_DRAW): label groups checked, those that found an
+// address-based batch over a readback range and finished it with the mutex free, and that time.
+std::atomic<std::uint64_t> labelPrewaitChecks{0};
+std::atomic<std::uint64_t> labelPrewaitFinishes{0};
+std::atomic<std::uint64_t> labelPrewaitUs{0};
 std::atomic<std::uint64_t> orderedRefreshSkips{0};
 std::atomic<bool> flushFailureForTest{false};
 std::atomic<int> flushFailureFiredForTest{0};
@@ -5757,6 +5815,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     }
     noteGpuWrite(first, count);
     GuestMemory::NoteGpuPending(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    TextureService::NoteDeviceWrite(descriptor.baseAddress, descriptor.baseAddress + guestBytes, this);
     CaptureTrace::Log("image-write image=%llx first=%u count=%u generation=%llu", static_cast<unsigned long long>(descriptor.baseAddress), first, count, static_cast<unsigned long long>(generation));
     ++writes;
     const auto recorded = NextRecordOrder();
@@ -6484,13 +6543,36 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
                 recorder->Reap();
                 waitRanges();
                 const auto writer = pendingWriter(*recorder);
+                const bool profiled = flushSyncsProfiled();
+                // Classified before the wait: the sync or finish retires the shadowed ranges and lease
+                // writers it would otherwise be blamed on. Nested means held by an outer draw or
+                // dispatch, not by this flush's own drawn-image hold, taken only when none was held.
+                auto miss = FlushOrderedMiss::PendingLease;
+                bool nested = false;
+                if (profiled) {
+                    nested = !drawnHold.owns_lock() && GuestMemory::GpuMutex().DepthOnThisThread() > 1;
+                    if (!GpuOrderedFlush()) miss = FlushOrderedMiss::Off;
+                    else if (orderedRecorder == nullptr) miss = FlushOrderedMiss::NoRecorder;
+                    else if (Recorder::InCompletion()) miss = FlushOrderedMiss::InCompletion;
+                    else if (!std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device(); })) miss = FlushOrderedMiss::OtherDevice;
+                    else if (!std::all_of(flush.begin(), flush.end(), [](const std::shared_ptr<StorageTexture>& texture) { return HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr; })) miss = FlushOrderedMiss::NoHostImport;
+                    else if (scope != PublishScope::None && !LiveShadowedRanges(address, bytes, scope).empty()) miss = FlushOrderedMiss::LiveShadowed;
+                }
+                const auto waitStart = profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto noteWait = [&](bool sync) {
+                    if (!profiled) return;
+                    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
+                    noteFlushSync(reason, sync, nested, ms, miss);
+                };
                 if (writer == recorder->OpenSerial()) {
                     Recorder::CountSync(openWrites(*recorder) ? 1 : 3);
                     recorder->Sync();
+                    noteWait(true);
                     break;
                 }
                 if (writer == 0) break;
                 recorder->FinishUpTo(writer);
+                noteWait(false);
             }
         } catch (...) {
             for (const auto& texture : flush) texture->reconcilePending();
@@ -7072,6 +7154,73 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
 }
 #endif
 
+bool StorageTexture::LabelReadbackPrewait() {
+    static const bool enabled = [] {
+        return std::getenv("APS5_NO_LABEL_READBACK_PREWAIT") == nullptr && std::getenv("APS5_NO_LABEL_READBACK_STORE") == nullptr && std::getenv("APS5_NO_FLUSH_GPU_ORDERED") == nullptr;
+    }();
+    return enabled;
+}
+
+bool StorageTexture::PrewaitReadbackBeforeLabel(VkDevice device) {
+    if (!LabelReadbackPrewait() || !Recorder::UnlockedSiteSync() || GuestMemory::GpuMutex().DepthOnThisThread() != 1 || Recorder::InCompletion()) return false;
+    // The 64 KiB blocks StoreReadbackBeforeLabel's GPU-ordered skip checks for leases: those of the
+    // small or linear pending results it stores (read-trapped ones left to their trap) and of the
+    // occasionally written ones. Read only: nothing is trapped, marked flushing or cleared here.
+    constexpr std::uint64_t block = 65536;
+    constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> blocks;
+    const auto collect = [&] {
+        blocks.clear();
+        {
+            auto& pending = Pending();
+            std::lock_guard lock(pending.mutex);
+            for (const auto* texture : pending.textures) {
+                if (texture->guestBytes == 0) continue;
+                const bool small = texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes;
+                if (small ? texture->readTrapped.load(std::memory_order_acquire) : (texture->guestBytes > OccasionalStoreBytes || (device != VK_NULL_HANDLE && texture->context.device != device) || !texture->writtenOccasionally.load(std::memory_order_relaxed))) continue;
+                const auto address = texture->descriptor.baseAddress;
+                const auto end = texture->guestBytes > top - address ? top : address + texture->guestBytes;
+                blocks.emplace_back(address / block * block, end > top - block ? end : (end + block - 1) / block * block);
+            }
+        }
+        std::sort(blocks.begin(), blocks.end());
+        std::size_t kept = 0;
+        for (const auto& span : blocks) {
+            if (kept != 0 && span.first <= blocks[kept - 1].second) blocks[kept - 1].second = std::max(blocks[kept - 1].second, span.second);
+            else blocks[kept++] = span;
+        }
+        blocks.resize(kept);
+        return !blocks.empty();
+    };
+    if (!collect()) return false;
+    const bool profiled = flushSyncsProfiled();
+    if (profiled) labelPrewaitChecks.fetch_add(1, std::memory_order_relaxed);
+    const auto start = std::chrono::steady_clock::now();
+    bool finished = false;
+    // The second pass collects again: results and leases may have been added while the mutex was
+    // free. Whatever is still pending after it is waited for by the label's own store, as before.
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass != 0 && !collect()) break;
+        auto* recorder = Recorder::Active();
+        if (recorder == nullptr || Recorder::InCompletion()) break;
+        std::uint64_t writer = 0;
+        for (const auto& [first, last] : blocks) {
+            writer = std::max(writer, recorder->PendingLeaseSerial(first, static_cast<std::size_t>(last - first)));
+            if (writer == recorder->OpenSerial()) break;
+        }
+        if (writer == 0) break;
+        finished = true;
+        // The open batch is submitted first when it is the target. False: the recorder was torn
+        // down while the mutex was free (its completions all ran).
+        if (!recorder->FinishUpToUnlockedIfOutermost(writer)) break;
+    }
+    if (finished && profiled) {
+        labelPrewaitFinishes.fetch_add(1, std::memory_order_relaxed);
+        labelPrewaitUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+    }
+    return finished;
+}
+
 void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device, bool completionLabel) {
     static const bool disabled = std::getenv("APS5_NO_LABEL_READBACK_STORE") != nullptr;
     if (disabled) return;
@@ -7112,6 +7261,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         return found != imported.end() && found->get() == texture;
     };
     const auto blocksImport = [&](const StorageTexture* texture) { return std::any_of(refusedImports.begin(), refusedImports.end(), [&](const auto& run) { return texture->overlaps(run.first, static_cast<std::size_t>(run.second)); }); };
+    std::size_t storedForImports = 0;
 #elif defined(__APPLE__)
     const auto storesOverImport = [](const StorageTexture*) { return true; };
     const auto blocksImport = [](const StorageTexture*) { return false; };
@@ -7171,6 +7321,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                     continue;
                 }
                 if (trapped) settled = false;
+                if (blocks) ++storedForImports;
             }
 #endif
             ranges.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
@@ -7194,6 +7345,13 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         }
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
+#if defined(__linux__) || defined(_WIN32)
+    if (storedForImports != 0) {
+        static std::atomic<std::uint64_t> labels{0};
+        const auto count = labels.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 8 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s stored %zu pending images inside host import runs refused over their read traps (%zu runs remembered) instead of trapping them (#%llu)\n", reason, storedForImports, refusedImports.size(), static_cast<unsigned long long>(count));
+    }
+#endif
     for (const auto& [address, bytes, completionOnly] : tiled) {
         if (FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device) && completionOnly) {
             completionLabelStores.fetch_add(1, std::memory_order_relaxed);
@@ -7594,6 +7752,18 @@ bool StorageTexture::PendingClearOnThread(std::uint64_t address, std::size_t byt
     return pending.textures.ClearOnThread(address, bytes) && pending.flushingCount.load(std::memory_order_acquire) == 0;
 }
 
+std::shared_ptr<const std::vector<std::pair<std::uint64_t, std::uint64_t>>> StorageTexture::PendingExtents(std::uint64_t& version, std::vector<std::pair<std::uint64_t, std::uint64_t>>& flushing) {
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    version = pending.textures.Changes();
+    for (const auto* texture : pending.flushing) flushing.emplace_back(texture->descriptor.baseAddress, texture->descriptor.baseAddress + texture->guestBytes);
+    return pending.textures.CurrentRanges();
+}
+
+std::uint64_t StorageTexture::PendingVersion() {
+    return Pending().textures.Changes();
+}
+
 void StorageTexture::NoteProved() const {
     provedPresent.store(Recorder::Presents(), std::memory_order_relaxed);
 }
@@ -7806,6 +7976,18 @@ bool StorageTexture::MirrorPublishCurrent(const MirrorTarget& target, std::uint6
     return current;
 }
 
+bool StorageTexture::MirrorPublishHeld(const MirrorTarget& target, std::uint64_t begin, std::uint64_t end) const {
+    if (mirrorPublishRefusal().has_value()) return false;
+    return std::any_of(mirrorMemos.begin(), mirrorMemos.end(), [&](const MirrorPublishMemo& memo) { return memo.mirror == target.serial && memo.begin == begin && memo.end == end && memo.version == version && memo.uploads == target.uploads && GuestMemory::UnchangedSince(begin, static_cast<std::size_t>(end - begin), memo.tracker); });
+}
+
+bool StorageTexture::PendingPublishedInMirrors(std::uint64_t address, std::size_t bytes, const std::function<bool(const StorageTexture&)>& current) {
+    const auto overlapping = overlappingPending(address, bytes);
+    if (overlapping.empty()) return true;
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    return std::all_of(overlapping.begin(), overlapping.end(), [&](const std::shared_ptr<StorageTexture>& texture) { return current(*texture); });
+}
+
 std::uint64_t StorageTexture::PublishIntoMirror(const MirrorTarget& target, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t begin, std::uint64_t end) {
     GuestMemory::AssertGpuLockHeld("StorageTexture::PublishIntoMirror");
     auto* recorder = recorderFor(context);
@@ -7990,6 +8172,40 @@ std::uint64_t StorageTexture::OwnRefreshWork() {
 
 void StorageTexture::NoteRefreshWork() {
     HostThreadSlot<std::uint64_t, OwnRefreshWorkSlot>::Set(OwnRefreshWork() + 1);
+}
+
+void StorageTexture::ReportFlushSyncs() {
+    if (!flushSyncsProfiled()) return;
+    auto& stats = FlushSyncs();
+    std::lock_guard lock(stats.mutex);
+    char line[2048];
+    int n = std::snprintf(line, sizeof(line), "[flush] FlushPending GPU waits (cumulative; reason: open-batch syncs + finishes, ms, nested under a draw or dispatch hold; why not GPU-ordered):");
+    const auto room = [&] { return n > 0 && static_cast<std::size_t>(n) < sizeof(line) - 160; };
+    bool any = false;
+    const auto print = [&](const FlushSyncReason& entry, const char* name) {
+        if (entry.syncs + entry.finishes == 0 || !room()) return;
+        any = true;
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s: %llu+%llu %.0fms nested %llu [", name, static_cast<unsigned long long>(entry.syncs), static_cast<unsigned long long>(entry.finishes), entry.ms, static_cast<unsigned long long>(entry.nested));
+        bool first = true;
+        for (std::size_t i = 0; i < entry.missed.size() && room(); ++i) {
+            if (entry.missed[i] == 0) continue;
+            n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s%s %llu", first ? "" : ", ", FlushOrderedMissNames[i], static_cast<unsigned long long>(entry.missed[i]));
+            first = false;
+        }
+        if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "];");
+    };
+    for (const auto& entry : stats.reasons) {
+        if (entry.reason == nullptr && entry.syncs + entry.finishes == 0) continue;
+        print(entry, entry.reason != nullptr ? entry.reason : "unnamed");
+    }
+    print(stats.other, "other reasons");
+    const auto checks = labelPrewaitChecks.load(std::memory_order_relaxed);
+    if (checks != 0 && room()) {
+        any = true;
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " readback before label finished early %llu of %llu label groups (%.1f ms, mutex free);", static_cast<unsigned long long>(labelPrewaitFinishes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(checks), static_cast<double>(labelPrewaitUs.load(std::memory_order_relaxed)) / 1000.0);
+    }
+    if (!any) return;
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", line);
 }
 
 StorageTexture::OrderedSkipCounts StorageTexture::TakeOrderedSkipCounts() {
@@ -9361,6 +9577,38 @@ void StorageTexture::storeTrappedOverlaps(const char* reason) {
 #endif
 }
 
+StorageTexture::TrappedStores StorageTexture::StoreReadTrapped(std::uint64_t address, std::size_t bytes, const char* reason) {
+    TrappedStores result;
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!labelTrapsSet.load(std::memory_order_relaxed) || bytes == 0) return result;
+    std::vector<std::shared_ptr<StorageTexture>> trapped;
+    {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        for (auto* texture : pending.textures) {
+            if (!texture->readTrapped.load(std::memory_order_acquire) || !texture->overlaps(address, bytes)) continue;
+            if (auto alive = texture->weak_from_this().lock()) trapped.push_back(std::move(alive));
+        }
+    }
+    result.trapped = trapped.size();
+    for (const auto& texture : trapped) {
+        const auto base = texture->descriptor.baseAddress;
+        const auto size = static_cast<std::size_t>(texture->guestBytes);
+        if (AgcDriver::DriverDetail::DrawPipeline::HeldReads(base, size)) {
+            ++result.held;
+            continue;
+        }
+        static_cast<void>(FlushPending(base, size, nullptr, reason));
+        if (!texture->readTrapped.load(std::memory_order_acquire)) ++result.released;
+    }
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    static_cast<void>(reason);
+#endif
+    return result;
+}
+
 void StorageTexture::writeBack(std::uint64_t address, std::size_t bytes) {
     if (readTrapped.load(std::memory_order_acquire)) {
         address = descriptor.baseAddress;
@@ -9477,7 +9725,24 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
     }));
 }
 
+namespace {
+
+void noteKeptBlocks(const GuestTextureResource& descriptor, std::uint64_t guestBytes, std::size_t kept, std::size_t touched) {
+    static std::atomic<std::uint64_t> stores{0};
+    static std::atomic<std::uint64_t> touchedStores{0};
+    static std::atomic<std::uint64_t> touchedBlocks{0};
+    const auto store = stores.fetch_add(1, std::memory_order_relaxed) + 1u;
+    const std::uint64_t first = touched != 0 ? 1u : 0u;
+    const auto touchedStore = touchedStores.fetch_add(first, std::memory_order_relaxed) + first;
+    const auto total = touchedBlocks.fetch_add(touched, std::memory_order_relaxed) + touched;
+    if (!std::has_single_bit(touched != 0 ? touchedStore : store)) return;
+    std::fprintf(stderr, "[image-keep] #%llu, %llu after a first read: the image 0x%llx+0x%llx (%ux%u, format %u) drops its GPU results in %zu 64 KiB blocks that count as written by the CPU, %zu of them only read first by an import; %llu such blocks so far\n", static_cast<unsigned long long>(store), static_cast<unsigned long long>(touchedStore), static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), descriptor.width, descriptor.height, descriptor.format, kept, touched, static_cast<unsigned long long>(total));
+}
+
+}
+
 void StorageTexture::storeLayers(const std::vector<bool>& layers) {
+    const TextureService::StoreBack storing(this);
     CaptureTrace::Log("writeback image=%llx generation=%llu reason=%s units=%zu", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(generation), flushReason, static_cast<std::size_t>(std::count(layers.begin(), layers.end(), true)));
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     PhaseTimer timer;
@@ -9612,6 +9877,14 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     if (traceKept && skippedAny) {
         const auto first = keep.empty() ? descriptor.baseAddress + guestBytes : keep.front().first;
         std::fprintf(stderr, "[flush] image 0x%llx+0x%llx keeps %zu CPU-written 64 KiB blocks (first stored byte at +0x%llx, %zu ranges stored, generation %llu)\n", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), skipped, static_cast<unsigned long long>(first - descriptor.baseAddress), keep.size(), static_cast<unsigned long long>(generation));
+    }
+    if (skippedAny) {
+        const auto touched = std::count_if(keptBlocks.begin(), keptBlocks.end(), [&](const auto& entry) {
+            const auto& [from, layer] = entry;
+            const auto at = from & ~(block - 1);
+            return GuestMemory::OnlyFirstTouchedSince(from, static_cast<std::size_t>(std::min(at + block, layerBegin(layer) + layerBytes(layer)) - from), unitBlockGeneration(layer, at));
+        });
+        noteKeptBlocks(descriptor, guestBytes, skipped, static_cast<std::size_t>(touched));
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     if (drawn.rect) spans = drawnSpans(drawn, keep);

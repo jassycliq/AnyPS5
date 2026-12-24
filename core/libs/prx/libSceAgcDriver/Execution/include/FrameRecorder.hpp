@@ -94,6 +94,7 @@ private:
     bool triggered();
     void start();
     void finish();
+    void recordHostDepthPlanes();
     void snapshot(Range& range);
     void seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     void updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes);
@@ -142,6 +143,11 @@ private:
     std::uint64_t readTrapBytes = 0;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;
+    std::uint64_t depthPlanes = 0;
+    std::uint64_t depthPlaneBytes = 0;
+    std::uint64_t depthPlaneGroup = 0;
+    std::uint64_t depthPlanesLeft = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> depthPlanesHeld;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t lateRanges = 0;
     std::atomic<std::uint64_t> releasesLeftToNextCall{0};

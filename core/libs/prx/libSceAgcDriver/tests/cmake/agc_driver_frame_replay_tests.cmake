@@ -71,8 +71,14 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_frame_replay_single_sample_depth PROPERTIES
                 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-single-sample-depth-capture;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
                 TIMEOUT 30 SKIP_RETURN_CODE 77)
+        foreach(mode IN ITEMS depth_before_capture depth16_before_capture depth16_in_each_pass)
+            add_test(NAME agc_driver_frame_replay_${mode} COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> ${mode})
+            set_tests_properties(agc_driver_frame_replay_${mode} PROPERTIES
+                    ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-${mode};APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
+                    TIMEOUT 30 SKIP_RETURN_CODE 77)
+        endforeach()
         if(WIN32)
-            set_tests_properties(agc_driver_frame_replay_single_sample_depth agc_driver_frame_replay_single_sample_depth_parallel_atlas PROPERTIES ENVIRONMENT_MODIFICATION
+            set_tests_properties(agc_driver_frame_replay_single_sample_depth agc_driver_frame_replay_single_sample_depth_parallel_atlas agc_driver_frame_replay_depth_before_capture agc_driver_frame_replay_depth16_before_capture agc_driver_frame_replay_depth16_in_each_pass PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
         add_test(NAME agc_driver_frame_replay_rewind COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> rewind)

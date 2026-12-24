@@ -386,6 +386,14 @@ extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, st
     });
 }
 
+extern "C" void AgcDriverLoadDepthPlanes_nid_no_patch(const std::pair<std::uint64_t, std::uint64_t>* planes, std::size_t count, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::Graphics::LoadDepthPlanes(std::span(planes, count)); });
+}
+
+extern "C" std::uint64_t AgcDriverDepthPlanesLoaded_nid_no_patch() {
+    return AgcDriver::Graphics::DepthPlanesLoaded();
+}
+
 extern "C" void AgcDriverGpuOwnedRanges_nid_no_patch(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::exception_ptr* failure) {
     captureFailure(failure, [&] { ranges = AgcDriver::Graphics::GpuOwnedRanges(address, bytes); });
 }

@@ -100,6 +100,7 @@ struct Options {
     std::chrono::milliseconds busyTimeout{600000};
     bool release = true;
     bool synthesize = true;
+    bool depthPlanes = true;
     std::size_t repeat = 1;
     bool shaders = false;
     std::filesystem::path shaderCode;
@@ -177,6 +178,32 @@ std::uint64_t headerNumber(const std::string& header, std::string_view key) {
     const auto at = header.find(quoted);
     if (at == std::string::npos) throw std::runtime_error("frame replay: the capture header has no " + std::string(key));
     return std::strtoull(header.c_str() + at + quoted.size(), nullptr, 10);
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> heldDepthPlanes(const FrameCaptureReader& reader, std::uint64_t group) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> planes;
+    constexpr std::string_view Key = "\"depth_planes_held\":[";
+    const auto& header = reader.Header();
+    const auto begin = header.find(Key);
+    if (begin == std::string::npos) {
+        for (const auto& chunk : reader.Chunks()) {
+            if (group != 0 && chunk.kind == FrameMemoryKind::Delta && chunk.group == group) planes.emplace_back(chunk.address, chunk.bytes);
+        }
+        return planes;
+    }
+    const char* at = header.c_str() + begin + Key.size();
+    while (*at == '[' || *at == ',') {
+        std::array<std::uint64_t, 2> plane{};
+        at += *at == ',' ? 2 : 1;
+        for (auto& value : plane) {
+            const auto parsed = std::from_chars(at, header.c_str() + header.size(), value);
+            if (parsed.ec != std::errc{} || *parsed.ptr != (&value == &plane.front() ? ',' : ']')) throw std::runtime_error("frame replay: invalid depth_planes_held");
+            at = parsed.ptr + 1;
+        }
+        planes.emplace_back(plane[0], plane[1]);
+    }
+    if (*at != ']') throw std::runtime_error("frame replay: invalid depth_planes_held");
+    return planes;
 }
 
 bool recordedGpuWrites(const std::string& header) {
@@ -921,6 +948,8 @@ struct Replay {
     std::uint64_t serialShift = 0;
     std::vector<std::byte> restoreBuffer;
     std::atomic<std::uint64_t> parkRestores{0};
+    std::uint64_t depthPlaneGroup = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> depthPlanes;
     std::atomic<std::int64_t> paceWaitedNs{0};
     std::atomic<bool> stalled{false};
     std::atomic<std::uint64_t> stalledAt{0};
@@ -1139,6 +1168,7 @@ struct Replay {
             traced(call, [] { AgcDriverSuspendPoint_nid_postfix(); });
             return;
         case FrameCallKind::Memory: {
+            if (!options.depthPlanes && depthPlaneGroup != 0 && call.values.at(0) == depthPlaneGroup) return;
             const std::unique_lock lock(memoryMutex);
             const bool pacing = options.pace && recording;
             bool parkedAsCaptured = true;
@@ -1638,6 +1668,8 @@ int usage() {
                          "  --release-after-ms  milliseconds without a completion before awaited dwords are released (3)\n"
                          "  --no-synthesize     releases a wait only with a value that the capture recorded or that the replay's own GPU work\n"
                          "                      stored there, never with its reference value\n"
+                         "  --no-depth-planes   leaves out the depth and stencil planes recorded from the host's images and starts every\n"
+                         "                      depth surface from its clear value\n"
                          "  --strict            fails on a pacing timeout or a failed registration inside the captured frames\n"
                          "  --verify-reset      with --repeat, fails when, at the end of a reset, guest memory over any captured range\n"
                          "                      differs from the captured contents or a resident GPU owner survived over the memory\n"
@@ -2132,6 +2164,9 @@ int run(const Options& options) {
     for (const auto& chunk : reader.Chunks()) {
         if (chunk.kind == FrameMemoryKind::Delta) replay.groups[chunk.group].push_back(&chunk);
     }
+    replay.depthPlaneGroup = reader.Header().find("\"depth_plane_group\":") != std::string::npos ? headerNumber(reader.Header(), "depth_plane_group") : 0;
+    if (options.depthPlanes) replay.depthPlanes = heldDepthPlanes(reader, replay.depthPlaneGroup);
+    const auto depthPlanesLoaded = AgcDriverDepthPlanesLoaded_nid_no_patch();
     const auto& calls = reader.Calls();
     const auto display = std::find_if(calls.begin(), calls.end(), [](const FrameCall& call) { return call.kind == FrameCallKind::DisplayBuffer && call.values.size() >= 4; });
     if (display != calls.end()) replay.frames.SetSize(static_cast<std::uint32_t>(display->values[2]), static_cast<std::uint32_t>(display->values[3]));
@@ -2178,6 +2213,9 @@ int run(const Options& options) {
             }
         }
         Pass measured{replay.frames.Times().size(), 0, 0.0, replay.paceTimeouts.load(), replay.syntheticReleases.load(), reset.rewritten, reset.rewrittenOwned, reset.compared, reset.flushed, reset.rangeBytes, resetSeconds, reset.verifySeconds, reset.workers, reset.retired};
+        std::exception_ptr failure;
+        AgcDriverLoadDepthPlanes_nid_no_patch(replay.depthPlanes.data(), replay.depthPlanes.size(), &failure);
+        rethrowDriverFailure(failure);
         replay.recording = true;
         const auto workStart = workCounters();
         const auto drawStart = drawProfileTotals();
@@ -2238,14 +2276,14 @@ int run(const Options& options) {
     }
     const auto slowest = frameMs.empty() ? 0.0 : *std::max_element(frameMs.begin(), frameMs.end());
     const auto ended = replay.endedBefore ? ",\"ended_before\":" + std::to_string(*replay.endedBefore) : std::string();
-    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"kept_labels\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_own_stores\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f%s}\n",
+    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"kept_labels\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_own_stores\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"depth_planes_held\":%zu,\"depth_planes_loaded\":%llu%s}\n",
                 frames, seconds, seconds > 0 ? static_cast<double>(frames) / seconds : 0.0, percentile(frameMs, 0.5), percentile(frameMs, 0.9), slowest, frameList.c_str(), passList.c_str(),
                 static_cast<unsigned long long>(replay.keptReservations.load()),
                 static_cast<unsigned long long>(replay.submits.load()), static_cast<double>(replay.deltaBytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.keptWords.load()), static_cast<unsigned long long>(replay.keptLabels.load()), static_cast<unsigned long long>(replay.parkRestores.load()), static_cast<unsigned long long>(replay.paceTimeouts.load()),
                 replay.paceWaitedSeconds(), static_cast<unsigned long long>(replay.staleRegistrations.load()), static_cast<unsigned long long>(replay.failedRegistrations.load()),
                 static_cast<double>(replay.skipped.bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.skipped.bytes), replay.threads, static_cast<unsigned long long>(replay.earlyReleases.load()), static_cast<unsigned long long>(replay.lateReleases.load()), static_cast<unsigned long long>(replay.ownReleases.load()),
                 static_cast<unsigned long long>(replay.syntheticReleases.load()),
-                static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds, (ended + recorded).c_str());
+                static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds, replay.depthPlanes.size(), static_cast<unsigned long long>(AgcDriverDepthPlanesLoaded_nid_no_patch() - depthPlanesLoaded), (ended + recorded).c_str());
     std::fflush(stdout);
     AgcDriver::ReportNanSpeculationCounters("replay");
     return replay.unfinished == 0 ? 0 : 3;
@@ -2334,6 +2372,7 @@ int main(int argc, char** argv) {
         if (argument == "--no-pace") options.pace = false;
         else if (argument == "--no-release") options.release = false;
         else if (argument == "--no-synthesize") options.synthesize = false;
+        else if (argument == "--no-depth-planes") options.depthPlanes = false;
         else if (argument == "--pace-timeout-ms" && index + 1 < count) options.paceTimeout = std::chrono::milliseconds(std::strtoll(arguments[++index].c_str(), nullptr, 10));
         else if (argument == "--release-after-ms" && index + 1 < count) options.releaseAfter = std::chrono::milliseconds(std::strtoll(arguments[++index].c_str(), nullptr, 10));
         else if (argument == "--strict") options.strict = true;

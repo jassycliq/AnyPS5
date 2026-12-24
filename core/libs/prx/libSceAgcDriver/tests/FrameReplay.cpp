@@ -631,13 +631,13 @@ public:
         writer.WriteCall(call);
     }
 
-    void delta(std::uint64_t inFlight, std::initializer_list<std::pair<std::size_t, std::size_t>> pages, std::initializer_list<std::size_t> parked) {
+    void delta(std::uint64_t inFlight, std::initializer_list<std::pair<std::size_t, std::size_t>> pages, std::initializer_list<std::size_t> parked, std::uint64_t thread = 1) {
         ++group;
         for (const auto& [first, last] : pages) writer.WriteDelta(group, submitted - inFlight, address(first * PageWords), std::as_bytes(std::span(words).subspan(first * PageWords, (last - first) * PageWords)));
         AgcDriver::FrameCall call;
         call.kind = FrameCallKind::Memory;
         call.ordinal = ++ordinal;
-        call.thread = 1;
+        call.thread = thread;
         call.accepted = submitted;
         call.completed = submitted - inFlight;
         call.values = {group, parked.size()};
@@ -783,6 +783,37 @@ void testRewindControlsKeptAnywhere(const std::filesystem::path& tool) {
     check(field != std::string::npos, "the replay JSON has no kept_words");
     const auto kept = std::strtoull(line.c_str() + field + Field.size(), nullptr, 10);
     check(kept == expected, "the replay stored " + std::to_string(kept) + " control words after their memory group, expected " + std::to_string(expected));
+}
+
+void testReleaseBehindSubmissionOfAnotherThread(const std::filesystem::path& tool) {
+    RewindCapture capture(rewindCaptureDirectory());
+    constexpr std::uint64_t Worker = 2;
+    constexpr std::size_t Segment = PageWords;
+    constexpr std::size_t Label = 2 * PageWords;
+    constexpr std::size_t Copied = Label + 16;
+    constexpr std::size_t Stale = 3 * PageWords;
+    constexpr std::size_t Commands = 4 * PageWords;
+    constexpr std::size_t Padding = 240 * PageWords;
+    const auto write = capture.writeData(Label, Done);
+    const std::vector<std::uint32_t> stale(write.size(), 0x5au);
+    std::array<std::uint32_t, 64> encoded{};
+    CommandBuffer buffer{encoded.data(), encoded.data() + encoded.size(), encoded.data(), encoded.data() + encoded.size(), nullptr, nullptr, 0};
+    sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, capture.address(Segment), DmaMemory, 0, capture.address(Stale), stale.size() * sizeof(std::uint32_t), 0, 1, 0);
+    sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, capture.address(Copied), DmaMemory, 0, capture.address(Stale), sizeof(std::uint32_t), 0, 1, 0);
+    sceAgcDcbWaitRegMem(&buffer, 0, 3, 0, 0, reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(capture.address(Copied))), stale.front(), 0xffffffffu, 0);
+    const std::span<const std::uint32_t> copies(encoded.data(), buffer.cursor_up);
+    const auto control = Commands + Padding + copies.size() + 1;
+    capture.place(Stale, stale);
+    for (std::size_t word = 0; word < Padding; word += 2) capture.place(Commands + word, std::array{0xc0001000u, 0u});
+    capture.place(Commands + Padding, copies);
+    capture.place(control - 1, std::array{RewindHeader, 0u, 0u, 0u, 0u, 0u});
+    capture.start();
+    capture.submit(Commands, control + 5 - Commands);
+    capture.place(Segment, write);
+    capture.place(control, std::array{AgcDriver::Pm4::RewindValid});
+    capture.place(control + 1, capture.chain(Segment, write.size()));
+    capture.delta(1, {{1, 2}, {control / PageWords, control / PageWords + 1}}, {control}, Worker);
+    check(capture.replay(tool, Label) == Done, "the replay applied a queue worker's memory delta before the submission recorded in front of it was accepted");
 }
 
 void testEarlyReleaseRestoredInOrder(const std::filesystem::path& tool) {
@@ -1878,9 +1909,9 @@ int main(int argc, char** argv) {
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
         {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
-        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
+        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_from_worker", testReleaseBehindSubmissionOfAnotherThread}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_from_worker|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
     }
     int status = 0;

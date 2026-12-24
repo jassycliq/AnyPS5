@@ -134,22 +134,24 @@ CapturedPages::Content& CapturedPages::page(std::uint64_t address, bool& known) 
     return found->second;
 }
 
-CensusPage CapturedPages::Store(std::uint64_t address, std::span<const std::byte> bytes, bool late) {
+CensusPage CapturedPages::Store(std::uint64_t address, std::span<const std::byte> bytes, bool late, Content* before) {
     bool known = false;
     const auto offset = static_cast<std::size_t>(address % CensusPageBytes);
     auto& content = page(address - offset, known);
+    if (before != nullptr) *before = content;
     CensusPage result;
     result.bytes = static_cast<std::uint32_t>(bytes.size());
     result.fresh = late && !known;
     for (std::size_t at = 0; at < bytes.size();) {
         const auto line = std::min(CensusLineBytes - (offset + at) % CensusLineBytes, bytes.size() - at);
-        const auto* const before = content.data() + offset + at;
-        const auto* const after = bytes.data() + at;
-        if (std::memcmp(before, after, line) != 0) {
+        const auto* const held = content.data() + offset + at;
+        const auto* const stored = bytes.data() + at;
+        if (std::memcmp(held, stored, line) != 0) {
             std::uint32_t changed = 0;
-            for (std::size_t index = 0; index < line; ++index) changed += before[index] != after[index] ? 1u : 0u;
+            for (std::size_t index = 0; index < line; ++index) changed += held[index] != stored[index] ? 1u : 0u;
             result.changedBytes += changed;
             ++result.changedLines;
+            result.lines |= std::uint64_t{1} << ((offset + at) / CensusLineBytes);
         }
         at += line;
     }
@@ -174,7 +176,7 @@ std::optional<std::uint32_t> CapturedPages::Word(std::uint64_t address) {
     return value;
 }
 
-MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader) {
+MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader, const CensusObserver& changed) {
     MemoryCensus census;
     census.ranges = censusRanges(reader);
     CapturedPages memory(reader);
@@ -190,20 +192,28 @@ MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader) {
     };
     std::set<std::uint32_t> tokens;
     std::deque<CommandWalk> walks;
-    const auto passFlips = [&] {
+    const auto endFrames = [&](std::uint64_t count, std::uint64_t timeNs) {
+        census.frames += count;
+        census.frameTimes.insert(census.frameTimes.end(), count, timeNs);
+    };
+    const auto passFlips = [&](std::uint64_t timeNs) {
         while (!walks.empty()) {
             auto& walk = walks.front();
             const auto flips = walk.PassFlips(tokens, memory);
             if (flips != 0) census.submits[walk.Submit()].flip = true;
-            census.frames += flips;
+            endFrames(flips, timeNs);
             if (!walk.Finished()) return;
             walks.pop_front();
         }
     };
+    CapturedPages::Content before;
     bool window = false;
     for (const auto& call : reader.Calls()) {
         if (call.kind == FrameCallKind::ReserveEopFlip) tokens.insert(static_cast<std::uint32_t>(call.values.at(4)));
-        if (call.kind == FrameCallKind::FrameStart) window = true;
+        if (call.kind == FrameCallKind::FrameStart) {
+            window = true;
+            census.frameTimes.assign(1, call.timeNs);
+        }
         if (!window) continue;
         if (call.kind == FrameCallKind::Memory) {
             CensusWrites writes{call.values.at(0), call.ordinal, census.frames, call.accepted, call.completed, call.timeNs, call.values.size() < 2 ? 0 : call.values[1], {}};
@@ -214,27 +224,29 @@ MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader) {
                         const auto address = chunk->address + at;
                         const auto offset = static_cast<std::size_t>(address % CensusPageBytes);
                         const auto count = std::min(CensusPageBytes - offset, bytes.size() - at);
-                        const auto stored = memory.Store(address, std::span(bytes).subspan(at, count), late(address));
+                        const auto stored = memory.Store(address, std::span(bytes).subspan(at, count), late(address), changed ? &before : nullptr);
                         auto& page = writes.pages[address - offset];
                         page.bytes += stored.bytes;
                         page.changedBytes += stored.changedBytes;
                         page.changedLines += stored.changedLines;
+                        page.lines |= stored.lines;
                         page.fresh = page.fresh || stored.fresh;
+                        if (changed && stored.lines != 0) changed(writes.frame, address - offset, stored.lines, before, memory.Page(address - offset));
                         at += count;
                     }
                 }
             }
             census.writes.push_back(std::move(writes));
-            passFlips();
+            passFlips(call.timeNs);
             continue;
         }
         if (call.kind != FrameCallKind::Submit && call.kind != FrameCallKind::Flip) continue;
         const bool flip = call.kind == FrameCallKind::Flip;
         census.submits.push_back({call.ordinal, census.frames, call.address, call.size, call.accepted, call.completed, call.timeNs, call.queue, flip});
-        census.frames += flip ? 1 : 0;
+        if (flip) endFrames(1, call.timeNs);
         if (flip || call.queue != 0) continue;
         walks.emplace_back(census.submits.size() - 1, call);
-        passFlips();
+        passFlips(call.timeNs);
     }
     census.unfinishedSubmits = walks.size();
     return census;

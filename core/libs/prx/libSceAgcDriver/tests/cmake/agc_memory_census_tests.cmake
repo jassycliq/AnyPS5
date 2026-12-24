@@ -1,4 +1,4 @@
-add_test_executable(agc_memory_census_tests tests/MemoryCensus.cpp tools/MemoryCensus.cpp Execution/src/FrameCapture.cpp)
+add_test_executable(agc_memory_census_tests tests/MemoryCensus.cpp tools/CaptureClocks.cpp tools/MemoryCensus.cpp Execution/src/FrameCapture.cpp)
 target_include_directories(agc_memory_census_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(agc_memory_census_tests PRIVATE libc libzstd_static)
 set_target_properties(agc_memory_census_tests PROPERTIES CXX_EXTENSIONS OFF)

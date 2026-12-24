@@ -2014,13 +2014,25 @@ PassRecord recordPasses(const std::filesystem::path& tool, const std::filesystem
     return record;
 }
 
-std::map<std::uint64_t, std::uint64_t> changedPages(const PassRecord& record, const std::string& pass) {
+std::map<std::uint64_t, std::uint64_t> changedPages(const PassRecord& record, const std::string& pass, bool before = false) {
     const auto count = passValues(pass, "pages").at(0);
     const auto first = passValues(pass, "pages_at").at(0);
-    check(2 * (first + count) <= record.pages.size(), "a pass lists pages past the end of pages.bin: " + pass);
+    check(3 * (first + count) <= record.pages.size(), "a pass lists pages past the end of pages.bin: " + pass);
     std::map<std::uint64_t, std::uint64_t> pages;
-    for (auto index = first; index < first + count; ++index) pages.emplace(record.pages[2 * index], record.pages[2 * index + 1]);
+    for (auto index = first; index < first + count; ++index) pages.emplace(record.pages[3 * index], record.pages[3 * index + (before ? 1 : 2)]);
     return pages;
+}
+
+void checkPageHistories(const PassRecord& record) {
+    std::map<std::uint64_t, std::uint64_t> latest;
+    for (const auto& line : record.lines) {
+        if (!line.starts_with("{\"pass\":")) continue;
+        const auto after = changedPages(record, line);
+        for (const auto& [page, digest] : changedPages(record, line, true)) {
+            check(latest.emplace(page, digest).first->second == digest, "an entry does not start from the page that an earlier entry left: " + line);
+            latest[page] = after.at(page);
+        }
+    }
 }
 
 std::string passId(const std::string& pass) {
@@ -2122,6 +2134,8 @@ void testPassRecord(const std::filesystem::path& tool) {
     }
     check(record.end.find("\"unattributed_pages\":0,") != std::string::npos, "memory changed outside every recorded pass and write: " + record.end);
     check(changedPages(record, record.passes[0]) == Pages{{at(layout.firstTarget), digest(first)}, {at(layout.label), digest(labels)}}, "the first copy's pass does not hold the copied page and the label's page without its clock: " + record.passes[0]);
+    check(changedPages(record, record.passes[0], true).at(at(layout.firstTarget)) == digest(untouched), "the first copy's pass does not name the page's content before the copy: " + record.passes[0]);
+    checkPageHistories(record);
     check(changedPages(record, record.passes[1]) == Pages{{at(filled), digest(std::as_bytes(std::span(values)))}}, "the dispatch's pass does not hold the filled page: " + record.passes[1]);
     check(record.passes[1].find("\"stage\":\"compute\",\"address\":" + std::to_string(at(fill)) + ",") != std::string::npos && record.passes[1].find("\"groups\":[" + std::to_string(FillGroups) + ",1,1]") != std::string::npos, "the dispatch's pass does not name its program and size: " + record.passes[1]);
     const auto depth = changedPages(record, record.passes[2]);

@@ -556,7 +556,7 @@ A pass is a dispatch, a DMA copy of at least 4 KiB, a flip, or consecutive draws
 The directory holds:
 
 - `passes.jsonl`: a `start` line, one line per entry in the order they ran, and an `end` line. An entry has its kind and frame, the draws or dispatches in it (`work`) with those that drew nothing (`empty`) or that the driver did not run (`skipped`), its shaders with the content hash that `--shaders` prints, the group counts, the target registers, the packet stores, the ranges whose newest contents stayed on the GPU, as with native multisample targets (`gpu_only`, only when they changed), and the count, position in `pages.bin` and digest of its changed pages.
-- `pages.bin`: the changed pages, each as two 64-bit words, its address and its digest.
+- `pages.bin`: the changed pages, each as three 64-bit words: its address and its digests before and after the entry.
 - `packets.jsonl`: each draw and dispatch packet with the registers that changed since the previous one of its queue.
 - `timings.jsonl`: the milliseconds each pass took to finish, to write back, to list its written pages and to hash them.
 - `content/`, with `--pass-content`: guest memory before and after the named passes, or after every pass with `all`, in the capture's chunk format. The groups up to an entry's `content_before` or `content_after`, applied in order over the capture's snapshot, give the memory at that point.

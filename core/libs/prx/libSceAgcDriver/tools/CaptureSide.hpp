@@ -90,6 +90,7 @@ public:
     std::optional<std::uint64_t> TexelAddress(const SlotSource& source, const Place& place);
     MemoryPiece Extent(const SlotSource& source);
     std::optional<std::size_t> Writer(const MemoryPiece& piece, std::size_t entries) const;
+    std::uint64_t Held(const MemoryPiece& piece) const { return memory.Held(piece.address, piece.bytes); }
     ReadMemory ReaderAt(std::uint64_t group);
 
 private:

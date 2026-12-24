@@ -1276,6 +1276,27 @@ target_link_libraries(agc_pixel_history PRIVATE shader_reference shader_recompil
 set_target_properties(agc_pixel_history PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pixel_history)
 
+add_executable(agc_empty_inputs EXCLUDE_FROM_ALL
+        tools/EmptyInputs.cpp
+        tools/CaptureSide.cpp
+        tools/CaptureSlots.cpp
+        tools/ComparisonReport.cpp
+        tools/PassInputs.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        tools/SurfaceSummary.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_empty_inputs PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_empty_inputs PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_empty_inputs PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_empty_inputs)
+
 add_executable(agc_pm4_replay EXCLUDE_FROM_ALL
         tools/Pm4Replay.cpp
         tools/Pm4Analysis.cpp

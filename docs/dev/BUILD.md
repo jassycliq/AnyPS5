@@ -689,6 +689,19 @@ A place is given as shares of the picture's width and height from the top left, 
 
 Put one place in the part that is wrong and one in a part that is right, and compare their lines pass by pass. A target cleared through its DCC or HTILE keys alone does not change in memory, and a surface drawn at less than its full size is read at another place than the picture shows. A pass of the default size holds all draws with the same targets; `--pass-size draw` separates them. The output holds the title's memory, so keep it private.
 
+### Inputs that hold nothing
+
+`agc_empty_inputs <record> --capture <dir> [--frame <n>] [--least <bytes>]` lists the images and buffers that the passes of a record read while they held nothing. A result that got lost before the capture started, such as a table of light that the title computes once while it loads, is zero in the capture as well, so the replay shows the same wrong picture as the title and no pass of the frame changes it; this lists it. It reads a record made with `--pass-content all`, needs no GPU, and exits with 0 when it found something, 1 when it did not and 2 on an error.
+
+```sh
+agc_frame_replay <capture> --passes stepped --pass-content all --pass-frames 1
+agc_empty_inputs stepped --capture <capture> --frame 0
+```
+
+An `empty` line gives an input of at least `--least` bytes (256) whose bytes were all zero (`"holds":"zeros"`), or an image whose texels had one value everywhere (`holds` lists it by channel), when a pass read it: its address, size and format, the pass that wrote it last before that (`written_by`, null when no pass of the record had), how many passes read it (`read_by`) and for how many of them it was empty (`empty_for`), and the first of those with its programs and the name it is bound under. Inputs that no pass had written come first, the largest at the top. A `null` line counts the passes that read a null descriptor, by program and binding. The `inputs` line at the end counts the passes, the inputs of that size they read, and those the tool could not read (`unread`: an unsupported format or layout, or memory outside the capture).
+
+Many empty inputs are as the title means them, such as a one-value default texture or a buffer that nothing uses in this scene. Start with the ones that a pass of the wrong picture reads and that `written_by` says nobody wrote. An image cleared through its DCC or HTILE keys alone holds its old memory and is listed by that. The output holds the title's memory layout, so keep it private.
+
 ## Memory and clocks in a frame capture
 
 `agc_memory_census <capture> [--out <file>]` reads a frame capture without a GPU and writes JSON lines: the captured ranges, every submission, and for every group of CPU writes the 4 KiB pages it stored with their changed bytes and 64-byte lines. The depth and stencil planes recorded behind the frame start are part of the memory the frames start from, not CPU writes. `tools/memory_census.py <file>` summarizes them.

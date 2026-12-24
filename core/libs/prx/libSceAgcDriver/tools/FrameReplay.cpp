@@ -1696,7 +1696,7 @@ int usage() {
                          "                        [--repeat <n>] [--cold-pipelines] [--gpu-time] [--dump <address>:<bytes>:<file>]...\n"
                          "                        [--until <ordinal>] [--fill <address>:<bytes>:<value>]...\n"
                          "                        [--passes <directory> [--pass-size draw|targets|replay] [--pass-frames <n>] [--pass-content all|<pass>[,<pass>]...]]\n"
-                         "                        [--passes <directory> --pass-reference <directory>]\n"
+                         "                        [--passes <directory> --pass-reference <directory>] [--count-draws [--mesh-queries] [--probe <x>,<y>]...]\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
                          "  build's AGC driver with no title running, and prints one JSON line with the frame times\n"
                          "  --no-pace           issues calls without waiting for the in-flight depth the title had\n"
@@ -1742,7 +1742,14 @@ int usage() {
                          "  --pass-content      stores the memory before and after each named pass, or every pass; with --pass-size replay only\n"
                          "                      all, which stores the memory that the whole replay changed\n"
                          "  --pass-reference    starts each pass from the memory that a record made with --pass-content all holds, so that a\n"
-                         "                      difference shows only at the pass that makes it; takes that record's pass size and frames\n");
+                         "                      difference shows only at the pass that makes it; takes that record's pass size and frames\n"
+                         "  --count-draws       with --passes, writes what each draw made to draws.jsonl: the samples that passed, those it\n"
+                         "                      covers without its tests and without its culling, pixel shader invocations, a vertex draw's\n"
+                         "                      invocations and primitives, its arguments and the state that can refuse it\n"
+                         "  --mesh-queries      with --count-draws, also counts the mesh shader invocations and primitives of mesh draws; this\n"
+                         "                      enables a device feature that keeps some drivers from finding stored pipelines\n"
+                         "  --probe             with --count-draws, also counts the samples of each draw at the pixel at these fractions of\n"
+                         "                      the picture, with and without its depth and stencil tests, culling and scissor\n");
     return 2;
 }
 
@@ -1773,6 +1780,19 @@ std::optional<Fill> parseFill(const std::string& argument) {
     const auto [address, bytes, value] = numbers;
     if (bytes == 0 || value > 0xff) return std::nullopt;
     return Fill{address, bytes, static_cast<std::uint8_t>(value)};
+}
+
+std::optional<AgcDriver::DrawProbe> parseProbe(const std::string& argument) {
+    const auto comma = argument.find(',');
+    if (comma == std::string::npos) return std::nullopt;
+    const auto fraction = [](const std::string& text) -> std::optional<float> {
+        char* end = nullptr;
+        const auto value = std::strtof(text.c_str(), &end);
+        return end == text.c_str() || *end != '\0' || !(value >= 0.0f && value < 1.0f) ? std::nullopt : std::optional(value);
+    };
+    const auto x = fraction(argument.substr(0, comma));
+    const auto y = fraction(argument.substr(comma + 1));
+    return x && y ? std::optional(AgcDriver::DrawProbe{*x, *y}) : std::nullopt;
 }
 
 void fillMemory(const FrameCaptureReader& reader, const Skipped& skipped, const Fill& fill) {
@@ -2185,6 +2205,7 @@ int run(const Options& options) {
     if (options.gpuTime) AgcDriverRequestBatchStamps_nid_postfix();
     AgcDriverTrackRewindTails_nid_postfix();
     if (options.pace) AgcDriverTrackLabelStores_nid_no_patch();
+    if (options.passes.countDraws) AgcDriverCountDraws_nid_no_patch(options.passes.probes, options.passes.meshQueries);
     auto skipped = restoreMemory(reader);
     for (const auto& fill : options.fills) fillMemory(reader, skipped, fill);
     auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
@@ -2443,6 +2464,13 @@ int main(int argc, char** argv) {
         else if (argument == "--frames" && index + 1 < count) options.frames = paths[++index];
         else if (argument == "--passes" && index + 1 < count) options.passes.directory = paths[++index];
         else if (argument == "--pass-reference" && index + 1 < count) options.passes.reference = paths[++index];
+        else if (argument == "--count-draws") options.passes.countDraws = true;
+        else if (argument == "--mesh-queries") options.passes.meshQueries = true;
+        else if (argument == "--probe" && index + 1 < count) {
+            const auto probe = parseProbe(arguments[++index]);
+            if (!probe) return usage();
+            options.passes.probes.push_back(*probe);
+        }
         else if (argument == "--pass-size" && index + 1 < count) {
             const std::string_view value = arguments[++index];
             if (value == "draw") options.passes.size = AgcDriver::PassSize::Draw;
@@ -2470,6 +2498,7 @@ int main(int argc, char** argv) {
     const bool chosen = stepping || passes.everyContent || passes.size != AgcDriver::PassSize::Targets;
     if (passes.directory.empty() ? chosen || !passes.reference.empty() : chosen && !passes.reference.empty()) return usage();
     if (passes.size == AgcDriver::PassSize::Replay && stepping) return usage();
+    if (passes.countDraws ? passes.directory.empty() || passes.size == AgcDriver::PassSize::Replay : passes.meshQueries || !passes.probes.empty()) return usage();
     if (!passes.directory.empty() && (options.repeat != 1 || !options.pace)) return usage();
     int code = 2;
     const bool listing = options.shaders || options.submits != 0;

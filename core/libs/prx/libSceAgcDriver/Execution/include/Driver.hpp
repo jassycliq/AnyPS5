@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <exception>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 #include "SceTypes.hpp"
@@ -48,6 +49,57 @@ struct WorkCounters {
     bool batchStamps = false;
 };
 
+struct DrawProbe {
+    float x = 0;
+    float y = 0;
+};
+
+struct DrawCounts {
+    struct StencilFace {
+        std::uint32_t compare = 0;
+        std::uint32_t reference = 0;
+        std::uint32_t compareMask = 0;
+        std::uint32_t writeMask = 0;
+    };
+    struct Arguments {
+        std::array<std::uint32_t, 5> direct{};
+        std::uint32_t words = 0;
+        std::uint64_t address = 0;
+        std::uint32_t stride = 0;
+        std::uint32_t records = 0;
+        std::uint64_t countAddress = 0;
+    };
+    struct State {
+        std::array<std::uint32_t, 2> extent{};
+        std::array<float, 6> viewport{};
+        std::array<std::int64_t, 4> scissor{};
+        std::optional<std::uint32_t> depthCompare;
+        bool depthWrite = false;
+        std::optional<std::array<float, 2>> depthBounds;
+        std::optional<std::array<StencilFace, 2>> stencil;
+        std::uint32_t cullMode = 0;
+        std::uint32_t frontFace = 0;
+        std::vector<std::uint32_t> writeMasks;
+    };
+    std::uint32_t queue = 0;
+    std::uint64_t submission = 0;
+    std::uint64_t offset = 0;
+    bool mesh = false;
+    std::uint64_t hostDraws = 0;
+    std::optional<std::uint64_t> invocations;
+    std::optional<std::uint64_t> primitives;
+    std::optional<std::uint64_t> afterClipping;
+    std::optional<std::uint64_t> pixels;
+    std::optional<std::uint64_t> samples;
+    std::optional<std::uint64_t> unculled;
+    std::optional<std::uint64_t> untested;
+    std::optional<std::uint64_t> tested;
+    std::vector<std::optional<std::uint64_t>> covers;
+    std::vector<std::optional<std::uint64_t>> passes;
+    std::optional<Arguments> arguments;
+    std::optional<State> state;
+};
+
 struct DrawProfileTotals {
     static constexpr std::size_t MaxPhases = 16;
     bool enabled = false;
@@ -77,6 +129,8 @@ extern "C" void AgcDriverWaitIdle_nid_postfix();
 extern "C" void AgcDriverResetReplayQueueState_nid_no_patch();
 extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserver* observer, std::exception_ptr* failure);
 extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure);
+extern "C" void AgcDriverCountDraws_nid_no_patch(std::span<const AgcDriver::DrawProbe> probes, bool meshQueries);
+extern "C" void AgcDriverTakeDrawCounts_nid_no_patch(std::vector<AgcDriver::DrawCounts>& counts, std::exception_ptr* failure);
 extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds);
 extern "C" void AgcDriverSubmitGraphics_nid_postfix(std::uint32_t* commands, std::uint32_t dwords);
 extern "C" void AgcDriverUseGcnShaders_nid_postfix();

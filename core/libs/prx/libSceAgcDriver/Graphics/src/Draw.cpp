@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/WriteWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DrawStatistics.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -3381,7 +3382,7 @@ bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, co
         else if (sampled) context.recorder->NoteSampledDraw(commands);
     }
     const auto recorded = [&](std::uint32_t index) {
-        if (trace != nullptr && context.recorder != nullptr) {
+        if (trace != nullptr && trace->token != 0 && context.recorder != nullptr) {
             context.recorder->NoteDrawTraceToken(trace->token);
             CaptureTrace::Log("draw-recorded token=%llu batch=%llu submission=%llu queue=%u offset=%zu target=%llx subdraw=%u", static_cast<unsigned long long>(trace->token), static_cast<unsigned long long>(context.recorder->OpenBatchSerial()), static_cast<unsigned long long>(trace->submission), trace->queue, trace->offset, static_cast<unsigned long long>(trace->target), index);
         }
@@ -3469,7 +3470,61 @@ void NoteGuestWorkIn(const Context& context, VkCommandBuffer commands) {
 }
 
 void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, bool sampled = true) {
+    const DrawStatistics::Scope counted(context, commands, trace, state.stages.mesh.has_value());
     if (recordDrawCommandsImpl(context, commands, state, draw, inputs, indirect, argumentBuffer, argumentOffset, trace, subdraw, pieceFirstIndex, sampled)) NoteGuestWorkIn(context, commands);
+}
+
+VkRect2D ProbedPixel(const DrawProbe& probe, VkExtent2D extent) {
+    const auto pixel = [](float at, std::uint32_t size) { return static_cast<std::int32_t>(std::min(static_cast<std::uint32_t>(at * static_cast<float>(size)), size - 1u)); };
+    return {{pixel(probe.x, extent.width), pixel(probe.y, extent.height)}, {1u, 1u}};
+}
+
+VkRect2D IfInside(const VkRect2D& pixel, const VkRect2D& scissor) {
+    const auto inside = [](std::int32_t at, std::int32_t first, std::uint32_t size) { return at >= first && static_cast<std::uint32_t>(at - first) < size; };
+    const bool kept = inside(pixel.offset.x, scissor.offset.x, scissor.extent.width) && inside(pixel.offset.y, scissor.offset.y, scissor.extent.height);
+    return kept ? pixel : VkRect2D{pixel.offset, {0u, 0u}};
+}
+
+template <class DrawAgain>
+void recordRepeats(const Context& context, CommandState& recording, const Pipeline& pipeline, const State& state, const State* masked, std::span<const CompiledShader> shaders, const DrawTraceContext* trace, const DrawAgain& drawAgain) {
+    if (context.drawStatistics == nullptr || trace == nullptr || pipeline.CountsKeptPixels() || state.rasterizerDiscard || !pipeline.MasksStencilReplayPasses(state)) return;
+    const auto probes = DrawStatistics::Probes();
+    const bool whole = !ShadersWriteMemory(shaders);
+    if (!whole && probes.empty()) return;
+    const auto commands = recording.Commands();
+    if (context.recorder != nullptr && !context.recorder->NoteUncountedDraw(commands)) return;
+    auto tested = state;
+    tested.depthWrite = false;
+    tested.stencilFront.writeMask = 0;
+    tested.stencilBack.writeMask = 0;
+    for (auto& blend : tested.blends) blend.colorWriteMask = 0;
+    auto untested = tested;
+    untested.depthTest = false;
+    untested.minDepthBounds = 0.0f;
+    untested.maxDepthBounds = 1.0f;
+    untested.stencilTest = false;
+    auto covered = untested;
+    covered.cullMode = VK_CULL_MODE_NONE;
+    const auto count = [&](const State& repeated, DrawStatistics::Repeat repeat, std::size_t probe = 0) {
+        pipeline.Continue(recording, repeated, &repeated);
+        const DrawStatistics::Scope counted(*context.drawStatistics, commands, *trace, repeat, probe);
+        drawAgain(repeated);
+    };
+    if (whole) {
+        count(covered, DrawStatistics::Repeat::Unculled);
+        count(untested, DrawStatistics::Repeat::Untested);
+        count(tested, DrawStatistics::Repeat::Tested);
+    }
+    for (std::size_t probe = 0; probe < probes.size(); ++probe) {
+        const auto pixel = ProbedPixel(probes[probe], state.renderExtent);
+        tested.scissor = IfInside(pixel, state.scissor);
+        for (std::size_t view = 0; view < state.viewportScissors.size(); ++view) tested.viewportScissors[view] = IfInside(pixel, state.viewportScissors[view]);
+        covered.scissor = pixel;
+        std::ranges::fill(covered.viewportScissors, pixel);
+        count(tested, DrawStatistics::Repeat::Passes, probe);
+        count(covered, DrawStatistics::Repeat::Covers, probe);
+    }
+    pipeline.Continue(recording, state, masked);
 }
 
 // The GPU-side records of an indirect draw, recorded outside the render pass: the stores that
@@ -4266,8 +4321,17 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
     }
     noteDrawFaultToken(context, *recorder, cb, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), record.indirect != nullptr ? record.indirect->args : nullptr);
-    if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
-    else {
+    if (record.stencilReplay.empty()) {
+        recordRepeats(context, rec, *record.pipeline, state, record.masked, shaders, trace, [&](const State& repeated) {
+            std::uint32_t unusedSubdraw = 0;
+            recordDrawCommands(context, cb, repeated, draw, inputs, record.indirect, argumentBuffer, argumentOffset, nullptr, unusedSubdraw, std::nullopt, false);
+        });
+        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
+    } else {
+        if (!recorder->CountingSamples()) recordRepeats(context, rec, *record.pipeline, state, record.masked, shaders, trace, [&](const State& repeated) {
+            recordStencilReplay(context, rec, repeated, &repeated, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, true, pushBytes, pushStages);
+        });
+        const DrawStatistics::Scope counted(context, cb, trace, state.stages.mesh.has_value());
         recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, recorder->CountingSamples(), pushBytes, pushStages);
         for (const auto& [reference, pipeline] : record.stencilReplay) recorder->Keep(pipeline);
     }
@@ -5959,8 +6023,17 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     }
     std::uint32_t subdraw = 0;
     if (recorded) noteDrawFaultToken(context, *recorder, commands, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), args);
-    if (stencilReplay.empty()) recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
-    else {
+    if (stencilReplay.empty()) {
+        recordRepeats(context, recording, *pipeline, state, masked.has_value() ? &*masked : nullptr, shaders, prepared.trace, [&](const State& repeated) {
+            std::uint32_t unusedSubdraw = 0;
+            recordDrawCommands(context, commands, repeated, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, nullptr, unusedSubdraw, std::nullopt, false);
+        });
+        recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
+    } else {
+        if (!recorded || !recorder->CountingSamples()) recordRepeats(context, recording, *pipeline, state, masked.has_value() ? &*masked : nullptr, shaders, prepared.trace, [&](const State& repeated) {
+            recordStencilReplay(context, recording, repeated, &repeated, draw, inputs, args != nullptr ? &indirect : nullptr, stencilReplay, shaders, *resources, true);
+        });
+        const DrawStatistics::Scope counted(context, commands, prepared.trace, state.stages.mesh.has_value());
         recordStencilReplay(context, recording, state, masked.has_value() ? &*masked : nullptr, draw, inputs, args != nullptr ? &indirect : nullptr, stencilReplay, shaders, *resources, recorded && recorder->CountingSamples());
         if (recorded) for (const auto& [reference, selectedPipeline] : stencilReplay) recorder->Keep(selectedPipeline);
     }

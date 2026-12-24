@@ -3,6 +3,7 @@
 
 #include "PassInputWriter.hpp"
 #include "PassRecord.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -38,6 +39,9 @@ struct PassRecorderOptions {
     std::set<std::string> content;
     bool everyContent = false;
     std::size_t frames = std::numeric_limits<std::size_t>::max();
+    bool countDraws = false;
+    bool meshQueries = false;
+    std::vector<DrawProbe> probes;
     std::function<void(std::size_t)> flipped;
 };
 
@@ -146,6 +150,9 @@ private:
     void addWork(Lane& lane, const ObservedPacket& packet, const StagePrograms& stages);
     void addStores(Lane& lane, const ObservedPacket& packet, std::span<const Pm4::PacketStore> stores);
     void writePacket(Lane& lane, const ObservedPacket& packet);
+    bool holds(std::uint64_t address, std::uint64_t bytes) const;
+    std::string argumentList(const DrawCounts::Arguments& arguments) const;
+    void writeDraws(const std::string& pass);
     void writeEntry(std::string entry, const std::vector<PageChange>& changes);
     void finishRecord();
 
@@ -190,6 +197,7 @@ private:
     std::unique_ptr<PassInputWriter> inputs;
     std::ofstream pages;
     std::ofstream timings;
+    std::ofstream draws;
     std::unique_ptr<FrameCaptureWriter> content;
     std::unique_ptr<PassRecord> reference;
     std::unique_ptr<RecordedMemory> referenceMemory;

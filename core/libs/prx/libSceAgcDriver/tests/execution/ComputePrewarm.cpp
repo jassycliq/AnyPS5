@@ -191,6 +191,16 @@ Manifest::PipelineRecord PipelineRecordOf(const ComputeProgram& program, const S
     return record;
 }
 
+// The disk cache keys a specialized module with the constants its base declares, so an imported record
+// holds only those of the constants the dispatch recorded.
+bool GivesRecordedPipeline(const ComputeProgram& program, const ShaderRecompiler::SourceHandle& handle, const Manifest::PipelineRecord& imported, const Manifest::PipelineRecord& recorded) {
+    if (imported.Specialized() != recorded.Specialized() || imported.classes != recorded.classes || imported.bindings != recorded.bindings || imported.pushBytes != recorded.pushBytes || imported.identity != recorded.identity || imported.spirvWords != recorded.spirvWords) return false;
+    ShaderRecompiler::RecordedSpecialization specialization{nullptr, imported.bindings, imported.pushBytes, imported.constantLayout};
+    if (imported.Specialized()) specialization.module = std::make_shared<const ShaderRecompiler::ModuleSpecialization>(ShaderRecompiler::ModuleSpecialization{imported.classes, imported.constants});
+    const auto materialized = ShaderRecompiler::MaterializeRecordedSpecialization(program.request, handle, specialization);
+    return materialized.result != nullptr && AgcDriver::Graphics::DescribedPipelineIdentity(*materialized.result) == recorded.identity;
+}
+
 void AdoptionTest() {
     Block compute(BlockBytes);
     const auto device = OpenVulkanTestDevice();
@@ -432,7 +442,7 @@ void ImportTest(const std::filesystem::path& directory) {
     const auto imported = Manifest::Read(manifest);
     const auto pipeline = std::ranges::find_if(imported.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == key; });
     Require(pipeline != imported.pipelines.end(), "the import did not attribute the journaled pipeline to its program");
-    Require(pipeline->Specialized() == recorded->Specialized() && pipeline->classes == recorded->classes && pipeline->constants == recorded->constants && pipeline->bindings == recorded->bindings && pipeline->pushBytes == recorded->pushBytes && pipeline->identity == recorded->identity && pipeline->spirvWords == recorded->spirvWords, "the imported pipeline record differs from the one the dispatch recorded");
+    Require(GivesRecordedPipeline(program, *handle, *pipeline, *recorded), "the imported pipeline record differs from the one the dispatch recorded");
     const auto rebuiltProgram = std::ranges::find_if(imported.programs, [&](const Manifest::ProgramRecord& record) { return record.key == key; });
     Require(rebuiltProgram != imported.programs.end() && (rebuiltProgram->flags & Manifest::ProgramReconstructed) != 0u && !rebuiltProgram->request.empty(), "the import did not rebuild the program's request");
     auto rebuilt = ShaderRecompiler::RequestSerializer{}.Deserialize(rebuiltProgram->request);
@@ -583,7 +593,7 @@ void ImportFormatTest(const std::filesystem::path& directory) {
     const auto imported = Manifest::Read(manifest);
     const auto pipeline = std::ranges::find_if(imported.pipelines, [&](const Manifest::PipelineRecord& record) { return record.key == key; });
     Require(pipeline != imported.pipelines.end(), "the import did not attribute the journaled pipeline to its program");
-    Require(pipeline->Specialized() == recorded->Specialized() && pipeline->classes == recorded->classes && pipeline->constants == recorded->constants && pipeline->bindings == recorded->bindings && pipeline->pushBytes == recorded->pushBytes && pipeline->identity == recorded->identity && pipeline->spirvWords == recorded->spirvWords, "the pipeline record imported from the copied folder differs from the one the dispatch recorded");
+    Require(GivesRecordedPipeline(program, *handle, *pipeline, *recorded), "the pipeline record imported from the copied folder differs from the one the dispatch recorded");
     const auto rebuiltProgram = std::ranges::find_if(imported.programs, [&](const Manifest::ProgramRecord& record) { return record.key == key; });
     Require(rebuiltProgram != imported.programs.end() && (rebuiltProgram->flags & Manifest::ProgramReconstructed) != 0u && !rebuiltProgram->request.empty(), "the import did not rebuild the program's request from its key");
     auto rebuilt = ShaderRecompiler::RequestSerializer{}.Deserialize(rebuiltProgram->request);

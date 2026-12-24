@@ -2006,6 +2006,7 @@ void testPassRecord(const std::filesystem::path& tool) {
     AgcDriverWaitIdle_nid_postfix();
 
     std::memcpy(layout.source, second.data(), second.size());
+    filled[1] = Done;
     auto graphics = commands(later);
     sceAgcDcbDmaData(&graphics, 0, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1, 0);
     writeDone(graphics, layout.label + 4);
@@ -2051,6 +2052,15 @@ void testPassRecord(const std::filesystem::path& tool) {
     check(changedPages(record, record.passes[0]) == Pages{{at(layout.firstTarget), digest(first)}, {at(layout.label), digest(labels)}}, "the first copy's pass does not hold the copied page and the label's page without its clock: " + record.passes[0]);
     check(changedPages(record, record.passes[0], true).at(at(layout.firstTarget)) == digest(untouched), "the first copy's pass does not name the page's content before the copy: " + record.passes[0]);
     checkPageHistories(record);
+    std::uint64_t overwritten = 0;
+    bool refilled = false;
+    for (const auto& line : record.lines) {
+        if (line.find("\"kind\":\"cpu\"") == std::string::npos) continue;
+        const auto pages = passValues(line, "overwritten_gpu_pages").at(0);
+        overwritten += pages;
+        refilled |= pages == 1 && changedPages(record, line).contains(at(filled));
+    }
+    check(refilled && passValues(record.lines.at(1), "overwritten_gpu_pages").at(0) == 0 && passValues(record.end, "overwritten_gpu_pages").at(0) == overwritten, "the record does not count the page that a CPU write changed after the dispatch filled it: " + record.end);
     check(changedPages(record, record.passes[1]) == Pages{{at(filled), digest(std::as_bytes(std::span(values)))}}, "the dispatch's pass does not hold the filled page: " + record.passes[1]);
     check(record.passes[1].find("\"stage\":\"compute\",\"address\":" + std::to_string(at(fill)) + ",") != std::string::npos && record.passes[1].find("\"groups\":[" + std::to_string(FillGroups) + ",1,1]") != std::string::npos, "the dispatch's pass does not name its program and size: " + record.passes[1]);
     const auto depth = changedPages(record, record.passes[2]);
@@ -2089,8 +2099,11 @@ void testPassRecord(const std::filesystem::path& tool) {
     const auto finalDigest = [](const PassRecord& recorded) { return recorded.end.substr(recorded.end.find("\"digest\":")); };
     const auto draws = recordPasses(tool, capture, "record of draws", " --pass-size draw");
     check(draws.passes.size() == Kinds.size() + 1 && passValues(draws.passes[2], "work").at(0) == 1 && finalDigest(draws) == finalDigest(record), "--pass-size draw did not give each draw a pass and the same final memory");
-    const auto whole = recordPasses(tool, capture, "record of the replay", " --pass-size replay");
+    const auto whole = recordPasses(tool, capture, "record of the replay", " --pass-size replay --pass-content all");
     check(whole.passes.size() == 1 && passId(whole.passes[0]) == "replay" && finalDigest(whole) == finalDigest(record), "the replay without stops did not leave the memory that the stepped replay left");
+    const FrameCaptureReader wholeContent(whole.directory / "content");
+    const auto wholeAt = [&](const std::string& when, const std::byte* address) { return recordedBytes(original, wholeContent, passValues(whole.passes[0], "content_" + when).at(0), address, DataBytes); };
+    check(wholeAt("before", behind) == untouched && wholeAt("after", behind) == second && wholeAt("after", layout.firstTarget) == second, "the stored memory does not hold the copies' targets before and after the replay without stops");
 
     const auto fromRecord = " --pass-reference \"" + record.directory.string() + "\"";
     const auto differs = [](const std::string& pass) { return pass.find("\"content_differing\"") != std::string::npos; };
@@ -2112,7 +2125,7 @@ void testPassRecord(const std::filesystem::path& tool) {
     check(!kept.Chunks().empty() && kept.Chunks().front().address >= at(planes.base) && kept.Read(kept.Chunks().front()) == recordedBytes(original, content, passValues(record.passes[2], "content_before").at(0), reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(kept.Chunks().front().address)), static_cast<std::size_t>(kept.Chunks().front().bytes)), "the stepped replay did not keep the memory that the dropped draws left");
 
     const auto directory = " --passes \"" + (capture / "refused").string() + "\"";
-    for (const auto& options : {fromRecord, directory + fromRecord + " --pass-content all", directory + fromRecord + " --pass-size draw", directory + " --pass-reference \"" + stepped.directory.string() + "\"", directory + " --pass-reference \"" + draws.directory.string() + "\"", std::string(" --pass-size draw"), std::string(" --pass-content all"), directory + " --repeat 2", directory + " --no-pace", directory + " --pass-frames 0", directory + " --pass-size whole", directory + " --pass-size replay --pass-frames 1"}) {
+    for (const auto& options : {fromRecord, directory + fromRecord + " --pass-content all", directory + fromRecord + " --pass-size draw", directory + " --pass-reference \"" + stepped.directory.string() + "\"", directory + " --pass-reference \"" + draws.directory.string() + "\"", std::string(" --pass-size draw"), std::string(" --pass-content all"), directory + " --repeat 2", directory + " --no-pace", directory + " --pass-frames 0", directory + " --pass-size whole", directory + " --pass-size replay --pass-frames 1", directory + " --pass-size replay --pass-content 0.0.0"}) {
         const auto code = exitCode("\"" + tool.string() + "\" \"" + capture.string() + "\"" + options + " 2> \"" + (capture / "refused.log").string() + "\"");
         check(code == 2, "agc_frame_replay" + options + " exited with " + std::to_string(code) + ", expected the usage error 2");
     }

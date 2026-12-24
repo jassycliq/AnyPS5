@@ -590,6 +590,8 @@ The directory holds:
 
 Words that receive a GPU clock count as zero, and the `end` line lists them (`clocks`). The `end` line also counts the pages that changed outside every entry (`unattributed_pages`, 0 in a complete record), sums up the `overwritten_gpu_pages` and gives a digest of all recorded memory. Because results are written back after every pass, a fault that needs them to stay on the GPU does not show. To look for one, compare that final digest with the one of `--pass-size replay`, which steps nothing and writes one entry for the whole replay.
 
+Do not judge colors by the first frame of a replay that runs with `APS5_BINDLESS_IMAGES=1` and `APS5_BINDLESS_LAZY=1`. Its tables start empty, so a shader that picks a texture from a table reads the null descriptor until that texture is resolved, and writes what the title did not write, for example a black base color. Record two frames (`--pass-frames 2`) and read the second one (`--frame 1` in the tools below). A dispatch that the title makes only in the first frame keeps its wrong result.
+
 ### Compare two pass records
 
 `agc_pass_compare <reference record> <tested record> [--capture <dir>] [--images <dir>] [--limit <n>]` compares two records of one capture, made with two builds, drivers or GPUs at the same `--pass-size`. It exits with 0 when every pass left the same memory, 1 when one did not and 2 on an error. Build it with `ninja -C build agc_pass_compare`; it needs no GPU.

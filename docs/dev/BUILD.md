@@ -676,6 +676,19 @@ A result is a target, a written image, a written buffer, or the changed pages of
 
 A result that a later pass of the frame wrote over counts as `overwritten`, because the snapshot no longer holds it. When the first result that differs reads only `older`, `cpu` and `alike` memory, the replay and the title's run started from the same bytes. The title's run then used something else than its memory: a copy the driver kept on the GPU, a register or a counter from an earlier frame. A line `unrecorded` names a range that the recorder could not read when the capture started, and the passes that read it: the comparison and the replay do not know what the title's run found there. Moving objects and noise differ between two frames as well, so look at the pictures (the title's frame on the left). The output and the pictures hold the title's memory, so keep them private.
 
+### Follow one place of the picture
+
+`agc_pixel_history <record> --capture <dir> --at <x>,<y> [--at <x>,<y>]... [--frame <n>] [--shape <width>:<height>] [--reads <n>]` answers which pass gave a place of the picture its value, and from what. It reads a record made with `--pass-content all`, needs no GPU, and exits with 0 when a pass changed one of the places, 1 when none did and 2 on an error.
+
+```sh
+agc_frame_replay <capture> --passes stepped --pass-content all --pass-frames 1
+agc_pixel_history stepped --capture <capture> --frame 0 --at 0.31,0.72 --at 0.58,0.70
+```
+
+A place is given as shares of the picture's width and height from the top left, so it falls on the matching texel of every surface that has the picture's shape (`--shape`, 16:9 without it) or is twice or half as wide, whatever its size. For each such surface that a pass changed at a place, a `change` line gives the pass, its programs, the surface and its texel, and the texel's value when the capture started (`start`, the title's own last frame), `before` the pass and `after` it, decoded and as the bytes in memory (`bits`, the highest byte first; an integer channel decodes as 0 or 1). For a pass of at most `--reads` draws or dispatches (4), `reads` lists what it read: a surface of the picture's shape with its value at the same place and the pass that changed that texel last (`changed_by`, null when no pass of the record did before), anything else with the summary that the comparisons above give. A `place` line for each place ends the output.
+
+Put one place in the part that is wrong and one in a part that is right, and compare their lines pass by pass. A target cleared through its DCC or HTILE keys alone does not change in memory, and a surface drawn at less than its full size is read at another place than the picture shows. A pass of the default size holds all draws with the same targets; `--pass-size draw` separates them. The output holds the title's memory, so keep it private.
+
 ## Memory and clocks in a frame capture
 
 `agc_memory_census <capture> [--out <file>]` reads a frame capture without a GPU and writes JSON lines: the captured ranges, every submission, and for every group of CPU writes the 4 KiB pages it stored with their changed bytes and 64-byte lines. The depth and stencil planes recorded behind the frame start are part of the memory the frames start from, not CPU writes. `tools/memory_census.py <file>` summarizes them.

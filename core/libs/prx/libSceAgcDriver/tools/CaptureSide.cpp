@@ -224,6 +224,35 @@ SlotState CaptureSide::State(const SlotSource& source, const Moment& moment) {
     return state;
 }
 
+std::pair<TexelState, std::optional<SurfaceTexel>> CaptureSide::locate(const KnownSurface& known, const Place& place) {
+    const auto at = [](double share, std::uint32_t size) { return std::min(static_cast<std::uint32_t>(share * size), size - 1u); };
+    TexelState state;
+    state.at = {at(place.x, known.texels.width), at(place.y, known.texels.height)};
+    state.channels = known.texels.channels;
+    const auto found = known.texels.find(state.at[0], state.at[1], 0);
+    if (found) state.address = found->address;
+    return {state, found};
+}
+
+std::optional<std::uint64_t> CaptureSide::TexelAddress(const SlotSource& source, const Place& place) {
+    const auto* const known = surfaceOf(source);
+    if (known == nullptr || !known->texels.find) return std::nullopt;
+    const auto found = locate(*known, place).second;
+    return found ? std::optional(found->address) : std::nullopt;
+}
+
+std::optional<TexelState> CaptureSide::Texel(const SlotSource& source, const Moment& moment, const Place& place) {
+    const auto* const known = surfaceOf(source);
+    if (known == nullptr || !known->texels.find) return std::nullopt;
+    auto [state, found] = locate(*known, place);
+    if (!found) return std::nullopt;
+    auto bits = ReaderAt(moment.group)(found->address, known->texels.elementBytes);
+    if (!bits) return std::nullopt;
+    state.values = known->texels.decode(bits->data(), found->texel);
+    state.bits = std::move(*bits);
+    return state;
+}
+
 std::optional<std::vector<std::array<float, 4>>> CaptureSide::Picture(const SlotSource& source, const Moment& moment, std::uint32_t columns, std::uint32_t rows) {
     const auto* const known = surfaceOf(source);
     if (known == nullptr || !known->texels.find) return std::nullopt;

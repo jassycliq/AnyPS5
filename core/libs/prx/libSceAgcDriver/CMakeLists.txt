@@ -1255,6 +1255,27 @@ target_link_libraries(agc_live_compare PRIVATE shader_reference shader_recompile
 set_target_properties(agc_live_compare PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_live_compare)
 
+add_executable(agc_pixel_history EXCLUDE_FROM_ALL
+        tools/PixelHistory.cpp
+        tools/CaptureSide.cpp
+        tools/CaptureSlots.cpp
+        tools/ComparisonReport.cpp
+        tools/PassInputs.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        tools/SurfaceSummary.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_pixel_history PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_pixel_history PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_pixel_history PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pixel_history)
+
 add_executable(agc_pm4_replay EXCLUDE_FROM_ALL
         tools/Pm4Replay.cpp
         tools/Pm4Analysis.cpp

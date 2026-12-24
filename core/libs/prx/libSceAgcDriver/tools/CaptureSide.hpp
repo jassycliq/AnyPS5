@@ -48,6 +48,19 @@ struct SlotState {
     bool Unread() const { return !null && surface == nullptr && words == nullptr; }
 };
 
+struct Place {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+struct TexelState {
+    std::uint64_t address = 0;
+    std::array<std::uint32_t, 2> at{};
+    std::uint32_t channels = 0;
+    std::vector<std::byte> bits;
+    std::array<float, 4> values{};
+};
+
 struct Recording {
     Recording(const std::filesystem::path& record, const std::filesystem::path& captureDirectory);
 
@@ -73,6 +86,8 @@ public:
     SlotState State(const SlotSource& source, const Moment& moment);
     SlotState Shape(const SlotSource& source);
     std::optional<std::vector<std::array<float, 4>>> Picture(const SlotSource& source, const Moment& moment, std::uint32_t columns, std::uint32_t rows);
+    std::optional<TexelState> Texel(const SlotSource& source, const Moment& moment, const Place& place);
+    std::optional<std::uint64_t> TexelAddress(const SlotSource& source, const Place& place);
     MemoryPiece Extent(const SlotSource& source);
     std::optional<std::size_t> Writer(const MemoryPiece& piece, std::size_t entries) const;
     ReadMemory ReaderAt(std::uint64_t group);
@@ -87,6 +102,7 @@ private:
     };
 
     KnownSurface* surfaceOf(const SlotSource& source);
+    static std::pair<TexelState, std::optional<SurfaceTexel>> locate(const KnownSurface& known, const Place& place);
     SlotState stateOf(const MemoryPiece& piece, const Moment& moment);
     SlotState stateOf(const PageList& pages, const Moment& moment);
 

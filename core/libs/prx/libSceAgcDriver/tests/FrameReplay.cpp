@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -1575,7 +1576,14 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, bool sixteen
     AgcDriver::GuestMemory::FlushGpuWrites(at(target), Bytes);
     const auto covered = std::count(target, target + CopyTexels, sixteenBits ? 1.0f : DrawnDepth);
     const std::vector<std::byte> live(reinterpret_cast<const std::byte*>(target), reinterpret_cast<const std::byte*>(target) + Bytes);
-    check(covered != 0 && covered != CopyTexels, "the depth triangle covered " + std::to_string(covered) + " texels, expected an edge through the target");
+    if (covered == 0 || covered == CopyTexels) {
+        std::size_t held = 0;
+        AgcDriver::Graphics::ReadHostDepthPlanes([&](std::uint64_t address, std::span<const std::byte> bytes) {
+            const std::vector<std::byte> plane(bytes.begin(), bytes.end());
+            if (address == at(planes.base)) held += sixteenBits ? countTexels(plane, static_cast<std::uint16_t>(std::lrint(DrawnDepth * 65535.0f))) : countTexels(plane, DrawnDepth);
+        });
+        throw std::runtime_error("the depth copy read " + std::to_string(covered) + " drawn and " + std::to_string(std::count(target, target + CopyTexels, ClearedDepth)) + " cleared texels and left " + std::to_string(std::count(target, target + CopyTexels, Untouched)) + " unwritten, expected an edge through the target; the host's depth image holds " + std::to_string(held) + " drawn texels that memory does not");
+    }
     AgcDriverShutdown_nid_postfix();
 
     const auto verify = [&](const std::vector<std::byte>& depth, const std::vector<std::byte>& stencil, const std::string& where) {

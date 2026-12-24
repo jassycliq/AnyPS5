@@ -3,10 +3,10 @@
 
 #include "CapturedMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -32,6 +32,7 @@ struct RecordedPass {
     std::uint64_t skipped = 0;
     std::vector<std::string> programs;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> targets;
+    std::optional<std::array<std::uint32_t, 3>> groups;
     std::optional<std::uint64_t> contentBefore;
     std::optional<std::uint64_t> contentAfter;
     std::optional<std::uint64_t> contentDiffering;
@@ -84,15 +85,13 @@ public:
 
 private:
     static constexpr std::uint64_t RegionBytes = 16u * 1024u * 1024u;
-    static constexpr std::size_t CachedChunks = 16;
 
-    const std::vector<std::byte>& load(std::size_t index);
+    void fill(std::uint64_t group, std::uint64_t address, std::span<std::byte> destination);
 
     CapturedMemory captured;
     FrameCaptureReader content;
-    std::unordered_map<std::uint64_t, std::vector<std::size_t>> regions;
-    std::map<std::size_t, std::pair<std::uint64_t, std::vector<std::byte>>> cached;
-    std::uint64_t uses = 0;
+    ChunkCache cache;
+    std::unordered_map<std::uint64_t, std::vector<const FrameMemoryChunk*>> regions;
 };
 
 }

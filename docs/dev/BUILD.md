@@ -615,6 +615,38 @@ With `--capture` and records that hold the content of the pass, each line also s
 
 `--images` writes each differing target to `<pass>-<target>-<address>.bmp`: the reference, the tested record and their difference side by side, with the brightness of a differing texel growing with the logarithm of its steps. Targets wider than 1280 texels are reduced; the difference then shows the largest of each block. Records with content and these images hold the title's memory, so keep them private.
 
+### Compare a frame of two captures
+
+`agc_frame_compare <record a> <record b> --capture-a <dir> --capture-b <dir> [--frame-a <n>] [--frame-b <n>] [--images <dir>] [--limit <n>] [--all]` compares one frame of two captures from different runs of a title, for example a view that came out right and the same view with a part of it black. Two runs differ in addresses, timing and moving objects, so their bytes cannot be compared. The tool matches the passes of the two frames by the programs they run and looks for results that differ in kind. It exits with 0 when no matched pass differs, 1 when one does and 2 on an error, and needs no GPU. Make a record of each capture first:
+
+```sh
+agc_frame_replay <capture a> --passes a --pass-content all --pass-frames 1
+agc_frame_replay <capture b> --passes b --pass-content all --pass-frames 1
+agc_frame_compare a b --capture-a <capture a> --capture-b <capture b> --images images
+```
+
+The first JSON line is the `alignment`: for each pair of submissions the `passes` of a, of b and the matched ones, and their `likeness`, the share of passes and programs that both have. When few passes match, the frames show different things; try another frame. Then follows a line for each differing pass in the order of a. Its `role` says where the difference came from:
+
+- `introduces`: its results differ, and what it reads does not. Look at these passes first.
+- `outside`: something it reads differs already and no pass of the frame wrote it. It is older than the frame, or the CPU wrote it.
+- `other_pass`: something it reads differs and comes from a pass that has no match in the other frame.
+- `inherits`: it reads what an earlier differing pass wrote. These passes are only counted, unless `--all` lists them.
+
+`results` holds the targets, written images and written buffers that differ, and `other memory` for changed pages that belong to none of them. `reads` holds the differing images, buffers, vertices, indices and indirect arguments with the entry that last wrote each (`written_by`, null when it is older than the frame), and a target's content before the pass; it lists the first 32 of `read_count`. Each has its `findings`: what it `is`, in which frame, and the `share` of it.
+
+| Finding | Images and targets | Buffers and other memory |
+| --- | --- | --- |
+| `empty` | only zeros, and at least 1% other texels in the other frame | only zeros, and other words in the other frame |
+| `dark` | at least 5% of its cells are eight times darker than the other frame's cell and the cells around it | |
+| `flat` | the share of 64 KiB blocks that repeat one texel is at least 5 points higher | |
+| `zeros` | | the share of zero words is at least 50 points higher |
+| `not_numbers` | at least 0.1% of its texels hold a NaN or an infinity, and none in the other frame | at least 1% of its words read as a NaN, and none in the other frame |
+| `null`, `format`, `size` | no descriptor, another format, or an eighth of the texels | no descriptor, or an eighth of the bytes |
+
+An image is read at 128 x 72 texels of its largest readable level, for up to eight slices, and summed in 32 x 18 cells; an integer texel counts as 0 or 1. A buffer over 1 MiB is read in 256 pages. The images that a program picks from a table can stand in another order in the other frame, so they are only checked for `empty`, `null` and `not_numbers`.
+
+After the passes come the runs of passes that only one frame has (`unmatched`) and a `summary`, whose `first` names the first pass that does not inherit its difference. `unread` counts results that were not compared: multisampled or 3D targets, unknown formats, and memory that a capture does not hold. The findings are thresholds, not proof. Look at the pictures that `--images` writes, a beside b with one exposure, before you follow one. Texels are read as they are stored, also where the surface's DCC keys mark a block as cleared, and what a program reads through 64-bit addresses is not known. The output and the pictures hold the title's memory, so keep them private.
+
 ## Pipeline statistics
 
 Set `APS5_PIPELINE_STATS=1` to capture and print driver statistics for each newly created graphics or compute pipeline. This requires `VK_KHR_pipeline_executable_properties` and `pipelineExecutableInfo`; an unsupported device fails with an error. Statistic names and units are driver-specific. Capturing statistics can increase pipeline compilation cost. The setting is disabled by default.

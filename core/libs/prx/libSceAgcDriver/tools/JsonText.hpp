@@ -39,6 +39,7 @@ public:
     std::uint64_t Number() const { return held<std::uint64_t>("a whole number"); }
     const std::string& Text() const { return held<std::string>("a string"); }
     const std::vector<JsonValue>& Items() const { return held<std::vector<JsonValue>>("an array"); }
+    const std::vector<std::pair<std::string, JsonValue>>& Members() const { return held<Object>("an object"); }
 
 private:
     using Object = std::vector<std::pair<std::string, JsonValue>>;

@@ -1470,6 +1470,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     noteDrawWriters(stages, submission.queue);
                     phaseTiming.Phase(DrawRowVectors);
                     if (localDevice->Draw(graphics, grouped, stages, snapshots, nullptr, tracePtr) == Graphics::DrawResult::Handled) {
+                        observeWork(submission.queue, stages, snapshots, &grouped);
                         if (traceIndirect) std::fprintf(stderr, "[uniform-indirect] grouped %zu drawable records\n", static_cast<std::size_t>(live));
                         phaseTiming.Phase(DrawRowGraphics);
                         timing.Mark("draw_and_resource_release");
@@ -1635,6 +1636,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 }
             }
             recordedOne = true;
+            observeWork(submission.queue, stages, snapshots, &direct);
             noteDrawWriters(stages, submission.queue);
             phaseTiming.Phase(DrawRowVectors);
             localDevice->Draw(graphics, direct, stages, snapshots, nullptr, tracePtr, 0, nullptr, borderColorTable);
@@ -1709,6 +1711,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const RecaptureScope recapture;
         return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
     }
+    observeWork(submission.queue, stages, snapshots, &drawParameters);
     noteDrawWriters(stages, submission.queue);
     phaseTiming.Phase(DrawRowVectors);
     if (recipe != nullptr) {

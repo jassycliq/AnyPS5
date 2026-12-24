@@ -213,6 +213,7 @@ PassRecorder::PassRecorder(PassRecorderOptions requested, MemoryRuns captured, c
     std::filesystem::create_directories(options.directory);
     passes = create(options.directory / "passes.jsonl");
     packets = create(options.directory / "packets.jsonl");
+    inputs = std::make_unique<PassInputWriter>(options.directory / "inputs.jsonl");
     pages = create(options.directory / "pages.bin", std::ios::out | std::ios::binary);
     timings = create(options.directory / "timings.jsonl");
     if (options.everyContent || !options.content.empty() || reference != nullptr) content = std::make_unique<FrameCaptureWriter>(options.directory / "content");
@@ -321,6 +322,12 @@ void PassRecorder::BeforePacket(const ObservedPacket& packet) {
     if (lane.open) lane.open->last = packet.offset;
 }
 
+void PassRecorder::WorkInputs(std::uint32_t queue, const ObservedWork& work) {
+    if (options.size == PassSize::Replay || stopped.load(std::memory_order_acquire)) return;
+    const auto& lane = laneOf(queue);
+    if (lane.open) inputs->Write(lane.open->id, lane.open->last, programHashes(lane.open->bound), work);
+}
+
 void PassRecorder::AfterWork(std::uint32_t queue, WorkOutcome outcome) {
     if (stopped.load(std::memory_order_acquire)) return;
     if (options.size == PassSize::Replay) {
@@ -355,6 +362,7 @@ void PassRecorder::addWork(Lane& lane, const ObservedPacket& packet, const Stage
     auto& pass = *lane.open;
     ++pass.work;
     for (const auto& stage : stages) ++pass.programs[stage];
+    pass.bound = stages;
     writePacket(lane, packet);
 }
 
@@ -441,6 +449,16 @@ std::string PassRecorder::programList(const Pass& pass) {
         text += "}";
     }
     return text + "]";
+}
+
+ProgramHashes PassRecorder::programHashes(const StagePrograms& stages) {
+    ProgramHashes hashes;
+    std::lock_guard lock(programsMutex);
+    for (const auto& [stage, address] : stages) {
+        const auto found = programs.find(address);
+        hashes.emplace_back(stage, found == programs.end() ? std::nullopt : std::optional(found->second.hash));
+    }
+    return hashes;
 }
 
 void PassRecorder::flush() const {
@@ -696,6 +714,7 @@ void PassRecorder::finishRecord() {
            << ",\"clocks\":" << pairList(masks) << ",\"digest\":\"" << hexadecimal(GuestMemory::PageDigest(reinterpret_cast<const std::byte*>(digests.data()), digests.size() * sizeof(std::uint64_t))) << "\"}\n";
     requireWritten(passes, "passes.jsonl");
     requireWritten(packets, "packets.jsonl");
+    inputs->Finish();
     requireWritten(pages, "pages.bin");
     requireWritten(timings, "timings.jsonl");
     if (content != nullptr) content->Finish("{\"pass_content\":1}\n");

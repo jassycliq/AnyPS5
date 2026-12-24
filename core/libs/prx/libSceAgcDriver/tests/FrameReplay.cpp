@@ -2073,6 +2073,7 @@ void appendFill(std::vector<std::uint32_t>& commands, const std::uint32_t* progr
 struct PassRecord {
     std::filesystem::path directory;
     std::vector<std::string> lines;
+    std::vector<std::string> inputs;
     std::vector<std::string> passes;
     std::vector<std::uint64_t> pages;
     std::string end;
@@ -2098,6 +2099,8 @@ PassRecord recordPasses(const std::filesystem::path& tool, const std::filesystem
     check(code == 0, "agc_frame_replay --passes" + options + " exited with " + std::to_string(code) + ": " + std::string(reinterpret_cast<const char*>(errors.data()), errors.size()));
     std::ifstream file(record.directory / "passes.jsonl");
     for (std::string line; std::getline(file, line);) record.lines.push_back(line);
+    std::ifstream inputs(record.directory / "inputs.jsonl");
+    for (std::string line; std::getline(inputs, line);) record.inputs.push_back(line);
     check(record.lines.size() >= 2 && record.lines.front().starts_with("{\"kind\":\"start\"") && record.lines.back().starts_with("{\"kind\":\"end\""), "the record " + name + " has no start or end line");
     record.end = record.lines.back();
     for (const auto& line : record.lines) {
@@ -2258,6 +2261,24 @@ void testPassRecord(const std::filesystem::path& tool) {
     check(passValues(record.passes[2], "work").at(0) == 2 && !depth.empty() && depth.begin()->first >= at(planes.base) && depth.rbegin()->first < at(planes.base) + BlockBytes, "the two depth draws did not share a pass that changes the depth plane: " + record.passes[2]);
     check(changedPages(record, record.passes[3]) == depthPages, "the depth copy's pass does not hold the pages that the driver wrote while capturing: " + record.passes[3]);
 
+    const auto worksOf = [&](std::size_t pass) {
+        std::vector<std::string> works;
+        std::ranges::copy_if(record.inputs, std::back_inserter(works), [&](const std::string& line) { return line.starts_with("{\"pass\":\"" + passId(record.passes[pass]) + "\","); });
+        return works;
+    };
+    const auto bindings = [&](const std::string& work, const std::string& stage) {
+        constexpr std::string_view Set = "{\"set\":";
+        const auto found = std::ranges::find_if(record.inputs, [&](const std::string& line) { return line.starts_with(Set) && line.find("\"stage\":\"" + stage + "\"") != std::string::npos && work.find(line.substr(Set.size(), 18)) != std::string::npos; });
+        check(found != record.inputs.end(), "the record holds no resources for the " + stage + " stage of " + work);
+        return *found;
+    };
+    const auto low = [](std::uint64_t value) { return std::to_string(static_cast<std::uint32_t>(value)); };
+    check(worksOf(1).size() == 1 && worksOf(2).size() == 2 && worksOf(3).size() == 1 && worksOf(0).empty(), "the inputs do not list one dispatch, two depth draws and one depth copy");
+    check(bindings(worksOf(1)[0], "compute").find("\"buffers\":[[" + low(at(filled)) + "," + std::to_string((at(filled) >> 32u) | (4u << 16u)) + "," + std::to_string(FillWords) + "," + std::to_string(0x10014204u) + ",2,0,0]]") != std::string::npos, "the dispatch does not name the buffer it only writes: " + bindings(worksOf(1)[0], "compute"));
+    check(worksOf(2)[0].find("\"draw\":[3,1,0,0]") != std::string::npos && worksOf(2)[0].find("\"index\"") == std::string::npos, "a depth draw does not name its three vertices: " + worksOf(2)[0]);
+    const auto sampled = bindings(worksOf(3)[0], "pixel");
+    check(sampled.find("\"images\":[[" + low(at(planes.base) >> 8u) + ",") != std::string::npos && sampled.find(",1]]") != std::string::npos, "the depth copy does not name the depth it samples: " + sampled);
+
     const FrameCaptureReader original(capture);
     const FrameCaptureReader content(record.directory / "content");
     const auto contentAt = [&](std::size_t pass, const std::string& when, const std::byte* address) { return recordedBytes(original, content, passValues(record.passes[pass], "content_" + when).at(0), address, DataBytes); };
@@ -2266,7 +2287,7 @@ void testPassRecord(const std::filesystem::path& tool) {
     check(contentAt(7, "before", behind) == untouched && contentAt(7, "after", behind) == second, "the stored memory does not hold the last copy's target before and after it");
 
     const auto again = recordPasses(tool, capture, "record again", " --pass-content all");
-    check(again.lines == record.lines && again.pages == record.pages, "two records of one capture differ");
+    check(again.lines == record.lines && again.pages == record.pages && again.inputs == record.inputs, "two records of one capture differ");
     const auto oneFrame = recordPasses(tool, capture, "record of one frame", " --pass-frames 1 --pass-content all");
     check(oneFrame.passes == std::vector<std::string>(record.passes.begin(), record.passes.begin() + 5), "--pass-frames 1 did not stop after the first flip");
     const auto finalDigest = [](const PassRecord& recorded) { return recorded.end.substr(recorded.end.find("\"digest\":")); };

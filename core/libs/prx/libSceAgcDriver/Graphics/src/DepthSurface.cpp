@@ -2178,6 +2178,49 @@ public:
         return changed;
     }
 
+    struct ReloadedRange {
+        std::uint64_t address;
+        std::size_t bytes;
+        std::uint64_t generation;
+    };
+
+    void NoteReload(const char* plane, const char* cause, std::size_t reloaded, const std::vector<ReloadedRange>& drawn) const {
+        static std::atomic<std::uint64_t> reloads{0};
+        static std::atomic<std::uint64_t> losses{0};
+        const auto reload = reloads.fetch_add(1, std::memory_order_relaxed) + 1u;
+        const std::uint64_t lost = drawn.empty() ? 0u : 1u;
+        const auto loss = losses.fetch_add(lost, std::memory_order_relaxed) + lost;
+        if (!std::has_single_bit(drawn.empty() ? reload : loss)) return;
+        std::size_t zero = 0;
+        std::size_t rewatched = 0;
+        std::size_t stored = 0;
+        std::vector<std::byte> memory;
+        for (const auto& range : drawn) {
+            memory.resize(range.bytes);
+            GuestMemory::ReadCommittedUnsynced(range.address, memory);
+            if (std::all_of(memory.begin(), memory.end(), [](std::byte value) { return value == std::byte{0}; })) ++zero;
+            if (GuestMemory::OnlyRewatchedSince(range.address, range.bytes, range.generation)) ++rewatched;
+            if (GuestMemory::DriverStoredOver(range.address, range.bytes, range.generation)) ++stored;
+        }
+        std::fprintf(stderr, "[depth-reload] #%llu, %llu over drawn texels: %s 0x%llx (%ux%u, vk format %d) is taken from guest memory at a %s, %zu parts written, %zu of them drawn since they were last stored; of those %zu hold only zeros, %zu were only watched again, %zu were stored by the driver\n", static_cast<unsigned long long>(reload), static_cast<unsigned long long>(loss), plane, static_cast<unsigned long long>(target.address), target.extent.width, target.extent.height, static_cast<int>(hostFormat), cause, reloaded, drawn.size(), zero, rewatched, stored);
+    }
+
+    void NoteDepthReload(const std::vector<bool>& units, const char* cause) const {
+        std::vector<ReloadedRange> drawn;
+        for (std::size_t unit = 0; unit < units.size() && unit < staleUnits.size(); ++unit) {
+            if (!units[unit] || !staleUnits[unit]) continue;
+            const auto offset = unit * unitBytes;
+            drawn.push_back({target.address + offset, static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, planeBytes - offset)), unitGeneration[unit]});
+        }
+        NoteReload("depth", cause, static_cast<std::size_t>(std::count(units.begin(), units.end(), true)), drawn);
+    }
+
+    void NoteStencilReload(const char* cause) const {
+        std::vector<ReloadedRange> drawn;
+        if (stencilStale) drawn.push_back({target.stencilAddress, static_cast<std::size_t>(StencilMirrorBytes()), stencilGeneration});
+        NoteReload("stencil of", cause, 1, drawn);
+    }
+
     void SyncFromMemory(const GuestTextureResource& resource, bool storing = false, bool whole = false) {
         StorePendingImages(resource);
         std::uint64_t generation = 0;
@@ -2194,6 +2237,7 @@ public:
             return;
         }
         StorageTexture::NoteRefreshWork();
+        if (!whole) NoteDepthReload(changed, storing ? "store" : "use");
         if (clearing) {
             ClearStale();
             ForgetClear(VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -2251,6 +2295,7 @@ public:
             stencilGeneration != 0u && GuestMemory::WrittenSince(resource.baseAddress, bytes, stencilGeneration) :
             stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(resource.baseAddress, stencilBaseline));
         const auto previousGeneration = stencilGeneration;
+        if (changed && !whole && (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) == 0) NoteStencilReload("use");
         stencilGeneration = generation;
         if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return;
         auto previousBaseline = std::move(stencilBaseline);
@@ -5514,9 +5559,9 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                 const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
                 if (stencilBegin < end && address < stencilEnd) {
                     const auto stencilBytes = static_cast<std::size_t>(stencilEnd - stencilBegin);
-                    if (GuestMemory::CommittedRanges(stencilBegin, stencilBytes).empty() ||
-                        unmappedSince(stencilBegin, stencilEnd, surface->stencilMark) ||
-                        stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes)) {
+                    const bool unmapped = GuestMemory::CommittedRanges(stencilBegin, stencilBytes).empty() || unmappedSince(stencilBegin, stencilEnd, surface->stencilMark);
+                    if (unmapped || stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes)) {
+                        if (!unmapped) surface->NoteStencilReload("store");
                         surface->stencilStale = false;
                     } else {
                         auto mirror = surface->StoreStencilPlane(stencilResource(surface->target));

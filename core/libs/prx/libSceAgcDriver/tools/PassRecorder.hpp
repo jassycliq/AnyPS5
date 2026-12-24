@@ -96,6 +96,13 @@ private:
         std::uint64_t after;
     };
 
+    struct DepthPlane {
+        std::uint64_t begin;
+        std::vector<std::byte> bytes;
+
+        std::uint64_t End() const { return begin + bytes.size(); }
+    };
+
     struct Program {
         std::uint32_t bytes;
         std::uint32_t type;
@@ -145,6 +152,8 @@ private:
     void flush() const;
     std::vector<PageChange> scan(Timing& timing, bool whole);
     std::vector<PageChange> compare(std::vector<MemoryRuns>& perRange, Timing& timing);
+    void addDrawnDepth(std::vector<PageChange>& changes);
+    const std::byte* contentOf(std::uint64_t address, std::size_t index) const;
     std::uint64_t digestOf(std::uint64_t begin, std::uint64_t end) const;
     std::pair<std::uint64_t, std::uint64_t> pageSpan(const Range& range, std::uint64_t page) const;
     const Range* rangeOf(std::uint64_t address, std::uint64_t bytes) const;
@@ -161,6 +170,9 @@ private:
     PassRecorderOptions options;
     std::vector<Range> ranges;
     std::vector<std::uint64_t> digests;
+    std::vector<std::uint64_t> memoryDigests;
+    std::vector<DepthPlane> depthPlanes;
+    std::uint64_t depthRead = 0;
     std::vector<std::uint64_t> stored;
     std::vector<std::uint8_t> gpuWritten;
     std::uint64_t since = 0;

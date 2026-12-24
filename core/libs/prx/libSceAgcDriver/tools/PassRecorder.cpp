@@ -202,6 +202,7 @@ PassRecorder::PassRecorder(PassRecorderOptions requested, MemoryRuns captured, c
         firstPage += GuestMemory::DigestPages(first, static_cast<std::size_t>(last - first));
     }
     digests.resize(firstPage);
+    memoryDigests.resize(firstPage);
     gpuWritten.resize(firstPage);
     if (!options.reference.empty()) {
         reference = std::make_unique<PassRecord>(options.reference);
@@ -533,7 +534,9 @@ std::vector<PassRecorder::PageChange> PassRecorder::compare(std::vector<MemoryRu
         for (auto page = piece.first; page < piece.last; ++page) {
             const auto [first, last] = pageSpan(*piece.range, page);
             const auto digest = digestOf(first, last);
-            auto& known = digests[piece.range->firstPage + static_cast<std::size_t>(page)];
+            const auto at = piece.range->firstPage + static_cast<std::size_t>(page);
+            if (std::exchange(memoryDigests[at], digest) == digest) continue;
+            auto& known = digests[at];
             if (known == digest) continue;
             found[index].push_back({first, known, digest});
             known = digest;
@@ -545,6 +548,45 @@ std::vector<PassRecorder::PageChange> PassRecorder::compare(std::vector<MemoryRu
     return changes;
 }
 
+void PassRecorder::addDrawnDepth(std::vector<PageChange>& changes) {
+    std::vector<DepthPlane> drawn;
+    const std::function<void(std::uint64_t, std::span<const std::byte>)> visit = [&](std::uint64_t address, std::span<const std::byte> bytes) { drawn.push_back({address, {bytes.begin(), bytes.end()}}); };
+    std::exception_ptr failure;
+    AgcDriverReadDrawnDepth16_nid_no_patch(&depthRead, &visit, &failure);
+    rethrow(failure);
+    if (drawn.empty()) return;
+    for (auto& plane : drawn) {
+        for (const auto& range : ranges) {
+            const auto begin = std::max(plane.begin, range.begin);
+            const auto end = std::min(plane.End(), range.end);
+            for (auto page = begin; page < end; page = (page & ~(PageBytes - 1)) + PageBytes) {
+                const auto last = std::min((page & ~(PageBytes - 1)) + PageBytes, end);
+                const auto digest = GuestMemory::PageDigest(plane.bytes.data() + (page - plane.begin), static_cast<std::size_t>(last - page));
+                const auto before = std::exchange(digests[digestIndex(page)], digest);
+                if (before != digest) changes.push_back({page, before, digest});
+            }
+        }
+        std::erase_if(depthPlanes, [&](const DepthPlane& older) { return plane.begin <= older.begin && older.End() <= plane.End(); });
+        depthPlanes.push_back(std::move(plane));
+    }
+    std::ranges::stable_sort(changes, {}, &PageChange::address);
+    std::vector<PageChange> joined;
+    for (const auto& change : changes) {
+        if (!joined.empty() && joined.back().address == change.address) joined.back().after = change.after;
+        else joined.push_back(change);
+    }
+    std::erase_if(joined, [](const PageChange& change) { return change.before == change.after; });
+    changes = std::move(joined);
+}
+
+const std::byte* PassRecorder::contentOf(std::uint64_t address, std::size_t index) const {
+    if (digests[index] != memoryDigests[index]) {
+        const auto plane = std::find_if(depthPlanes.rbegin(), depthPlanes.rend(), [&](const DepthPlane& held) { return held.begin <= address && address < held.End(); });
+        if (plane != depthPlanes.rend()) return plane->bytes.data() + (address - plane->begin);
+    }
+    return reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address));
+}
+
 std::string PassRecorder::gpuOnly() {
     if (ranges.empty()) return {};
     MemoryRuns owned;
@@ -553,11 +595,17 @@ std::string PassRecorder::gpuOnly() {
     rethrow(failure);
     if (owned == ownedByGpu) return {};
     ownedByGpu = std::move(owned);
-    return ",\"gpu_only\":" + pairList(ownedByGpu);
+    auto unread = ownedByGpu;
+    std::erase_if(unread, [&](const auto& run) { return std::ranges::any_of(depthPlanes, [&](const DepthPlane& plane) { return plane.begin <= run.first && run.second <= plane.End(); }); });
+    return ",\"gpu_only\":" + pairList(unread);
 }
 
 std::uint64_t PassRecorder::storeContent() {
-    MemoryRuns runs;
+    struct Piece {
+        std::uint64_t begin;
+        std::span<const std::byte> bytes;
+    };
+    std::vector<Piece> pieces;
     for (const auto& range : ranges) {
         const auto count = GuestMemory::DigestPages(range.begin, static_cast<std::size_t>(range.end - range.begin));
         for (std::size_t page = 0; page < count; ++page) {
@@ -565,13 +613,14 @@ std::uint64_t PassRecorder::storeContent() {
             if (stored[index] == digests[index]) continue;
             stored[index] = digests[index];
             const auto [first, last] = pageSpan(range, page);
-            if (!runs.empty() && runs.back().second == first) runs.back().second = last;
-            else runs.emplace_back(first, last);
+            const std::span bytes(contentOf(first, index), static_cast<std::size_t>(last - first));
+            if (!pieces.empty() && pieces.back().begin + pieces.back().bytes.size() == first && pieces.back().bytes.data() + pieces.back().bytes.size() == bytes.data()) pieces.back().bytes = {pieces.back().bytes.data(), pieces.back().bytes.size() + bytes.size()};
+            else pieces.push_back({first, bytes});
         }
     }
-    if (runs.empty()) return contentGroup;
+    if (pieces.empty()) return contentGroup;
     ++contentGroup;
-    for (const auto& [first, last] : runs) content->WriteDelta(contentGroup, 0, first, std::span(reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(first)), static_cast<std::size_t>(last - first)));
+    for (const auto& piece : pieces) content->WriteDelta(contentGroup, 0, piece.begin, piece.bytes);
     return contentGroup;
 }
 
@@ -619,7 +668,7 @@ std::string PassRecorder::followReference(const std::string& id, const std::vect
         content->WriteDelta(contentGroup, 0, first, memory);
         const auto wanted = referenceMemory->Read(*expected->contentAfter, first, memory.size());
         std::memcpy(memory.data(), wanted.data(), wanted.size());
-        for (auto page = first; page < last; page = pageEnd(page)) digests[digestIndex(page)] = digestOf(page, pageEnd(page));
+        for (auto page = first; page < last; page = pageEnd(page)) digests[digestIndex(page)] = memoryDigests[digestIndex(page)] = digestOf(page, pageEnd(page));
     }
     return text + ",\"content_differing\":" + std::to_string(contentGroup);
 }
@@ -648,7 +697,8 @@ void PassRecorder::end(std::uint32_t queue, Lane& lane) {
     flush();
     timing.idle = milliseconds(idle - start);
     timing.flush = milliseconds(Clock::now() - idle);
-    const auto changes = scan(timing, false);
+    auto changes = scan(timing, false);
+    addDrawnDepth(changes);
     for (const auto& change : changes) gpuWritten[digestIndex(change.address)] = 1;
     std::string entry = "{\"pass\":\"" + pass.id + "\",\"kind\":\"";
     entry += pass.kind;
@@ -707,6 +757,7 @@ void PassRecorder::finishRecord() {
     flush();
     Timing timing;
     auto unattributed = scan(timing, true);
+    addDrawnDepth(unattributed);
     if (options.size == PassSize::Replay) {
         std::string entry = "{\"pass\":\"replay\",\"kind\":\"replay\",\"frame\":0,\"skipped\":" + std::to_string(totals.skipped);
         if (options.everyContent) entry += ",\"content_before\":0,\"content_after\":" + std::to_string(storeContent());

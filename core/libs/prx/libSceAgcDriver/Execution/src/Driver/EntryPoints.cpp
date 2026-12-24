@@ -386,6 +386,14 @@ extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, st
     });
 }
 
+extern "C" void AgcDriverFinishReadsOver_nid_no_patch(const std::pair<std::uint64_t, std::uint64_t>* ranges, std::size_t count, bool* waited, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { *waited = AgcDriver::DriverDetail::Driver::Get().FinishReadsOver(std::span(ranges, count)); });
+}
+
+extern "C" void AgcDriverObserveAcceptance_nid_no_patch(void (*accepted)(void* context), void* context) {
+    AgcDriver::DriverDetail::SubmitCall::Observe(accepted, context);
+}
+
 extern "C" void AgcDriverLoadDepthPlanes_nid_no_patch(const std::pair<std::uint64_t, std::uint64_t>* planes, std::size_t count, std::exception_ptr* failure) {
     captureFailure(failure, [&] { AgcDriver::Graphics::LoadDepthPlanes(std::span(planes, count)); });
 }

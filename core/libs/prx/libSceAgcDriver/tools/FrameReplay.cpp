@@ -951,7 +951,13 @@ struct Replay {
     std::uint64_t depthPlaneGroup = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> depthPlanes;
     std::atomic<std::int64_t> paceWaitedNs{0};
-    std::atomic<std::size_t> registrationsUnderWay{0};
+    std::atomic<std::int64_t> readWaitedNs{0};
+    std::atomic<std::uint64_t> readWaits{0};
+    std::atomic<std::uint64_t> unsettledDeltas{0};
+    std::mutex entryMutex;
+    std::atomic<std::size_t> entering{0};
+    std::map<std::uint64_t, std::function<bool()>> heldBack;
+    std::atomic<bool> turnsOver{false};
     std::atomic<std::size_t> submissionsUnderWay{0};
     std::atomic<std::uint64_t> entryWaits{0};
     std::atomic<std::uint64_t> settledEntryWaits{0};
@@ -978,6 +984,51 @@ struct Replay {
         }
     };
 
+    class Entry {
+    public:
+        Entry(Replay& replay, std::uint64_t thread) : replay(replay), thread(thread) {}
+        Entry(const Entry&) = delete;
+        Entry& operator=(const Entry&) = delete;
+        ~Entry() {
+            Leave();
+            if (!held) return;
+            const std::lock_guard lock(replay.entryMutex);
+            replay.heldBack.erase(thread);
+        }
+
+        void Enter() {
+            const std::lock_guard lock(replay.entryMutex);
+            if (std::exchange(held, false)) replay.heldBack.erase(thread);
+            if (!std::exchange(counted, true)) replay.entering.fetch_add(1);
+        }
+
+        void HoldBack(std::function<bool()> blocked) {
+            const std::lock_guard lock(replay.entryMutex);
+            replay.heldBack.insert_or_assign(thread, std::move(blocked));
+            held = true;
+            Leave();
+        }
+
+        void Leave() {
+            if (std::exchange(counted, false)) replay.entering.fetch_sub(1);
+        }
+
+        template <typename TFunction>
+        void UntilAccepted(TFunction&& submit) {
+            const struct Observer {
+                explicit Observer(Entry& entry) { AgcDriverObserveAcceptance_nid_no_patch([](void* accepted) { static_cast<Entry*>(accepted)->Leave(); }, &entry); }
+                ~Observer() { AgcDriverObserveAcceptance_nid_no_patch(nullptr, nullptr); }
+            } observer(*this);
+            submit();
+        }
+
+    private:
+        Replay& replay;
+        std::uint64_t thread;
+        bool counted = false;
+        bool held = false;
+    };
+
     struct UnderWay {
         std::atomic<std::size_t>& calls;
         explicit UnderWay(std::atomic<std::size_t>& calls) : calls(calls) { calls.fetch_add(1, std::memory_order_acq_rel); }
@@ -997,22 +1048,24 @@ struct Replay {
                      static_cast<unsigned long long>(paceTimeouts.load()), static_cast<unsigned long long>(completed), static_cast<unsigned long long>(accepted), describeBlocked().c_str());
     }
 
+    static std::string describe(const AgcDriver::AwaitedWait& wait) {
+        char entry[128];
+        if (rewindWait(wait)) {
+            std::snprintf(entry, sizeof(entry), "0x%llx (REWIND, control 0x%llx)", static_cast<unsigned long long>(wait.address),
+                          static_cast<unsigned long long>(load(wait.address, 4)));
+        } else {
+            std::snprintf(entry, sizeof(entry), "0x%llx (function %u, reference 0x%llx, mask 0x%llx, now 0x%llx)", static_cast<unsigned long long>(wait.address), static_cast<unsigned>(wait.function),
+                          static_cast<unsigned long long>(wait.reference), static_cast<unsigned long long>(wait.mask), static_cast<unsigned long long>(load(wait.address, wait.bytes == 8 ? 8 : 4)));
+        }
+        return entry;
+    }
+
     static std::string describeBlocked() {
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
         std::string text;
-        for (std::size_t slot = 0; slot < count; ++slot) {
-            const auto& wait = awaited[slot];
-            if (wait.address == 0) continue;
-            char entry[128];
-            if (rewindWait(wait)) {
-                std::snprintf(entry, sizeof(entry), " 0x%llx (REWIND, control 0x%llx)", static_cast<unsigned long long>(wait.address),
-                              static_cast<unsigned long long>(load(wait.address, 4)));
-            } else {
-                std::snprintf(entry, sizeof(entry), " 0x%llx (function %u, reference 0x%llx, mask 0x%llx, now 0x%llx)", static_cast<unsigned long long>(wait.address), static_cast<unsigned>(wait.function),
-                              static_cast<unsigned long long>(wait.reference), static_cast<unsigned long long>(wait.mask), static_cast<unsigned long long>(load(wait.address, wait.bytes == 8 ? 8 : 4)));
-            }
-            text += entry;
+        for (const auto& wait : std::span(awaited).first(count)) {
+            if (wait.address != 0) text += " " + describe(wait);
         }
         return text.empty() ? " nothing" : text;
     }
@@ -1080,7 +1133,7 @@ struct Replay {
         return kind == FrameCallKind::Submit || kind == FrameCallKind::Flip || kind == FrameCallKind::ReserveEopFlip || kind == FrameCallKind::Suspend;
     }
 
-    void pace(const FrameCall& call) {
+    void pace(const FrameCall& call, Entry& entry) {
         if (!options.pace || !recording || !paced(call.kind) || call.accepted < call.completed) return;
         if (stalled.load()) {
             if (progress().second == stalledAt.load()) return;
@@ -1090,7 +1143,16 @@ struct Replay {
         const auto began = Clock::now();
         const auto deadline = began + options.paceTimeout;
         const auto limit = began + options.busyTimeout;
-        const auto waited = [&] { paceWaitedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count(); };
+        const auto waited = [&] {
+            entry.Enter();
+            paceWaitedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count();
+        };
+        const auto tooDeep = [inFlight] {
+            const auto [accepted, completed] = progress();
+            return accepted - completed > inFlight;
+        };
+        if (!tooDeep()) return;
+        entry.HoldBack(tooDeep);
         auto reportAt = began + SettleReportInterval;
         while (true) {
             const auto [accepted, completed] = progress();
@@ -1116,17 +1178,16 @@ struct Replay {
         }
     }
 
-    void awaitEarlierCalls(const FrameCall& call) {
+    void awaitEarlierCalls(const FrameCall& call, Entry& entry) {
         if (!options.pace) return;
-        const auto entering = [&] {
-            return registrationsUnderWay.load(std::memory_order_acquire) != 0 || (submissionsUnderWay.load(std::memory_order_acquire) != 0 && progress().first < call.accepted - serialShift);
-        };
-        if (!entering()) return;
-        ++entryWaits;
-        const auto began = Clock::now();
         const auto recorded = call.accepted - serialShift;
+        const auto earlierEntering = [this, recorded] { return entering.load() != 0 || (submissionsUnderWay.load(std::memory_order_acquire) != 0 && progress().first < recorded); };
+        if (!earlierEntering()) return;
+        ++entryWaits;
+        entry.HoldBack(earlierEntering);
+        const auto began = Clock::now();
         bool noted = call.kind != FrameCallKind::Memory;
-        while (entering()) {
+        while (earlierEntering()) {
             if (!noted && AgcDriverSettled_nid_postfix() && progress().first < recorded) {
                 noted = true;
                 ++settledEntryWaits;
@@ -1146,7 +1207,12 @@ struct Replay {
     }
 
     void execute(const FrameCall& call) {
-        pace(call);
+        Entry entry(*this, call.thread);
+        execute(call, entry);
+    }
+
+    void execute(const FrameCall& call, Entry& entry) {
+        pace(call, entry);
         switch (call.kind) {
         case FrameCallKind::RegisterShader:
             registration([&] { AgcDriverRegisterShader_nid_postfix(shader(call.address)); });
@@ -1182,15 +1248,17 @@ struct Replay {
             return;
         case FrameCallKind::Submit: {
             const Packet packet{reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(call.address)), static_cast<std::uint32_t>(call.size), static_cast<std::uint8_t>(call.flags), {}};
-            traced(call, [&] {
-                if (call.queue == 0) sceAgcDriverSubmitDcb(&packet);
-                else sceAgcDriverSubmitAcb(call.queue, &packet);
+            entry.UntilAccepted([&] {
+                traced(call, [&] {
+                    if (call.queue == 0) sceAgcDriverSubmitDcb(&packet);
+                    else sceAgcDriverSubmitAcb(call.queue, &packet);
+                });
             });
             if (++submits % 25 == 0) report();
             return;
         }
         case FrameCallKind::Flip:
-            traced(call, [&] { AgcDriverSubmitFlip_nid_postfix(flipInfo(call)); });
+            entry.UntilAccepted([&] { traced(call, [&] { AgcDriverSubmitFlip_nid_postfix(flipInfo(call)); }); });
             return;
         case FrameCallKind::ReserveEopFlip: {
             const auto token = static_cast<std::uint32_t>(call.values.at(4));
@@ -1220,6 +1288,10 @@ struct Replay {
                 const SettledHold hold{pacing};
                 paceWaitedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count();
                 if (!settled && options.strict) throw std::runtime_error("frame replay: the replay did not settle before memory delta " + std::to_string(call.ordinal));
+                if (!settled) {
+                    ++unsettledDeltas;
+                    std::fprintf(stderr, "[frame-replay] call %llu (memory group %llu) is applied although the driver has not settled, blocked on%s\n", static_cast<unsigned long long>(call.ordinal), static_cast<unsigned long long>(call.values.at(0)), describeBlocked().c_str());
+                }
                 parkedAsCaptured = !pacing || !settled || call.values.size() < 2 || atCapturedPark(call);
                 staged = restoreGroup(call, false, heldWaits());
             }
@@ -1361,16 +1433,39 @@ struct Replay {
         }
     }
 
+    void finishWorkOver(Runs runs) {
+        if (!options.pace) return;
+        std::ranges::sort(runs);
+        Runs merged;
+        for (const auto& [begin, end] : runs) {
+            if (!merged.empty() && begin <= merged.back().second) merged.back().second = std::max(merged.back().second, end);
+            else merged.emplace_back(begin, end);
+        }
+        const auto began = Clock::now();
+        bool waited = false;
+        std::exception_ptr failure;
+        AgcDriverFinishReadsOver_nid_no_patch(merged.data(), merged.size(), &waited, &failure);
+        rethrowDriverFailure(failure);
+        if (waited) {
+            ++readWaits;
+            const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count();
+            readWaitedNs += nanoseconds;
+            paceWaitedNs += nanoseconds;
+        }
+        for (const auto& [begin, end] : merged) AgcDriverPrepareCommandWrite_nid_no_patch(begin, static_cast<std::size_t>(end - begin));
+    }
+
     std::vector<StagedWord> restoreGroup(const FrameCall& call, bool again, const std::vector<AgcDriver::AwaitedWait>& held = {}) {
         std::vector<StagedWord> staged;
         const auto found = groups.find(call.values.at(0));
         if (found == groups.end()) return staged;
-        awaitTailsRead();
-        noteLabelStores();
         Runs runs;
         for (const auto* chunk : found->second) {
             if (!skipped.Overlaps(*chunk)) runs.emplace_back(chunk->address, chunk->address + chunk->bytes);
         }
+        awaitTailsRead();
+        finishWorkOver(runs);
+        noteLabelStores();
         written("delta", runs, [&] { staged = writeGroup(found->second, finishedAt(call), again, held); });
         return staged;
     }
@@ -1519,15 +1614,22 @@ struct Replay {
         return true;
     }
 
-    bool releaseWait(std::span<const FrameCall> calls, std::size_t from, const AgcDriver::AwaitedWait& wait) {
+    static std::string groupOf(const FrameCall& call) {
+        return "memory group " + std::to_string(call.values.at(0)) + " of call " + std::to_string(call.ordinal);
+    }
+
+    bool releaseWait(std::span<const FrameCall> calls, std::size_t from, const AgcDriver::AwaitedWait& wait, std::string& how) {
         if (rewindWait(wait)) {
             for (auto index = from; index < calls.size(); ++index) {
-                if (releaseRewind(calls[index], wait)) return true;
+                if (!releaseRewind(calls[index], wait)) continue;
+                how = groupOf(calls[index]) + ", " + std::to_string(index - from) + " calls ahead of its turn";
+                return true;
             }
             return false;
         }
         for (auto index = std::min(from, calls.size()); index > 0; --index) {
             if (!writeRecordedValue(calls[index - 1], wait)) continue;
+            how = "the value that " + groupOf(calls[index - 1]) + " recorded there";
             ++lateReleases;
             return true;
         }
@@ -1536,11 +1638,26 @@ struct Replay {
         const auto value = satisfying(wait, load(wait.address, bytes));
         if (!value) return false;
         written("synthesized", {{wait.address, wait.address + bytes}}, [&] { std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(wait.address)), &*value, bytes); });
+        how = "a value made up to satisfy it";
         ++syntheticReleases;
         return true;
     }
 
-    void releaseAwaited(std::span<const FrameCall> calls, std::size_t from) {
+    void noteRelease(std::uint32_t queue, const std::string& wait, const std::string& how, Clock::duration quiet) {
+        constexpr std::uint64_t Lines = 32;
+        const auto release = ++earlyReleases;
+        if (release > Lines) return;
+        std::fprintf(stderr, "[frame-replay] released the wait of queue 0x%x at %s with %s, after %.1f ms in which every call was held up%s\n", queue, wait.c_str(), how.c_str(),
+                     std::chrono::duration<double, std::milli>(quiet).count(), release == Lines ? "; further releases are only counted" : "");
+    }
+
+    bool heldUp(std::span<const FrameCall> calls) const {
+        const auto next = sequenced.load();
+        if (entering.load() != 0 || (!turnsOver.load() && next < calls.size() && !heldBack.contains(calls[next].thread))) return false;
+        return std::ranges::all_of(heldBack, [](const auto& held) { return held.second(); });
+    }
+
+    void releaseAwaited(std::span<const FrameCall> calls, std::size_t from, Clock::duration quiet) {
         noteLabelStores();
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
@@ -1550,7 +1667,13 @@ struct Replay {
             stuck.push_back(wait);
         }
         std::ranges::stable_partition(stuck, [](const auto& wait) { return !AgcDriverAwaitedStorePending_nid_no_patch(wait); });
-        if (std::ranges::any_of(stuck, [&](const auto& wait) { return writeOwnStore(wait); }) || std::ranges::any_of(stuck, [&](const auto& wait) { return releaseWait(calls, from, wait); })) ++earlyReleases;
+        for (const bool own : {true, false}) {
+            for (const auto& wait : stuck) {
+                const auto before = describe(wait);
+                std::string how = "the value that the replay's own GPU work had stored there";
+                if (own ? writeOwnStore(wait) : releaseWait(calls, from, wait, how)) return noteRelease(wait.queue, before, how, quiet);
+            }
+        }
     }
 
     bool leavesOut(const FrameCall& call) const {
@@ -1569,6 +1692,7 @@ struct Replay {
         std::atomic<bool> finished{false};
         sequenced.store(0);
         stalled.store(false);
+        turnsOver.store(false);
         endedBefore.reset();
         noteLabelStores();
         labels.Clear();
@@ -1581,14 +1705,17 @@ struct Replay {
             while (!finished.load()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 const auto seen = progress();
-                const std::unique_lock lock(memoryMutex, std::try_to_lock);
-                if (seen != lastSeen || !lock.owns_lock()) {
+                const std::unique_lock memory(memoryMutex, std::try_to_lock);
+                std::unique_lock entry(entryMutex, std::defer_lock);
+                if (memory.owns_lock()) entry.lock();
+                if (seen != lastSeen || !memory.owns_lock() || !heldUp(calls)) {
                     lastSeen = seen;
                     lastProgress = Clock::now();
                     continue;
                 }
-                if (Clock::now() - lastProgress < options.releaseAfter || !AgcDriverSettled_nid_postfix() || progress() != lastSeen) continue;
-                releaseAwaited(calls, sequenced.load());
+                const auto quiet = Clock::now() - lastProgress;
+                if (quiet < options.releaseAfter || !AgcDriverSettled_nid_postfix() || progress() != lastSeen) continue;
+                releaseAwaited(calls, sequenced.load(), quiet);
                 lastProgress = Clock::now();
             }
         });
@@ -1601,6 +1728,7 @@ struct Replay {
                     if (failure != nullptr || endedBefore) return;
                     if (leavesOut(calls[index])) {
                         endedBefore = calls[index].ordinal;
+                        turnsOver.store(true);
                         turn.notify_all();
                         return;
                     }
@@ -1615,17 +1743,21 @@ struct Replay {
                     const bool ordered = kind == FrameCallKind::Memory || kind == FrameCallKind::RegisterVideoOutput || kind == FrameCallKind::UnregisterVideoOutput || (queued && passes != nullptr);
                     try {
                         std::optional<UnderWay> underWay;
+                        Entry entry(*this, calls[index].thread);
                         if (ordered) {
-                            awaitEarlierCalls(calls[index]);
+                            awaitEarlierCalls(calls[index], entry);
+                            entry.Enter();
                         } else {
-                            underWay.emplace(paced(kind) ? submissionsUnderWay : registrationsUnderWay);
+                            if (paced(kind)) underWay.emplace(submissionsUnderWay);
+                            entry.Enter();
                             advance();
                         }
-                        execute(calls[index]);
+                        execute(calls[index], entry);
                         if (ordered) advance();
                     } catch (...) {
                         if (!lock.owns_lock()) lock.lock();
                         if (failure == nullptr) failure = std::current_exception();
+                        turnsOver.store(true);
                         turn.notify_all();
                         return;
                     }
@@ -2323,10 +2455,11 @@ int run(const Options& options) {
     }
     const auto slowest = frameMs.empty() ? 0.0 : *std::max_element(frameMs.begin(), frameMs.end());
     const auto ended = replay.endedBefore ? ",\"ended_before\":" + std::to_string(*replay.endedBefore) : std::string();
-    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"kept_labels\":%llu,\"park_restores\":%llu,\"entry_waits\":%llu,\"entry_waits_settled\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_own_stores\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"depth_planes_held\":%zu,\"depth_planes_loaded\":%llu%s}\n",
+    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"kept_labels\":%llu,\"park_restores\":%llu,\"entry_waits\":%llu,\"entry_waits_settled\":%llu,\"unsettled_deltas\":%llu,\"read_waits\":%llu,\"read_wait_s\":%.3f,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_own_stores\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"depth_planes_held\":%zu,\"depth_planes_loaded\":%llu%s}\n",
                 frames, seconds, seconds > 0 ? static_cast<double>(frames) / seconds : 0.0, percentile(frameMs, 0.5), percentile(frameMs, 0.9), slowest, frameList.c_str(), passList.c_str(),
                 static_cast<unsigned long long>(replay.keptReservations.load()),
-                static_cast<unsigned long long>(replay.submits.load()), static_cast<double>(replay.deltaBytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.keptWords.load()), static_cast<unsigned long long>(replay.keptLabels.load()), static_cast<unsigned long long>(replay.parkRestores.load()), static_cast<unsigned long long>(replay.entryWaits.load()), static_cast<unsigned long long>(replay.settledEntryWaits.load()), static_cast<unsigned long long>(replay.paceTimeouts.load()),
+                static_cast<unsigned long long>(replay.submits.load()), static_cast<double>(replay.deltaBytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.keptWords.load()), static_cast<unsigned long long>(replay.keptLabels.load()), static_cast<unsigned long long>(replay.parkRestores.load()), static_cast<unsigned long long>(replay.entryWaits.load()), static_cast<unsigned long long>(replay.settledEntryWaits.load()), static_cast<unsigned long long>(replay.unsettledDeltas.load()),
+                static_cast<unsigned long long>(replay.readWaits.load()), static_cast<double>(replay.readWaitedNs.load()) / 1e9, static_cast<unsigned long long>(replay.paceTimeouts.load()),
                 replay.paceWaitedSeconds(), static_cast<unsigned long long>(replay.staleRegistrations.load()), static_cast<unsigned long long>(replay.failedRegistrations.load()),
                 static_cast<double>(replay.skipped.bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.skipped.bytes), replay.threads, static_cast<unsigned long long>(replay.earlyReleases.load()), static_cast<unsigned long long>(replay.lateReleases.load()), static_cast<unsigned long long>(replay.ownReleases.load()),
                 static_cast<unsigned long long>(replay.syntheticReleases.load()),

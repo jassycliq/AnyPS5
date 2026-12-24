@@ -556,6 +556,20 @@ void Driver::ReleaseSettled() {
     changed.notify_all();
 }
 
+bool Driver::FinishReadsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    std::uint64_t serial = 0;
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        const auto localDevice = device.Load();
+        if (localDevice == nullptr) return false;
+        serial = localDevice->PendingReaderSerial(ranges);
+        if (serial > localDevice->SubmittedEpoch()) localDevice->SubmitRecorded(false);
+    }
+    waitFlipWork(serial);
+    return serial != 0;
+}
+
 std::vector<AwaitedWait> Driver::AwaitedWaits() {
     std::vector<AwaitedWait> result;
     for (std::uint32_t index = 0; index < awaitedSlots.size(); ++index) {

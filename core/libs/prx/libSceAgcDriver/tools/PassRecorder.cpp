@@ -645,7 +645,10 @@ void PassRecorder::end(std::uint32_t queue, Lane& lane) {
     char text[256];
     std::snprintf(text, sizeof(text), "{\"pass\":\"%s\",\"idle_ms\":%.3f,\"flush_ms\":%.3f,\"list_ms\":%.3f,\"hash_ms\":%.3f,\"hashed_pages\":%llu}\n", pass.id.c_str(), timing.idle, timing.flush, timing.list, timing.hash, static_cast<unsigned long long>(timing.hashedPages));
     timings << text;
-    if (pass.kind == "flip" && ++totals.frames == options.frames) finishRecord();
+    if (pass.kind != "flip") return;
+    ++totals.frames;
+    if (options.flipped) options.flipped(totals.frames);
+    if (totals.frames == options.frames) finishRecord();
 }
 
 void PassRecorder::Write(std::string_view cause, const MemoryRuns& written, const std::function<void()>& write) {

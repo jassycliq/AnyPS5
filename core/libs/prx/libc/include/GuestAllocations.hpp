@@ -132,6 +132,12 @@ private:
 };
 using Mapped = std::vector<std::weak_ptr<const Range>>;
 
+struct LeavingUnmaps {
+    std::vector<std::pair<std::uintptr_t, std::size_t>> spans;
+    std::size_t added = 0;
+    bool again = false;
+};
+
 extern "C" {
 void* GuestAllocationsBegin_nid_postfix();
 void GuestAllocationsRegisterMainImage_nid_postfix(void* mutation);
@@ -175,11 +181,25 @@ bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<
 // nothing to wait for counts against the same bound as a plain spin). Without one the mutation spins
 // until the lease is dropped by another thread.
 void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t address, std::size_t bytes));
+std::uint64_t GuestAllocationsExpectUnmaps_nid_no_patch(const std::pair<std::uintptr_t, std::size_t>* unmaps, std::size_t count);
+LeavingUnmaps GuestAllocationsTakeExpectedUnmaps_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+void GuestAllocationsEndExpectedUnmaps_nid_no_patch(std::uint64_t token) noexcept;
 void GuestAllocationsSetGpuMapObserver_nid_postfix(void (*callback)(const Mapped& ranges, std::uint64_t generation));
 void GuestAllocationsSetUnmapObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes));
 bool GuestAllocationsUnmapObservedForTest_nid_postfix();
 void GuestAllocationsNoteGpuMapping_nid_postfix(void* mutation, const void* pointer, std::size_t bytes);
 }
+
+class ExpectedUnmaps {
+public:
+    explicit ExpectedUnmaps(const std::vector<std::pair<std::uintptr_t, std::size_t>>& unmaps) : token(GuestAllocationsExpectUnmaps_nid_no_patch(unmaps.data(), unmaps.size())) {}
+    ~ExpectedUnmaps() { GuestAllocationsEndExpectedUnmaps_nid_no_patch(token); }
+    ExpectedUnmaps(const ExpectedUnmaps&) = delete;
+    ExpectedUnmaps& operator=(const ExpectedUnmaps&) = delete;
+
+private:
+    std::uint64_t token;
+};
 
 class Mutation {
 public:

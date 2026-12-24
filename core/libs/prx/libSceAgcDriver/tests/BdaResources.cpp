@@ -6158,6 +6158,57 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
     std::cout << "host imports stay while their ranges are unchanged and retire when their backing changes\n";
 }
 
+namespace {
+
+std::uint64_t addressSpaceDropsOfUnmapRun(const Context& context, bool separately) {
+    constexpr std::size_t PieceBytes = 64;
+    constexpr std::size_t UnmapCount = 4;
+    struct RestoreSwitch {
+        bool previous = RuntimeSwitches::Set(RuntimeSwitch::NoBatchedUnmapWaits);
+        ~RestoreSwitch() { RuntimeSwitches::Assign(RuntimeSwitch::NoBatchedUnmapWaits, previous); }
+    } restoreSwitch;
+    RuntimeSwitches::Assign(RuntimeSwitch::NoBatchedUnmapWaits, separately);
+    alignas(PieceBytes) std::array<std::array<std::byte, PieceBytes>, UnmapCount + 1> pieces{};
+    std::vector<std::pair<std::uintptr_t, std::size_t>> unmaps;
+    {
+        GuestAllocations::Mutation mutation;
+        for (auto& piece : pieces) mutation.Add(piece.data(), piece.size(), true, true, true);
+    }
+    for (std::size_t index = 0; index < UnmapCount; ++index) unmaps.emplace_back(reinterpret_cast<std::uintptr_t>(pieces[index].data()), PieceBytes);
+    const auto build = [&] {
+        GuestBufferMemory memory(context);
+        memory.AcquireRegistered();
+        memory.Upload(true);
+        const auto kept = reinterpret_cast<std::uintptr_t>(pieces.back().data());
+        const auto ranges = memory.AddressRanges();
+        Require(std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= kept && kept + PieceBytes <= range.end; }), "an address-based build inside a run of unmaps misses memory that stays mapped");
+        memory.WriteBack();
+    };
+    build();
+    const auto before = LeaseCounters().cacheDrops;
+    {
+        const GuestAllocations::ExpectedUnmaps expected(unmaps);
+        for (std::size_t index = 0; index < UnmapCount; ++index) {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Unmap(pieces[index].data(), PieceBytes, [](const void*, std::size_t, const void*, bool) {});
+            }
+            build();
+        }
+    }
+    const auto drops = LeaseCounters().cacheDrops - before;
+    GuestAllocations::Mutation mutation;
+    mutation.Remove(pieces.back().data());
+    return drops;
+}
+
+void unmapRunAddressSpaceTests(const Context& context) {
+    Require(addressSpaceDropsOfUnmapRun(context, true) == 4, "separately awaited unmaps did not each drop the cached address space");
+    Require(addressSpaceDropsOfUnmapRun(context, false) == 1, "a run of unmaps dropped the cached address space more than once");
+}
+
+}
+
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     faultSlotTests(context, access);
     alignas(64) std::array<std::uint32_t, 16> guest{};
@@ -6408,6 +6459,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         GuestAllocations::Mutation mutation;
         mutation.Remove(hidden.data());
     }
+    unmapRunAddressSpaceTests(context);
     importCrossingTests(context, access);
     readTrappableImportTests(context);
 #if defined(__linux__)

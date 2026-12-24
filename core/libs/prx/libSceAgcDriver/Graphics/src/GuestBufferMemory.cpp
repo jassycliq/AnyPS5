@@ -1038,9 +1038,15 @@ private:
     bool held;
 };
 
-bool holdsRangeOver(const HostImport& entry, std::uint64_t begin, std::uint64_t end) {
-    const auto over = [&](const std::shared_ptr<const GuestAllocations::Range>& range) { return range != nullptr && range->address < end && begin < range->address + range->bytes; };
-    return (entry.base < end && begin < entry.base + entry.bytes) || over(entry.range) || std::any_of(entry.ranges.begin(), entry.ranges.end(), over);
+using GuestSpan = std::pair<std::uintptr_t, std::size_t>;
+
+bool holdsRangeOver(const HostImport& entry, std::span<const GuestSpan> spans) {
+    const auto touched = [&](std::uint64_t begin, std::uint64_t end) {
+        const auto next = std::upper_bound(spans.begin(), spans.end(), begin, [](std::uint64_t value, const GuestSpan& span) { return value < span.first + span.second; });
+        return next != spans.end() && next->first < end;
+    };
+    const auto over = [&](const std::shared_ptr<const GuestAllocations::Range>& range) { return range != nullptr && touched(range->address, range->address + range->bytes); };
+    return touched(entry.base, entry.base + entry.bytes) || over(entry.range) || std::any_of(entry.ranges.begin(), entry.ranges.end(), over);
 }
 
 const GuestAllocations::Range* containingRange(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end);
@@ -1101,14 +1107,14 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     }
 }
 
-bool releaseParkedImports(HostImports& state, std::uint64_t begin, std::uint64_t end) {
+bool releaseParkedImports(HostImports& state, std::span<const GuestSpan> spans) {
     std::vector<std::shared_ptr<RetiredImport>> released;
     {
         std::lock_guard lock(state.mutex);
         for (auto device = state.parked.begin(); device != state.parked.end();) {
             auto& list = device->second;
             for (auto it = list.begin(); it != list.end();) {
-                if (holdsRangeOver((*it)->node.mapped(), begin, end)) {
+                if (holdsRangeOver((*it)->node.mapped(), spans)) {
                     released.push_back(std::move(*it));
                     it = list.erase(it);
                 } else {
@@ -1122,13 +1128,13 @@ bool releaseParkedImports(HostImports& state, std::uint64_t begin, std::uint64_t
 }
 
 #ifdef _WIN32
-bool releaseSettleRetired(HostImports& state, std::uint64_t begin, std::uint64_t end) {
+bool releaseSettleRetired(HostImports& state, std::span<const GuestSpan> spans) {
     std::vector<std::shared_ptr<RetiredImport>> released;
     {
         std::lock_guard lock(state.mutex);
         for (auto& [device, settle] : state.settles) {
             for (auto& batch : settle.batches) {
-                const bool overlaps = std::any_of(batch.retired.begin(), batch.retired.end(), [&](const std::shared_ptr<RetiredImport>& holder) { return holdsRangeOver(holder->node.mapped(), begin, end); });
+                const bool overlaps = std::any_of(batch.retired.begin(), batch.retired.end(), [&](const std::shared_ptr<RetiredImport>& holder) { return holdsRangeOver(holder->node.mapped(), spans); });
                 if (!overlaps) continue;
                 if (settleBatchRunning(settle, device, batch)) {
                     ++state.settleUnmapWaits;
@@ -3324,7 +3330,7 @@ void releaseRetiredForWaitingJoins() {
     Recorder::CountSync(4);
     recorder->Sync();
     Recorder::DestroyThreadDeferred();
-    if (settlePinned) releaseSettleRetired(state, joinBase, joinBase + joinBytes);
+    if (settlePinned) releaseSettleRetired(state, std::array{GuestSpan{joinBase, joinBytes}});
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     std::size_t left = 0;
     {
@@ -7454,7 +7460,7 @@ SnapshotStats& Snapshots() {
     return stats;
 }
 
-bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_t end) {
+bool retireImportsOver(HostImports& imports, std::span<const GuestSpan> spans) {
     GuestAllocations::Lease lease;
     bool leased = false;
     bool retired = false;
@@ -7463,7 +7469,7 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
         {
             std::lock_guard importsLock(imports.mutex);
             for (auto it = imports.imports.begin(); it != imports.imports.end();) {
-                if (!holdsRangeOver(it->second, address, end)) {
+                if (!holdsRangeOver(it->second, spans)) {
                     ++it;
                     continue;
                 }
@@ -7510,26 +7516,46 @@ bool dropCachedLease(std::uintptr_t address, std::size_t bytes) {
     return false;
 }
 
+std::vector<GuestSpan> takeUnmapRun(std::uintptr_t address, std::size_t bytes) {
+    auto leaving = GuestAllocations::GuestAllocationsTakeExpectedUnmaps_nid_no_patch(address, bytes);
+    if (leaving.added != 0 || leaving.again) {
+        auto& state = Leases();
+        std::lock_guard lock(state.mutex);
+        if (leaving.again) ++state.stats.unmapRunRepeats;
+        if (leaving.added != 0) {
+            ++state.stats.unmapRunWaits;
+            state.stats.unmapsInRuns += leaving.added;
+            state.stats.longestUnmapRun = std::max<std::uint64_t>(state.stats.longestUnmapRun, leaving.added);
+        }
+    }
+    return std::move(leaving.spans);
+}
+
 bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     const auto start = std::chrono::steady_clock::now();
+    const bool batched = !RuntimeSwitches::Set(RuntimeSwitch::NoBatchedUnmapWaits);
+    const auto waited = batched ? takeUnmapRun(address, bytes) : std::vector<GuestSpan>{{address, bytes}};
     bool synced = false;
     bool drained = false;
     bool retiredImport = false;
     bool droppedAddressSpace = false;
+    bool locked = false;
+    double lockedMs = 0;
     // A range pinned only by the cached address space is released by dropping the cache's
     // reference: no GPU wait, no device lock (the mutating thread may be a driver thread holding
     // it). The registry rescans; a range still pinned by a build or a batch holding the space comes
     // back here and finishes lease batches below.
-    if (dropCachedLease(address, bytes)) {
+    if (std::any_of(waited.begin(), waited.end(), [](const GuestSpan& span) { return dropCachedLease(span.first, span.second); })) {
         droppedAddressSpace = true;
         auto& imports = Imports();
-        const auto end = static_cast<std::uint64_t>(address) + bytes;
         bool overlapsImport = false;
         {
             std::lock_guard importsLock(imports.mutex);
-            const auto next = imports.imports.lower_bound(address);
-            const auto previous = next == imports.imports.begin() ? imports.imports.end() : std::prev(next);
-            overlapsImport = (next != imports.imports.end() && next->first < end) || (previous != imports.imports.end() && previous->first + previous->second.bytes > address);
+            overlapsImport = std::any_of(waited.begin(), waited.end(), [&](const GuestSpan& span) {
+                const auto next = imports.imports.lower_bound(span.first);
+                const auto previous = next == imports.imports.begin() ? imports.imports.end() : std::prev(next);
+                return (next != imports.imports.end() && next->first < span.first + span.second) || (previous != imports.imports.end() && previous->first + previous->second.bytes > span.first);
+            });
         }
         if (!overlapsImport) {
             auto& state = Leases();
@@ -7551,12 +7577,11 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
         }
         if (recorder != nullptr) recorder->FlushDeferredReleases();
         if (recorder != nullptr) GuestBufferMemory::ReleaseRetainedSpaces(recorder->Id(), recorder->CompletedThrough());
-        const auto end = static_cast<std::uint64_t>(address) + bytes;
         auto& imports = Imports();
-        if (releaseParkedImports(imports, address, end)) retiredImport = true;
-        if (retireImportsOver(imports, address, end)) retiredImport = true;
+        if (releaseParkedImports(imports, waited)) retiredImport = true;
+        if (retireImportsOver(imports, waited)) retiredImport = true;
 #ifdef _WIN32
-        if (releaseSettleRetired(imports, address, end)) retiredImport = true;
+        if (releaseSettleRetired(imports, waited)) retiredImport = true;
 #endif
         if (retiredImport && recorder != nullptr && !recorder->Idle()) {
             Recorder::CountSync(4);
@@ -7566,7 +7591,10 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
         }
         if (retiredImport && recorder != nullptr) recorder->FlushDeferredReleases();
     } else {
+        const auto locking = std::chrono::steady_clock::now();
         std::lock_guard lock(GuestMemory::GpuMutex());
+        lockedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - locking).count();
+        locked = true;
         auto& state = Leases();
         auto* recorder = Recorder::Active();
         const auto target = state.newestLeaseSerial;
@@ -7587,14 +7615,13 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
         if (recorder != nullptr) recorder->FlushDeferredReleases();
         if (recorder != nullptr) GuestBufferMemory::ReleaseRetainedSpaces(recorder->Id(), recorder->CompletedThrough());
 
-        const auto end = static_cast<std::uint64_t>(address) + bytes;
         auto& imports = Imports();
-        if (releaseParkedImports(imports, address, end)) retiredImport = true;
+        if (releaseParkedImports(imports, waited)) retiredImport = true;
         bool overlapsImport = false;
         {
             std::lock_guard importsLock(imports.mutex);
             for (const auto& [base, entry] : imports.imports) {
-                if (holdsRangeOver(entry, address, end)) {
+                if (holdsRangeOver(entry, waited)) {
                     overlapsImport = true;
                     break;
                 }
@@ -7607,7 +7634,7 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
                 synced = true;
                 drained = true;
             }
-            if (retireImportsOver(imports, address, end)) retiredImport = true;
+            if (retireImportsOver(imports, waited)) retiredImport = true;
             if (retiredImport && recorder != nullptr && !recorder->Idle()) {
                 Recorder::CountSync(4);
                 recorder->Sync();
@@ -7616,12 +7643,15 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
             }
         }
 #ifdef _WIN32
-        if (releaseSettleRetired(imports, address, end)) retiredImport = true;
+        if (releaseSettleRetired(imports, waited)) retiredImport = true;
 #endif
     }
+    if (batched && locked) Recorder::WaitForHandedOffReleases();
     auto& state = Leases();
     std::lock_guard lock(state.mutex);
     ++state.stats.contentionWaits;
+    if (locked) ++state.stats.contentionLocks;
+    state.stats.contentionLockMs += lockedMs;
     if (droppedAddressSpace) ++state.stats.cacheDrops;
     if (synced) ++state.stats.contentionSyncs;
     if (drained) ++state.stats.contentionDrains;
@@ -7697,6 +7727,7 @@ void CountLeaseOutcome(bool synced, std::uint64_t batchSerial, bool writes) {
     const auto table = BdaResources::TableCacheCounters();
     const auto& snapshots = Snapshots();
     AgcDriver::ProfilePrint_nid_no_patch("[address-sync] leases: %llu released at completion, %llu synced at once; %llu by builds that store through addresses; %llu pin-contention waits by guest threads (%llu finished the lease batch, %llu drained the recorder, %llu cache-only drops) %.1f s; BDA table cache %llu hits / %llu misses (%zu tables held); snapshot compares: %llu skipped (live-backed region), %llu made; retire registry snapshots: %llu taken, %llu skipped (no live shadow unit)\n", static_cast<unsigned long long>(stats.deferred), static_cast<unsigned long long>(stats.synced), static_cast<unsigned long long>(stats.writing), static_cast<unsigned long long>(stats.contentionWaits), static_cast<unsigned long long>(stats.contentionSyncs), static_cast<unsigned long long>(stats.contentionDrains), static_cast<unsigned long long>(stats.cacheDrops), stats.contentionMs / 1000, static_cast<unsigned long long>(table.hits), static_cast<unsigned long long>(table.misses), table.held, static_cast<unsigned long long>(snapshots.skipped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(snapshots.checked.load(std::memory_order_relaxed)), static_cast<unsigned long long>(stats.retireSnapshots), static_cast<unsigned long long>(stats.retireSnapshotsSkipped));
+    if (stats.contentionLocks != 0) AgcDriver::ProfilePrint_nid_no_patch("[address-sync] unmap runs: %llu of %llu pin-contention waits took the GPU lock, %.1f s for the lock alone; %llu of them released a whole run at once (%llu unmaps, longest run %llu), %llu waited again inside a run\n", static_cast<unsigned long long>(stats.contentionLocks), static_cast<unsigned long long>(stats.contentionWaits), stats.contentionLockMs / 1000, static_cast<unsigned long long>(stats.unmapRunWaits), static_cast<unsigned long long>(stats.unmapsInRuns), static_cast<unsigned long long>(stats.longestUnmapRun), static_cast<unsigned long long>(stats.unmapRunRepeats));
 }
 
 void FinishLeaseWork() {

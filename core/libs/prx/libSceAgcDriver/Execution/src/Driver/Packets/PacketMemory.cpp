@@ -60,6 +60,12 @@ std::optional<Pm4::MemoryCopy> decodeCopy(std::span<const std::uint32_t> packet)
     return std::nullopt;
 }
 
+bool dmaCopiesToMemory(std::span<const std::uint32_t> packet) {
+    if (packet.size() < 7) return false;
+    const auto destination = Pm4::DmaDestination(packet);
+    return Pm4::DmaSource(packet) != Pm4::DmaSourceData && (destination == 0u || destination == 3u) && Pm4::DmaBytes(packet) != 0;
+}
+
 }
 
 bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue, std::span<const std::uint32_t> packet, std::uint32_t header, std::uint32_t opcode, std::optional<std::uint32_t> interrupt, bool& wroteOnGpu, bool& endOfPipeInterrupt, bool& interruptDeferred, bool& drawPacket, bool& sampleDump) {
@@ -121,6 +127,8 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
         }
     }
     if (opcode == 0x50 && packet.size() >= 7) {
+        const bool literalFill = Pm4::DmaSource(packet) == 2 && Pm4::DmaDestination(packet) != 1;
+        if ((literalFill || dmaCopiesToMemory(packet)) && DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x50, "dma_ledger");
         if (Pm4::DmaSource(packet) == 0 || Pm4::DmaSource(packet) == 3) Graphics::RequireNoMultisampleTarget(packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u), packet[6] & 0x3ffffffu, "a DMA copy");
         if (Pm4::DmaSource(packet) == 2 && Pm4::DmaDestination(packet) != 1) {
             const auto address = packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u);

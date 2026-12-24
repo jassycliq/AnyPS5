@@ -14,16 +14,6 @@ constexpr std::uint32_t FirstAtomic = 48;
 constexpr std::uint32_t FirstWideAtomic = 80;
 constexpr std::uint32_t LastWideAtomic = 96;
 
-std::optional<AtomicFunction> atomicFunction(std::uint32_t index) {
-    constexpr std::array<AtomicFunction, 17> functions{
-        AtomicFunction::Swap, AtomicFunction::CompareSwap, AtomicFunction::Add, AtomicFunction::Subtract, AtomicFunction::ClampedSubtract, AtomicFunction::SignedMinimum,
-        AtomicFunction::UnsignedMinimum, AtomicFunction::SignedMaximum, AtomicFunction::UnsignedMaximum, AtomicFunction::And, AtomicFunction::Or, AtomicFunction::Xor,
-        AtomicFunction::Increment, AtomicFunction::Decrement, AtomicFunction::FloatCompareSwap, AtomicFunction::FloatMinimum, AtomicFunction::FloatMaximum,
-    };
-    if (index >= functions.size()) return std::nullopt;
-    return functions[index];
-}
-
 enum class Part : std::uint8_t { Whole, Low, High };
 
 struct Transfer {
@@ -163,7 +153,7 @@ protected:
         if (const auto kind = transferOf(opcode)) return transfer(*kind, source, destination, locate);
         const bool wide = opcode >= FirstWideAtomic;
         if (opcode < FirstAtomic || opcode > LastWideAtomic) return false;
-        const auto function = atomicFunction(opcode - (wide ? FirstWideAtomic : FirstAtomic));
+        const auto function = MemoryAtomicFunction(opcode - (wide ? FirstWideAtomic : FirstAtomic));
         if (!function) return false;
         return wide ? atomic<std::uint64_t>(*function, source, destination, returns, locate) : atomic<std::uint32_t>(*function, source, destination, returns, locate);
     }
@@ -482,7 +472,7 @@ private:
 
     template <typename Word> bool atomic(std::uint32_t index, bool buffer) {
         constexpr auto words = static_cast<std::uint32_t>(sizeof(Word) / 4u);
-        const auto function = atomicFunction(index < 4u ? index : index + 1u);
+        const auto function = MemoryAtomicFunction(index < 4u ? index : index + 1u);
         const auto address = buffer ? bufferAddress(0, sizeof(Word)) : pointer();
         const auto read = [&](std::uint32_t first) {
             if constexpr (sizeof(Word) == 8) return source(first) | (static_cast<std::uint64_t>(source(first + 1u)) << 32u);

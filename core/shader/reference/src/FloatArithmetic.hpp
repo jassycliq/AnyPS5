@@ -146,7 +146,7 @@ template <typename F, typename Wide> constexpr typename F::Word Round(const Real
 
 template <typename Wide> constexpr Real<Wide> Normalize(Real<Wide> value) {
     const int shift = WideBits<Wide> - 2 - TopBit(value.significand);
-    return {value.negative, value.exponent - shift, value.significand << shift};
+    return {value.negative, value.exponent - shift, shift < 0 ? ShiftRightSticky(value.significand, -shift) : value.significand << shift};
 }
 
 template <typename Wide> constexpr Real<Wide> Sum(Real<Wide> first, Real<Wide> second, Rounding rounding) {
@@ -327,6 +327,13 @@ template <typename To, typename From> constexpr typename To::Word Convert(typena
 
 template <typename F> constexpr typename F::Word FromInteger(bool negative, std::uint64_t magnitude, const FloatControls& controls) {
     return Round<F>(Real<std::uint64_t>{negative && magnitude != 0, 0, magnitude}, controls);
+}
+
+template <typename F> constexpr typename F::Word Quotient(bool negative, std::uint32_t value, std::uint32_t divisor) {
+    if (value == 0) return 0;
+    const int shift = 62 - TopBit(std::uint64_t{value});
+    const auto scaled = static_cast<std::uint64_t>(value) << shift;
+    return Round<F>(Real<std::uint64_t>{negative, -shift - 1, ((scaled / divisor) << 1u) | (scaled % divisor != 0 ? 1u : 0u)}, {});
 }
 
 template <typename F> constexpr std::int64_t ToInteger(typename F::Word bits, Rounding rounding, std::int64_t smallest, std::int64_t largest, const FloatControls& controls) {

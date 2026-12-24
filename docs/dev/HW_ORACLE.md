@@ -229,8 +229,14 @@ not measured on the console: misaligned local memory access, 64 uses, first at +
 
 - The limits of the `vulkan` runtime above apply: compute only, whole waves, at most 1024 lanes, no `coarse`.
 - `clang` and `ld.lld` with the AMDGPU target assemble the kernel on every platform, Windows included.
-- Image and ray query instructions, GDS and an instruction with an encoding gfx1013 reserves stop the run with an error that
-  names the instruction. An access outside the kernel's buffers is an error too.
+- Ray query instructions, GDS and an instruction with an encoding gfx1013 reserves stop the run with an error that names the
+  instruction. An access outside the kernel's buffers is an error too.
+- Image instructions work on guest memory through the program's own T# and S#. The interpreter does the tiling, block
+  compression, format, channel selects, sRGB, filtering and border colors itself and never reads an image of the driver, so a
+  mistake in the driver's texture path shows as a difference.
+- It reads no compression metadata (DCC, CMASK, FMASK, HTILE). A texel of an image whose T# turns compression on is taken as
+  the memory holds it, and the run counts it as not measured. A matching run therefore says nothing about fast clears and
+  compressed blocks, nor about inputs that were already wrong in memory when the program started.
 - `v_rcp_f32`, `v_rcp_iflag_f32`, `v_rsq_f32`, `v_sqrt_f32`, `v_exp_f32`, `v_log_f32`, `v_sin_f32` and `v_cos_f32` use the
   measured tables that [`APS5_EXACT_RCP`](ENVIRONMENT.md) selects in the recompiler. Without that variable the `vulkan`
   runtime returns the host driver's own functions, which differ in the last bits.

@@ -233,10 +233,13 @@ struct Operation {
     const Operation* following = nullptr;
 };
 
+class ImageViews;
+
 struct Context {
     Wave& wave;
     MemoryPort& memory;
     std::vector<std::byte>& share;
+    ImageViews& images;
     const ComputeDispatch& dispatch;
     ExecutionReport& report;
 };

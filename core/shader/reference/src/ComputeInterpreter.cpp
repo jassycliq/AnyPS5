@@ -1,5 +1,6 @@
 #include "ShaderReference/ComputeInterpreter.hpp"
 #include "Execution.hpp"
+#include "ImageView.hpp"
 #include <algorithm>
 #include <deque>
 #include <limits>
@@ -174,7 +175,7 @@ private:
     }
 
     bool runSlice(Wave& wave) {
-        Context context{wave, memory, share, dispatch, report};
+        Context context{wave, memory, share, images, dispatch, report};
         const auto* operation = program.At(wave.pc);
         for (std::uint64_t count = 0; count < SliceInstructions; ++count) {
             if (operation == nullptr) return false;
@@ -184,7 +185,7 @@ private:
             if (!execute(context, *operation)) {
                 report.stop = StopReason::UnsupportedInstruction;
                 report.stopAddress = operation->address;
-                report.stopDetail = FormName(operation->instruction);
+                report.stopDetail = report.stopDetail.empty() ? FormName(operation->instruction) : FormName(operation->instruction) + ": " + report.stopDetail;
                 return false;
             }
             if (wave.ended || wave.atBarrier) return true;
@@ -199,6 +200,7 @@ private:
     MemoryPort memory;
     Program program;
     std::vector<std::byte> share;
+    ImageViews images;
     std::vector<Wave> waves;
 };
 
@@ -214,6 +216,16 @@ std::string_view NameOf(UnmeasuredRule rule) {
     case UnmeasuredRule::MisalignedBufferElement: return "misaligned formatted buffer element";
     case UnmeasuredRule::PartialBufferElementRange: return "range of a partly read buffer element";
     case UnmeasuredRule::FlatInstructionOffset: return "offset of a flat instruction";
+    case UnmeasuredRule::BlockAlphaInterpolation: return "interpolated single-channel block value";
+    case UnmeasuredRule::ThreeChannelStoreOrder: return "channel order of a store to a three-channel image";
+    case UnmeasuredRule::SampleIndexPastCount: return "sample index past the sample count";
+    case UnmeasuredRule::FilteredLastBits: return "last bits of a filtered sample";
+    case UnmeasuredRule::QuadLevel: return "level of a sample from the lanes of its quad";
+    case UnmeasuredRule::AnisotropicFootprint: return "footprint of an anisotropic sample";
+    case UnmeasuredRule::CubeCornerBlend: return "blend of the three texels at a cube corner";
+    case UnmeasuredRule::GatherLevel: return "level of a level-zero gather whose sampler asks for another";
+    case UnmeasuredRule::CompareReferenceTie: return "code of a 16-bit comparison reference halfway between two codes";
+    case UnmeasuredRule::CompressionKeys: return "texel of a compressed image, whose compression keys are not read";
     case UnmeasuredRule::Count: break;
     }
     return "unknown rule";

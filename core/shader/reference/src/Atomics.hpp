@@ -2,6 +2,8 @@
 #define CORE_SHADER_REFERENCE_SRC_ATOMICS_HPP
 
 #include "FloatArithmetic.hpp"
+#include <array>
+#include <optional>
 #include <type_traits>
 
 namespace ShaderReference {
@@ -29,6 +31,16 @@ enum class AtomicFunction : std::uint8_t {
     FloatMaximum,
     FloatAdd
 };
+
+constexpr std::optional<AtomicFunction> MemoryAtomicFunction(std::uint32_t index) {
+    constexpr std::array<AtomicFunction, 17> functions{
+        AtomicFunction::Swap, AtomicFunction::CompareSwap, AtomicFunction::Add, AtomicFunction::Subtract, AtomicFunction::ClampedSubtract, AtomicFunction::SignedMinimum,
+        AtomicFunction::UnsignedMinimum, AtomicFunction::SignedMaximum, AtomicFunction::UnsignedMaximum, AtomicFunction::And, AtomicFunction::Or, AtomicFunction::Xor,
+        AtomicFunction::Increment, AtomicFunction::Decrement, AtomicFunction::FloatCompareSwap, AtomicFunction::FloatMinimum, AtomicFunction::FloatMaximum,
+    };
+    if (index >= functions.size()) return std::nullopt;
+    return functions[index];
+}
 
 template <typename Word> struct AtomicOperands {
     Word old = 0;

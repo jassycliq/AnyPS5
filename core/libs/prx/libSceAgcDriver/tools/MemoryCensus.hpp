@@ -62,6 +62,7 @@ struct MemoryCensus {
     std::vector<CensusWrites> writes;
     std::vector<CensusSubmit> submits;
     std::uint64_t frames = 0;
+    std::uint64_t unfinishedSubmits = 0;
 };
 
 class CapturedPages {

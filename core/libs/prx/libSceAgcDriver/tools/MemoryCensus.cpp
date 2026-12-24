@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <iterator>
 
 namespace AgcDriverTools {
@@ -15,24 +16,64 @@ using AgcDriver::FrameMemoryKind;
 
 namespace {
 
+constexpr std::uint64_t MaximumPackets = 1u << 24u;
 constexpr std::uint32_t EopReleaseWords = 8;
 constexpr std::uint32_t EopReleaseOpcode = 0x49;
+constexpr std::uint32_t IndirectBufferWords = 4;
+constexpr std::uint32_t ConditionalIndirectBufferWords = 14;
+constexpr std::uint32_t IndirectBufferOpcode = 0x3f;
+constexpr std::uint32_t IndirectBufferChain = 1u << 20u;
+constexpr std::uint32_t RewindOpcode = 0x59;
 
-bool submitsFlip(const FrameCall& call, const std::set<std::uint32_t>& tokens, CapturedPages& memory) {
-    if (call.queue != 0) return false;
-    for (std::uint64_t at = 0; at < call.size;) {
-        const auto address = call.address + at * sizeof(std::uint32_t);
-        const auto header = memory.Word(address);
-        if (!header) return false;
-        if (*header == AgcDriver::FlipPacketHeader) return true;
-        const auto words = AgcDriver::Pm4::PacketWords(*header);
-        if (words == EopReleaseWords && (*header >> 30u) == 3u && ((*header >> 8u) & 0xffu) == EopReleaseOpcode) {
-            const auto token = memory.Word(address + 7 * sizeof(std::uint32_t));
-            if (token && tokens.contains(*token)) return true;
+class CommandWalk {
+public:
+    CommandWalk(std::size_t submit, const FrameCall& call) : submit(submit), buffers{{call.address, call.size}} {}
+
+    std::uint64_t PassFlips(const std::set<std::uint32_t>& tokens, CapturedPages& memory);
+    bool Finished() const { return buffers.empty(); }
+    std::size_t Submit() const { return submit; }
+
+private:
+    struct Buffer {
+        std::uint64_t address;
+        std::uint64_t words;
+    };
+
+    std::size_t submit;
+    std::vector<Buffer> buffers;
+    std::uint64_t packets = 0;
+};
+
+std::uint64_t CommandWalk::PassFlips(const std::set<std::uint32_t>& tokens, CapturedPages& memory) {
+    std::uint64_t flips = 0;
+    while (!buffers.empty()) {
+        const auto [address, left] = buffers.back();
+        if (left == 0) {
+            buffers.pop_back();
+            continue;
         }
-        at += words;
+        const auto word = [&](std::uint64_t index) { return memory.Word(address + index * sizeof(std::uint32_t)); };
+        const auto header = word(0);
+        const auto count = header ? AgcDriver::Pm4::PacketWords(*header) : 0;
+        const bool filler = header && AgcDriver::Pm4::FillerPacket(*header);
+        if (!header || count > left || (!filler && (*header >> 30u) != 3u) || ++packets > MaximumPackets) {
+            buffers.clear();
+            break;
+        }
+        const auto opcode = filler ? 0u : (*header >> 8u) & 0xffu;
+        if (opcode == RewindOpcode && (word(1).value_or(0) & AgcDriver::Pm4::RewindValid) == 0) break;
+        if (*header == AgcDriver::FlipPacketHeader) ++flips;
+        if (opcode == EopReleaseOpcode && count == EopReleaseWords) flips += tokens.contains(word(7).value_or(0)) ? 1 : 0;
+        buffers.back() = {address + count * sizeof(std::uint32_t), left - count};
+        if (opcode != IndirectBufferOpcode || (count != IndirectBufferWords && count != ConditionalIndirectBufferWords)) continue;
+        const std::uint64_t target = count == IndirectBufferWords ? 1 : 8;
+        const auto low = word(target).value_or(0) & ~3u;
+        const auto high = word(target + 1).value_or(0) & 0xffffu;
+        const auto size = word(target + 2).value_or(0);
+        if (count == IndirectBufferWords && (size & IndirectBufferChain) != 0) buffers.pop_back();
+        buffers.push_back({(static_cast<std::uint64_t>(high) << 32u) | low, size & (IndirectBufferChain - 1)});
     }
-    return false;
+    return flips;
 }
 
 std::vector<CensusRange> censusRanges(const FrameCaptureReader& reader) {
@@ -148,6 +189,17 @@ MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader) {
         return range.late && address - range.address < range.bytes;
     };
     std::set<std::uint32_t> tokens;
+    std::deque<CommandWalk> walks;
+    const auto passFlips = [&] {
+        while (!walks.empty()) {
+            auto& walk = walks.front();
+            const auto flips = walk.PassFlips(tokens, memory);
+            if (flips != 0) census.submits[walk.Submit()].flip = true;
+            census.frames += flips;
+            if (!walk.Finished()) return;
+            walks.pop_front();
+        }
+    };
     bool window = false;
     for (const auto& call : reader.Calls()) {
         if (call.kind == FrameCallKind::ReserveEopFlip) tokens.insert(static_cast<std::uint32_t>(call.values.at(4)));
@@ -173,13 +225,18 @@ MemoryCensus TakeMemoryCensus(const FrameCaptureReader& reader) {
                 }
             }
             census.writes.push_back(std::move(writes));
+            passFlips();
             continue;
         }
         if (call.kind != FrameCallKind::Submit && call.kind != FrameCallKind::Flip) continue;
-        const bool flip = call.kind == FrameCallKind::Flip || submitsFlip(call, tokens, memory);
+        const bool flip = call.kind == FrameCallKind::Flip;
         census.submits.push_back({call.ordinal, census.frames, call.address, call.size, call.accepted, call.completed, call.timeNs, call.queue, flip});
         census.frames += flip ? 1 : 0;
+        if (flip || call.queue != 0) continue;
+        walks.emplace_back(census.submits.size() - 1, call);
+        passFlips();
     }
+    census.unfinishedSubmits = walks.size();
     return census;
 }
 

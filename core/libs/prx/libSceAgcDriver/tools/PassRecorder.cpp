@@ -202,6 +202,7 @@ PassRecorder::PassRecorder(PassRecorderOptions requested, MemoryRuns captured, c
         firstPage += GuestMemory::DigestPages(first, static_cast<std::size_t>(last - first));
     }
     digests.resize(firstPage);
+    gpuWritten.resize(firstPage);
     if (!options.reference.empty()) {
         reference = std::make_unique<PassRecord>(options.reference);
         const bool complete = std::ranges::all_of(reference->Passes(), [](const RecordedPass& pass) { return pass.kind == "cpu" || pass.contentAfter; });
@@ -648,6 +649,7 @@ void PassRecorder::end(std::uint32_t queue, Lane& lane) {
     timing.idle = milliseconds(idle - start);
     timing.flush = milliseconds(Clock::now() - idle);
     const auto changes = scan(timing, false);
+    for (const auto& change : changes) gpuWritten[digestIndex(change.address)] = 1;
     std::string entry = "{\"pass\":\"" + pass.id + "\",\"kind\":\"";
     entry += pass.kind;
     entry += "\",\"frame\":" + std::to_string(totals.frames) + ",\"last\":" + std::to_string(pass.last);
@@ -693,16 +695,23 @@ void PassRecorder::Write(std::string_view cause, const MemoryRuns& written, cons
     }
     Timing timing;
     const auto changes = compare(perRange, timing);
+    std::uint64_t overwritten = 0;
+    for (const auto& change : changes) overwritten += std::exchange(gpuWritten[digestIndex(change.address)], std::uint8_t{0});
+    totals.overwrittenPages += overwritten;
     std::string entry = "{\"pass\":\"cpu." + std::to_string(writes++) + "\",\"kind\":\"cpu\",\"cause\":\"";
     entry += cause;
-    writeEntry(entry + "\",\"frame\":" + std::to_string(totals.frames), changes);
+    writeEntry(entry + "\",\"frame\":" + std::to_string(totals.frames) + ",\"overwritten_gpu_pages\":" + std::to_string(overwritten), changes);
 }
 
 void PassRecorder::finishRecord() {
     flush();
     Timing timing;
     auto unattributed = scan(timing, true);
-    if (options.size == PassSize::Replay) writeEntry("{\"pass\":\"replay\",\"kind\":\"replay\",\"frame\":0,\"skipped\":" + std::to_string(totals.skipped), std::exchange(unattributed, {}));
+    if (options.size == PassSize::Replay) {
+        std::string entry = "{\"pass\":\"replay\",\"kind\":\"replay\",\"frame\":0,\"skipped\":" + std::to_string(totals.skipped);
+        if (options.everyContent) entry += ",\"content_before\":0,\"content_after\":" + std::to_string(storeContent());
+        writeEntry(std::move(entry), std::exchange(unattributed, {}));
+    }
     totals.unattributedPages = unattributed.size();
     std::vector<std::uint64_t> first;
     for (std::size_t index = 0; index < std::min(unattributed.size(), ListedPages); ++index) first.push_back(unattributed[index].address);
@@ -710,7 +719,7 @@ void PassRecorder::finishRecord() {
     for (const auto address : first) listed += (listed.size() == 1 ? "" : ",") + std::to_string(address);
     MemoryRuns masks;
     for (const auto& [begin, last] : clocks) masks.emplace_back(begin, last - begin);
-    passes << "{\"kind\":\"end\",\"frames\":" << totals.frames << ",\"entries\":" << totals.entries << ",\"changed_pages\":" << totals.changedPages << ",\"skipped\":" << totals.skipped << ",\"unattributed_pages\":" << totals.unattributedPages << ",\"unattributed\":" << listed << "]"
+    passes << "{\"kind\":\"end\",\"frames\":" << totals.frames << ",\"entries\":" << totals.entries << ",\"changed_pages\":" << totals.changedPages << ",\"skipped\":" << totals.skipped << ",\"overwritten_gpu_pages\":" << totals.overwrittenPages << ",\"unattributed_pages\":" << totals.unattributedPages << ",\"unattributed\":" << listed << "]"
            << ",\"clocks\":" << pairList(masks) << ",\"digest\":\"" << hexadecimal(GuestMemory::PageDigest(reinterpret_cast<const std::byte*>(digests.data()), digests.size() * sizeof(std::uint64_t))) << "\"}\n";
     requireWritten(passes, "passes.jsonl");
     requireWritten(packets, "packets.jsonl");

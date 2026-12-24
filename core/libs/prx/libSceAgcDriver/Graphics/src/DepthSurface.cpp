@@ -4897,11 +4897,47 @@ void loadPlanes(DepthSurface& surface, VkImageAspectFlags kept) {
     }
 }
 
+constexpr std::uint64_t UnstoredUnitBytes = 65536u;
+
+std::vector<std::byte> tiledHostPlane(DepthSurface& surface, bool stencil) {
+    const auto& target = surface.target;
+    const ColorTargetLayout layout(target.extent.width, target.extent.height, ColorTileMode::Z64KBX, stencil ? 1u : mirrorable(target) ? 4u : 2u);
+    std::vector<std::byte> plane(layout.Bytes());
+    GuestMemory::ReadCommittedUnsynced(stencil ? target.stencilAddress : target.address, plane);
+    layout.Tile(surface.ReadPlaneTexels(stencil), plane);
+    return plane;
+}
+
+void visitUnits(std::uint64_t address, std::span<const std::byte> plane, std::uint64_t unitBytes, const std::vector<bool>& units, const DepthPlaneVisitor& visit) {
+    for (std::size_t first = 0; first < units.size(); ++first) {
+        if (!units[first]) continue;
+        auto last = first + 1u;
+        while (last < units.size() && units[last]) ++last;
+        const auto begin = static_cast<std::size_t>(std::min<std::uint64_t>(first * unitBytes, plane.size()));
+        const auto end = static_cast<std::size_t>(std::min<std::uint64_t>(last * unitBytes, plane.size()));
+        if (begin < end) visit(address + begin, plane.subspan(begin, end - begin));
+        first = last;
+    }
+}
+
 void keepCommitted(std::uint64_t plane, std::uint64_t planeBytes, std::uint64_t unitBytes, std::vector<bool>& units) {
     for (std::size_t unit = 0; unit < units.size(); ++unit) {
         const auto offset = unit * unitBytes;
         units[unit] = units[unit] && offset < planeBytes && GuestMemory::DescribeCommitted(plane + offset, static_cast<std::size_t>(std::min(unitBytes, planeBytes - offset))).whole;
     }
+}
+
+std::vector<bool> unstoredUnits(const DepthSurface& surface) {
+    const auto address = surface.target.address;
+    const auto bytes = depthPlaneBytes(surface.target);
+    GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes));
+    std::vector<bool> units(static_cast<std::size_t>((bytes + UnstoredUnitBytes - 1u) / UnstoredUnitBytes));
+    for (std::size_t unit = 0; unit < units.size(); ++unit) {
+        const auto offset = unit * UnstoredUnitBytes;
+        units[unit] = !surface.DepthWrittenInMemory(address + offset, static_cast<std::size_t>(std::min(UnstoredUnitBytes, bytes - offset)));
+    }
+    keepCommitted(address, bytes, UnstoredUnitBytes, units);
+    return units;
 }
 
 std::vector<bool> storableUnits(const DepthSurface& surface, std::vector<bool> units, const std::vector<bool>& written) {
@@ -5817,7 +5853,7 @@ void AppendUnstoredDepthPlanes(std::uint64_t address, std::size_t bytes, std::ve
     }
 }
 
-HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t address, std::span<const std::byte> bytes)>& visit) {
+HostDepthPlanes ReadHostDepthPlanes(const DepthPlaneVisitor& visit) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     HostDepthPlanes result;
@@ -5825,30 +5861,17 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
     const auto read = [&](DepthSurface& surface, bool stencil, std::uint64_t unitBytes, const std::vector<bool>& units) {
         const auto address = stencil ? surface.target.stencilAddress : surface.target.address;
         const auto extent = surface.target.extent;
-        std::vector<std::byte> memory;
         std::vector<std::byte> plane;
         try {
-            const ColorTargetLayout layout(extent.width, extent.height, ColorTileMode::Z64KBX, stencil ? 1u : mirrorable(surface.target) ? 4u : 2u);
-            memory.resize(layout.Bytes());
-            GuestMemory::ReadCommittedUnsynced(address, memory);
-            plane = memory;
-            layout.Tile(surface.ReadPlaneTexels(stencil), plane);
+            plane = tiledHostPlane(surface, stencil);
         } catch (const std::exception& failure) {
             ++result.left;
             std::fprintf(stderr, "[gpu] %s plane 0x%llx (%ux%u) is not read back: %s\n", stencil ? "stencil" : "depth", static_cast<unsigned long long>(address), extent.width, extent.height, failure.what());
             return;
         }
         const auto end = address + plane.size();
-        if (plane == memory && std::ranges::none_of(visited, [&](const auto& range) { return address < range.second && range.first < end; })) return;
-        for (std::size_t first = 0; first < units.size(); ++first) {
-            if (!units[first]) continue;
-            auto last = first + 1u;
-            while (last < units.size() && units[last]) ++last;
-            const auto begin = static_cast<std::size_t>(std::min<std::uint64_t>(first * unitBytes, plane.size()));
-            const auto stop = static_cast<std::size_t>(std::min<std::uint64_t>(last * unitBytes, plane.size()));
-            if (begin < stop) visit(address + begin, std::span(plane).subspan(begin, stop - begin));
-            first = last;
-        }
+        if (GuestMemory::EqualsCommittedUnsynced(address, plane) && std::ranges::none_of(visited, [&](const auto& range) { return address < range.second && range.first < end; })) return;
+        visitUnits(address, plane, unitBytes, units, visit);
         visited.emplace_back(address, end);
         ++result.read;
     };
@@ -5865,18 +5888,11 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
         if (anyUnit(units)) read(surface, false, surface.unitBytes, units);
     };
     const auto readUnstoredDepth = [&](DepthSurface& surface) {
-        const auto& target = surface.target;
-        if (!tiledDepth16(target)) {
+        if (!tiledDepth16(surface.target)) {
             ++result.left;
             return;
         }
-        constexpr std::uint64_t UnitBytes = 65536u;
-        const auto bytes = static_cast<std::size_t>(depthPlaneBytes(target));
-        GuestMemory::CollectWrites(target.address, bytes);
-        std::vector<bool> units((bytes + UnitBytes - 1u) / UnitBytes, true);
-        for (std::size_t unit = 0; unit < units.size(); ++unit) units[unit] = !surface.DepthWrittenInMemory(target.address + unit * UnitBytes, static_cast<std::size_t>(std::min<std::uint64_t>(UnitBytes, bytes - unit * UnitBytes)));
-        keepCommitted(target.address, bytes, UnitBytes, units);
-        if (anyUnit(units)) read(surface, false, UnitBytes, units);
+        if (const auto units = unstoredUnits(surface); anyUnit(units)) read(surface, false, UnstoredUnitBytes, units);
     };
     const auto readStencil = [&](DepthSurface& surface) {
         const auto [begin, end] = staleStencilRange(surface);
@@ -5910,6 +5926,20 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
         if (surface->stencilStale) readStencil(*surface);
     }
     return result;
+}
+
+std::uint64_t ReadDrawnDepth16(std::uint64_t after, const DepthPlaneVisitor& visit) {
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    std::lock_guard lock(surfacesMutex());
+    std::vector<DepthSurface*> drawn;
+    for (const auto& surface : surfaces()) {
+        if (surface->written > after && surface->depthHeld && !surface->syncing && tiledDepth16(surface->target) && surface->active->load(std::memory_order_acquire)) drawn.push_back(surface.get());
+    }
+    std::ranges::sort(drawn, {}, &DepthSurface::written);
+    for (auto* const surface : drawn) {
+        if (const auto units = unstoredUnits(*surface); anyUnit(units)) visitUnits(surface->target.address, tiledHostPlane(*surface, false), UnstoredUnitBytes, units, visit);
+    }
+    return depthWrites;
 }
 
 std::uint64_t HtileDepthClearAddress(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& numThreads) {

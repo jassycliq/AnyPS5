@@ -48,7 +48,9 @@ struct HostDepthPlanes {
     std::size_t left = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
 };
-HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t address, std::span<const std::byte> bytes)>& visit);
+using DepthPlaneVisitor = std::function<void(std::uint64_t address, std::span<const std::byte> bytes)>;
+HostDepthPlanes ReadHostDepthPlanes(const DepthPlaneVisitor& visit);
+std::uint64_t ReadDrawnDepth16(std::uint64_t after, const DepthPlaneVisitor& visit);
 std::optional<RenderedSampleLocations> NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target);
 void NoteDepthSurfaceRendered(const Context& context, const DepthTarget& target, const RenderedSampleLocations& rendered);
 bool SampleLocationsCompatibleDepth(const Context& context, VkFormat format, std::uint32_t samples);

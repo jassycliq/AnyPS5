@@ -529,6 +529,8 @@ On Windows and Linux, set `APS5_FRAME_CAPTURE` to a directory to record a few fr
 
 `agc_frame_replay` refuses a capture whose `calls.bin` is calls format 1 before it restores any memory: that format does not record whether GPU writes had landed before each memory delta was read, so record such a capture again. A delta first flushes the driver's writes to the pages it restores.
 
+Run the replay with `ANYPS5_SHADER_CACHE_DIR` set to the title's shader cache directory. Pipelines stored there with `APS5_PIPELINE_BINARY_STORE=1` are tied to the program that stored them: NVIDIA (driver 621.47) refuses them to a process whose executable has another file name, so the replay builds each one again and replaces it in the pack. Copy `agc_frame_replay.exe` to the name of the program that stored them and run the copy: under its own name the tool was refused all 120 pipelines it tried, the copy loaded 1,555 and was refused 3.
+
 ```sh
 cmake --build build --target agc_frame_replay
 build/core/libs/prx/libSceAgcDriver/agc_frame_replay capture

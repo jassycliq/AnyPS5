@@ -2192,6 +2192,7 @@ public:
         const auto loss = losses.fetch_add(lost, std::memory_order_relaxed) + lost;
         if (!std::has_single_bit(drawn.empty() ? reload : loss)) return;
         std::size_t zero = 0;
+        std::size_t touched = 0;
         std::size_t rewatched = 0;
         std::size_t stored = 0;
         std::vector<std::byte> memory;
@@ -2199,10 +2200,11 @@ public:
             memory.resize(range.bytes);
             GuestMemory::ReadCommittedUnsynced(range.address, memory);
             if (std::all_of(memory.begin(), memory.end(), [](std::byte value) { return value == std::byte{0}; })) ++zero;
+            if (GuestMemory::OnlyFirstTouchedSince(range.address, range.bytes, range.generation)) ++touched;
             if (GuestMemory::OnlyRewatchedSince(range.address, range.bytes, range.generation)) ++rewatched;
             if (GuestMemory::DriverStoredOver(range.address, range.bytes, range.generation)) ++stored;
         }
-        std::fprintf(stderr, "[depth-reload] #%llu, %llu over drawn texels: %s 0x%llx (%ux%u, vk format %d) is taken from guest memory at a %s, %zu parts written, %zu of them drawn since they were last stored; of those %zu hold only zeros, %zu were only watched again, %zu were stored by the driver\n", static_cast<unsigned long long>(reload), static_cast<unsigned long long>(loss), plane, static_cast<unsigned long long>(target.address), target.extent.width, target.extent.height, static_cast<int>(hostFormat), cause, reloaded, drawn.size(), zero, rewatched, stored);
+        std::fprintf(stderr, "[depth-reload] #%llu, %llu over drawn texels: %s 0x%llx (%ux%u, vk format %d) is taken from guest memory at a %s, %zu parts written, %zu of them drawn since they were last stored; of those %zu hold only zeros, %zu were only read first by an import, %zu were only watched again, %zu were stored by the driver\n", static_cast<unsigned long long>(reload), static_cast<unsigned long long>(loss), plane, static_cast<unsigned long long>(target.address), target.extent.width, target.extent.height, static_cast<int>(hostFormat), cause, reloaded, drawn.size(), zero, touched, rewatched, stored);
     }
 
     void NoteDepthReload(const std::vector<bool>& units, const char* cause) const {

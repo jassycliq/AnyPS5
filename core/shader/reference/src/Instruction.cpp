@@ -20,6 +20,7 @@ constexpr std::uint16_t SoppEndProgramSaved = 27;
 constexpr std::uint16_t SoppEndProgramOrdered = 30;
 constexpr std::uint16_t SoppCodeEnd = 31;
 constexpr std::uint16_t Sop1SetPc = 32;
+constexpr std::uint16_t Sop1SwapPc = 33;
 constexpr std::uint16_t Sop1ReturnFromException = 34;
 
 constexpr std::uint32_t field(std::uint32_t word, std::uint32_t first, std::uint32_t count) {
@@ -148,6 +149,18 @@ bool decodeWide(std::uint32_t word, std::uint32_t second, Instruction& instructi
 bool endsFallthrough(const Instruction& instruction) {
     if (instruction.encoding == Encoding::SOPP) return instruction.opcode == SoppBranch || instruction.opcode == SoppEndProgram || instruction.opcode == SoppEndProgramSaved || instruction.opcode == SoppEndProgramOrdered || instruction.opcode == SoppCodeEnd;
     return instruction.encoding == Encoding::SOP1 && (instruction.opcode == Sop1SetPc || instruction.opcode == Sop1ReturnFromException);
+}
+
+bool calls(const Instruction& instruction) {
+    return (instruction.encoding == Encoding::SOP1 && instruction.opcode == Sop1SwapPc) || (instruction.encoding == Encoding::SOPK && instruction.opcode == SopkCall);
+}
+
+std::size_t wordsUpToLastEnd(std::span<const std::uint32_t> code) {
+    for (auto count = code.size(); count != 0; --count) {
+        const auto instruction = DecodeInstruction(code.subspan(count - 1, 1), 0);
+        if (instruction && endsFallthrough(*instruction) && !(instruction->encoding == Encoding::SOPP && (instruction->opcode == SoppBranch || instruction->opcode == SoppCodeEnd))) return count;
+    }
+    return 0;
 }
 
 void append(std::string& text, bool condition, std::string_view name) {
@@ -293,6 +306,7 @@ DecodedProgram DecodeProgram(std::span<const std::uint32_t> code) {
     DecodedProgram program;
     std::vector<bool> visited(code.size(), false);
     std::vector<std::uint32_t> starts{0};
+    std::optional<std::size_t> lastEnd;
     const auto fail = [&](DecodeFailure failure, std::uint32_t word) {
         if (program.failure != DecodeFailure::None) return;
         program.failure = failure;
@@ -325,6 +339,11 @@ DecodedProgram DecodeProgram(std::span<const std::uint32_t> code) {
             index += instruction->words;
             program.codeWords = std::max(program.codeWords, index);
             reachable = !endsFallthrough(*instruction);
+            if (!calls(*instruction)) continue;
+            if (!lastEnd) lastEnd = wordsUpToLastEnd(code);
+            if (*lastEnd > index) continue;
+            program.endsInCall = true;
+            reachable = false;
         }
     }
     std::sort(program.instructions.begin(), program.instructions.end(), [](const Instruction& left, const Instruction& right) { return left.pc < right.pc; });

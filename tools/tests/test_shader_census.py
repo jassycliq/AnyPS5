@@ -18,7 +18,7 @@ def program(name, forms, **fields):
 
 
 COMPUTE = program("a", {"VOP2:3:plain": 4, "VOP3:331:neg+clamp": 1, "MIMG:32:2d+dmask15": 1, "SOPP:1:plain": 1}, backward_branches=2, sh={str(0x212): (0xF0 << 12) | (1 << 21)})
-PIXEL = program("b", {"VOP2:3:sdwa+src0_b1": 2, "EXP:0:mrt+en15+done+vm": 1, "SOPP:1:plain": 1}, type=1, in_window=1)
+PIXEL = program("b", {"VOP2:3:sdwa+src0_b1": 2, "EXP:0:mrt+en15+done+vm": 1, "SOPP:1:plain": 1}, type=1, in_window=1, ends_in_call=1)
 BROKEN = program("c", {"VOP2:3:plain": 1}, type=2, failure="unknown encoding")
 
 
@@ -44,6 +44,7 @@ class ShaderCensusTests(unittest.TestCase):
         self.assertEqual(tags["form:dmask"], 1)
         self.assertEqual(tags["program:backward_branches"], 2)
         self.assertNotIn("program:indirect_jumps", tags)
+        self.assertNotIn("program:ends_in_call", tags)
 
     def test_float_mode_reads_the_stage_register(self):
         mode = census.float_mode(COMPUTE)
@@ -74,6 +75,7 @@ class ShaderCensusTests(unittest.TestCase):
         self.assertIn("3 distinct programs, 1 not decoded to the end", text)
         self.assertIn("| f32 fused multiply-add (fma, fmac, fmamk, fmaak) | 1 | 33.3% | 1 | 100.0% |", text)
         self.assertIn("| sub-dword selects (SDWA) | 1 | 33.3% | 2 | 0.0% |", text)
+        self.assertIn("| ends in a call that does not return | 1 | 33.3% | 1 | 0.0% |", text)
         self.assertIn("| unknown encoding | 1 |", text)
         self.assertNotIn("a1b2", text)
 

@@ -55,6 +55,7 @@ FEATURES = (
         ("exec save and combine", r"S_\w+SAVEEXEC\w*|S_\w+WREXEC\w*"),
         ("backward branch", r"program:backward_branches"),
         ("indirect jump or call", r"program:indirect_jumps"),
+        ("ends in a call that does not return", r"program:ends_in_call"),
         ("relative register indexing", r"[SV]_MOVREL\w+"),
         ("workgroup barrier", r"S_BARRIER"),
     )),
@@ -159,7 +160,7 @@ def program_tags(program, names):
         tags[f"{encoding}:{name}"] += count
         for flag in flags:
             tags["form:" + re.sub(r"(?<=[a-z])\d+$", "", flag) if flag.startswith(("dmask", "nsa", "en", "msg", "fmt")) else f"form:{flag}"] += count
-    for field in ("backward_branches", "indirect_jumps"):
+    for field in ("backward_branches", "indirect_jumps", "ends_in_call"):
         if program.get(field):
             tags[f"program:{field}"] += program[field]
     return tags

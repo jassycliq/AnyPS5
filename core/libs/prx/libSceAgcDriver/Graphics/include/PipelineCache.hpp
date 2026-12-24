@@ -26,8 +26,9 @@ public:
     static constexpr int SkippedSaveRetryMilliseconds = 100;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
-    // Without `persistent`, the cache is neither loaded from nor saved to the version folder.
-    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool persistent = true);
+    // `readOnly` reads the file and never writes it. Without `persistent`, the cache is neither loaded from nor saved
+    // to the version folder.
+    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool readOnly = false, bool persistent = true);
     ~PipelineCache();
 
     PipelineCache(const PipelineCache&) = delete;
@@ -82,6 +83,7 @@ private:
     std::filesystem::path path;
     std::string pendingSeed;
     bool holdsFile = false;
+    bool readOnly = false;
     bool saving = true;
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;

@@ -14,6 +14,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -135,16 +136,21 @@ enum class Origin : std::uint8_t { Differs, Behind, Gone, Cpu, Older, Alike };
 
 constexpr std::array<const char*, 6> OriginNames{"differs", "behind", "gone", "cpu", "older", "alike"};
 
-struct Read {
-    std::string name;
+struct Thing {
     SlotSource source;
-    const RecordedPass* pass = nullptr;
+    MemoryPiece extent;
+};
+
+struct Read {
+    const std::string* name = nullptr;
+    const Thing* thing = nullptr;
     std::optional<std::size_t> writer;
     Origin origin = Origin::Older;
 };
 
 struct ShownRead {
     Read read;
+    const RecordedPass* pass = nullptr;
     SlotState state;
     bool empty = false;
 };
@@ -322,10 +328,10 @@ private:
         return made;
     }
 
-    std::vector<const RecordedPass*> makersOf(const Read& read) {
+    std::vector<const RecordedPass*> makersOf(const Read& read) const {
         const auto& writer = recording->passes.Passes()[*read.writer];
         std::vector<const RecordedPass*> makers{&writer};
-        for (const auto* const result : madeBy(writer, readings->Extent(read.source))) {
+        for (const auto* const result : madeBy(writer, read.thing->extent)) {
             for (const auto* const other : result->writers) {
                 if (other->index < writer.index) makers.push_back(other);
             }
@@ -333,15 +339,21 @@ private:
         return makers;
     }
 
-    Origin originOf(const Read& read) {
+    Origin originOf(const Read& read) const {
         if (!read.writer || *read.writer < firstEntry) return Origin::Older;
         const auto& writer = recording->passes.Passes()[*read.writer];
         if (writer.kind == "cpu") return Origin::Cpu;
-        const auto made = madeBy(writer, readings->Extent(read.source));
+        const auto made = madeBy(writer, read.thing->extent);
         const auto stays = [&](const Result* result, Verdict verdict) { return result->verdict == verdict && result->writers.back() == &writer; };
         if (std::ranges::any_of(made, [&](const Result* result) { return stays(result, Verdict::Differs); })) return Origin::Differs;
         if (!made.empty() && std::ranges::all_of(made, [&](const Result* result) { return stays(result, Verdict::Alike); })) return Origin::Alike;
         return std::ranges::any_of(makersOf(read), [&](const RecordedPass* maker) { return behind.contains(maker->index); }) ? Origin::Behind : Origin::Gone;
+    }
+
+    const Thing& thingOf(const SlotSource& source) {
+        const auto [found, added] = things.try_emplace(AgcDriver::KeyOf(source));
+        if (added) found->second = {source, readings->Extent(source)};
+        return found->second;
     }
 
     std::vector<Read> readsOf(const RecordedPass& pass) {
@@ -349,10 +361,10 @@ private:
         for (const auto& work : recording->inputs.Of(pass.id)) collector.Work(work, work);
         std::vector<Read> reads;
         for (auto& slot : collector.Take()) {
-            const auto writer = readings->Writer(readings->Extent(slot.sources[0]), pass.index);
-            Read read{std::move(slot.name), std::move(slot.sources[0]), &pass, writer};
+            const auto& thing = thingOf(slot.sources[0]);
+            Read read{&*names.insert(std::move(slot.name)).first, &thing, readings->Writer(thing.extent, pass.index)};
             read.origin = originOf(read);
-            reads.push_back(std::move(read));
+            reads.push_back(read);
         }
         return reads;
     }
@@ -361,41 +373,42 @@ private:
         for (const auto* const pass : passes) {
             const auto found = writtenBy.find(pass->index);
             const bool differs = found != writtenBy.end() && std::ranges::any_of(found->second, [&](std::size_t index) { return results[index].verdict == Verdict::Differs && results[index].writers.back() == pass; });
-            if (std::ranges::any_of(readsOf(*pass), [](const Read& read) { return read.origin == Origin::Differs || read.origin == Origin::Behind; })) inheriting.insert(pass->index);
+            const auto& known = reads[pass->index] = readsOf(*pass);
+            if (std::ranges::any_of(known, [](const Read& read) { return read.origin == Origin::Differs || read.origin == Origin::Behind; })) inheriting.insert(pass->index);
             if (differs || inheriting.contains(pass->index)) behind.insert(pass->index);
         }
     }
 
-    ShownRead show(Read read) {
-        ShownRead shown{std::move(read), {}, false};
-        if (stepped || shown.read.origin == Origin::Older) {
-            shown.state = readings->State(shown.read.source, stepped ? CaptureSide::Before(*shown.read.pass) : Moment{});
+    ShownRead show(const Read& read, const RecordedPass& pass) {
+        ShownRead shown{read, &pass, {}, false};
+        if (stepped || read.origin == Origin::Older) {
+            shown.state = readings->State(read.thing->source, stepped ? CaptureSide::Before(pass) : Moment{});
             shown.empty = (shown.state.surface != nullptr && shown.state.surface->zeros == 1.0) || (shown.state.words != nullptr && shown.state.words->zeros == shown.state.words->words);
         } else {
-            shown.state = readings->Shape(shown.read.source);
+            shown.state = readings->Shape(read.thing->source);
         }
         return shown;
     }
 
-    Trace trace(const Result& result) {
+    Trace trace(const Result& result, bool throughGone) {
         Trace trace;
-        std::set<std::pair<std::string, std::optional<std::size_t>>> known;
+        std::set<std::pair<const Thing*, std::optional<std::size_t>>> known;
         std::vector<const RecordedPass*> open(result.writers.rbegin(), result.writers.rend());
         std::set<std::size_t> visited;
         for (const auto* const writer : result.writers) visited.insert(writer->index);
         for (std::size_t next = 0; next < open.size(); ++next) {
-            for (auto& read : readsOf(*open[next])) {
-                if (read.origin == Origin::Gone) {
-                    for (const auto* const maker : makersOf(read)) {
-                        if (!visited.insert(maker->index).second) continue;
-                        trace.gone.insert(maker);
-                        open.push_back(maker);
-                    }
-                }
-                if (!known.emplace(AgcDriver::KeyOf(read.source), read.writer).second) continue;
+            const auto& pass = *open[next];
+            for (const auto& read : reads.at(pass.index)) {
+                if (!known.emplace(read.thing, read.writer).second) continue;
                 ++trace.origins[static_cast<std::size_t>(read.origin)];
-                trace.reads.push_back(show(std::move(read)));
+                trace.reads.push_back(show(read, pass));
                 trace.empty += trace.reads.back().empty ? 1 : 0;
+                if (!throughGone || read.origin != Origin::Gone) continue;
+                for (const auto* const maker : makersOf(read)) {
+                    if (!visited.insert(maker->index).second) continue;
+                    trace.gone.insert(maker);
+                    open.push_back(maker);
+                }
             }
         }
         std::ranges::stable_sort(trace.reads, {}, [](const ShownRead& shown) { return shown.read.origin > Origin::Behind && shown.empty ? std::pair(Origin::Behind, true) : std::pair(shown.read.origin, false); });
@@ -404,8 +417,8 @@ private:
 
     std::string describe(const ShownRead& shown, const RecordedPass& last) const {
         const auto& read = shown.read;
-        std::string text = "{\"name\":" + JsonQuoted(read.name) + ",\"is\":\"" + OriginNames[static_cast<std::size_t>(read.origin)] + "\"";
-        if (read.pass != &last) text += ",\"in\":" + JsonQuoted(read.pass->id);
+        std::string text = "{\"name\":" + JsonQuoted(*read.name) + ",\"is\":\"" + OriginNames[static_cast<std::size_t>(read.origin)] + "\"";
+        if (shown.pass != &last) text += ",\"in\":" + JsonQuoted(shown.pass->id);
         text += ",\"written_by\":" + (read.writer ? JsonQuoted(recording->passes.Passes()[*read.writer].id) : "null");
         if (shown.empty) text += ",\"empty\":true";
         return text + ",\"holds\":" + JsonState(shown.state) + "}";
@@ -443,7 +456,7 @@ private:
             line += ",\"words\":" + JsonCounts({result.words.words, result.words.changed, result.words.apart});
         }
         line += ",\"findings\":" + JsonList(result.findings, [](const Finding& finding) { return describe(finding); }) + ",\"live\":" + JsonState(result.states[0]) + ",\"replay\":" + JsonState(result.states[1]);
-        const auto traced = trace(result);
+        const auto traced = trace(result, !inherits);
         line += ",\"gone\":" + listPasses(traced.gone) + ",\"read_count\":{";
         for (std::size_t origin = 0; origin < OriginNames.size(); ++origin) line += JsonQuoted(OriginNames[origin]) + ":" + std::to_string(traced.origins[origin]) + ",";
         line += "\"empty\":" + std::to_string(traced.empty) + "},\"reads\":" + JsonList(std::span(traced.reads).first(std::min(traced.reads.size(), ListedReads)), [&](const ShownRead& shown) { return describe(shown, last); });
@@ -517,6 +530,9 @@ private:
     std::unordered_map<std::uint64_t, std::size_t> lastWriters;
     std::vector<Result> results;
     std::unordered_map<std::size_t, std::vector<std::size_t>> writtenBy;
+    std::unordered_map<std::string, Thing> things;
+    std::unordered_set<std::string> names;
+    std::unordered_map<std::size_t, std::vector<Read>> reads;
     std::set<std::size_t> inheriting;
     std::set<std::size_t> behind;
     std::array<std::size_t, 4> verdicts{};

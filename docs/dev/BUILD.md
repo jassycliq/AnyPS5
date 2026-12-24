@@ -670,7 +670,7 @@ A result is a target, a written image, a written buffer, or the changed pages of
 | --- | --- |
 | `differs`, `alike` | the result of an earlier pass, which was compared |
 | `behind` | the result of an earlier pass that a later one wrote over, and what that pass read or left elsewhere differs |
-| `gone` | the same, but no difference is known; `reads` goes on with what those passes read, and `gone` names them |
+| `gone` | the same, but no difference is known; for a result that `introduces` one, `reads` goes on with what those passes read, and `gone` names them |
 | `cpu` | memory that the CPU wrote in this frame |
 | `older` | memory that nothing in this frame wrote |
 

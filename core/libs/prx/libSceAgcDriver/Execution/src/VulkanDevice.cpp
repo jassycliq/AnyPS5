@@ -3848,6 +3848,10 @@ void VulkanDevice::DropGraphicsPipelines() {
     Graphics::ClearCachedPipelines(state->device);
 }
 
+void VulkanDevice::NoteCountedDraw(std::uint32_t queue, std::uint64_t submission, std::uint64_t offset, const Graphics::State& graphics, const Pm4::DrawParameters& parameters) {
+    if (state->drawStatistics) state->drawStatistics->Note(queue, submission, offset, graphics, parameters);
+}
+
 std::vector<DrawCounts> VulkanDevice::TakeDrawCounts() {
     return state->drawStatistics ? state->drawStatistics->Take() : std::vector<DrawCounts>{};
 }

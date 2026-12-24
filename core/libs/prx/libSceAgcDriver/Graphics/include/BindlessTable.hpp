@@ -41,6 +41,7 @@ public:
     using Key = DeviceImageKeys::Key;
     static constexpr std::uint32_t DefaultRingCapacity = 65536u;
     static constexpr std::uint32_t MinSeenSlots = 1u << 22u;
+    static constexpr std::size_t CountedBatches = 64;
 
     BindlessTable(const Context& context, DescriptorHeap::Capacities capacities, std::uint32_t buckets = DeviceImageKeys::InitialBuckets, std::uint32_t maxBuckets = DeviceImageKeys::MaxBuckets, std::uint32_t ringCapacity = DefaultRingCapacity);
     ~BindlessTable();
@@ -56,6 +57,7 @@ public:
     std::vector<DeviceImageMiss> TakeMisses();
     std::shared_ptr<void> HoldRing();
     void ForgetReportedMisses();
+    std::uint64_t MissesSince(std::uint64_t batch) const;
     void MarkPresented(std::uint64_t through);
     std::uint32_t RingCapacity() const { return ringCapacity; }
     std::uint32_t SeenSlots() const { return seenSlots; }
@@ -87,6 +89,7 @@ private:
         std::map<const Buffer*, std::uint32_t> holds;
         std::vector<std::shared_ptr<Buffer>> deferred;
         std::map<const Buffer*, std::uint64_t> batches;
+        std::map<std::uint64_t, std::uint64_t> missesByBatch;
         std::uint64_t presentedThrough = 0;
         std::uint64_t lateMisses = 0;
         std::uint32_t capacity = 0;

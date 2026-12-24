@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/StagedMerge.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RecordingPool.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessRepeat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -3737,6 +3738,7 @@ struct BorrowedDraw {
     std::optional<DepthSampleLocations> depthLocations;
     std::optional<MaskedDepth> maskedDepth;
     std::shared_ptr<std::shared_ptr<const void>>* spaceKeep = nullptr;
+    BindlessRepeat* trial = nullptr;
 };
 
 // A remapped viewport depth range reads its scale and offset from the draw's push block (the vertex shader's
@@ -4012,7 +4014,38 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     return true;
 }
 
-void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
+void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr);
+
+bool beginRepeat(const Context& context, const State& state, std::span<const CompiledShader> shaders, const BorrowedDraw& record, std::optional<BindlessRepeat>& repeat) {
+    if (record.trial != nullptr || BindlessRepeat::Requested() == BindlessRepeat::Mode::Off || BindlessHeapStages(shaders) == 0u) return false;
+    repeat.emplace(context, *record.recorder, shaders, DescribeTargets(state));
+    repeat->NoteStores(*record.resources);
+    if (!record.pipeline->MasksStencilReplayPasses(state)) repeat->Refuse(BindlessRepeat::Reason::FixedMasks);
+    if (std::ranges::any_of(state.colors, &ColorTarget::UnclampedBlend)) repeat->Refuse(BindlessRepeat::Reason::BlendsInShader);
+    if (record.recorder->CountingSamples() && (!record.recorder->QueuesSampleDumps() || !record.stencilReplay.empty())) repeat->Refuse(BindlessRepeat::Reason::SampleCount);
+    return repeat->Repeats();
+}
+
+void recordTrials(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawTimer& timer, BindlessRepeat& repeat) {
+    const auto trial = WithoutWrites(state);
+    const auto* const masked = std::exchange(record.masked, nullptr);
+    record.trial = &repeat;
+    double waitedMs = 0;
+    do {
+        DrawOutcome outcome;
+        recordDraw(context, trial, draw, shaders, inputs, record, outcome, timer, waitedMs, nullptr);
+    } while (repeat.Again());
+    record.trial = nullptr;
+    record.masked = masked;
+}
+
+void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace) {
+    std::optional<BindlessRepeat> repeat;
+    if (beginRepeat(context, state, shaders, record, repeat)) {
+        recordTrials(context, state, draw, shaders, inputs, record, timer, *repeat);
+        repeat.reset();
+    }
+    const bool trial = record.trial != nullptr;
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
@@ -4117,7 +4150,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
     const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u, fenced, passAccess, parallelThis);
-    if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
+    if (record.spaceKeep != nullptr && !trial) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
     outcome.passContinued = continued;
@@ -4167,7 +4200,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             pushBytes = &movedPush;
         }
     }
-    const bool keptCells = recorder->CountingSamples() && recorder->CellsAvailable();
+    const bool keptCells = !trial && recorder->CountingSamples() && recorder->CellsAvailable();
     const auto keptSink = record.pipeline->CountsKeptPixels() && !keptCells ? KeptPixelSink(context) : nullptr;
     if (keptSink != nullptr) recorder->Keep(keptSink);
     const auto recordPassOpen = [&](CommandState& rec, bool secondaryContents) {
@@ -4266,18 +4299,19 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
     }
     noteDrawFaultToken(context, *recorder, cb, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), record.indirect != nullptr ? record.indirect->args : nullptr);
-    if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
+    if (trial) Require(recorder->NoteUncountedDraw(cb), "a trial draw is counted by the title's own sample count");
+    if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, !trial);
     else {
         recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, recorder->CountingSamples(), pushBytes, pushStages);
         for (const auto& [reference, pipeline] : record.stencilReplay) recorder->Keep(pipeline);
     }
     if (record.pipeline->SplitsFaces()) {
         record.pipeline->ContinueBackFaces(rec, state, record.masked);
-        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
+        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, !trial);
     }
     if (record.pipeline->SplitsSecondChannel()) {
         record.pipeline->ContinueSecondChannel(rec, state, record.masked);
-        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, secondChannelSampled(context, *recorder, cb, state, draw, shaders));
+        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, !trial && secondChannelSampled(context, *recorder, cb, state, draw, shaders));
     }
     };
     if (parallelThis) {
@@ -4339,6 +4373,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     recorder->LeaveRenderPassOpen(passKey, drawTiming, fenced, passAccess, std::move(storeProxies), parallelThis);
     timer.phase(PhaseRecord);
+    if (trial) {
+        record.trial->Wait();
+        return;
+    }
     keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get());
     timer.phase(PhaseKeep);
     if (!record.staged.empty()) {
@@ -4348,6 +4386,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             recorder->Keep(write.temporary);
         }
     }
+    if (repeat.has_value()) static_cast<void>(repeat->Again());
     if (record.waited) {
         // The wait the dispatch path makes for such work (source 3, "address-based"): the
         // write-back runs before the next packet, so the CPU never reads copied results or
@@ -5814,6 +5853,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         Require(recorder != nullptr, "a bindless image draw needs the recorder");
         static_cast<void>(serveBindlessTables(context, *recorder, shaders));
         if (!recorded) heldRing = context.bindlessTable->HoldRing();
+        if (BindlessRepeat::Requested() != BindlessRepeat::Mode::Off) BindlessRepeat::NoteSynchronousDraw();
     }
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {

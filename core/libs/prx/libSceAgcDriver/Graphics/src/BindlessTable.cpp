@@ -235,6 +235,8 @@ void BindlessTable::drain(const std::shared_ptr<Rings>& rings, const std::shared
     ++rings->drained;
     if (const auto found = rings->batches.find(drained.get()); found != rings->batches.end()) {
         if (found->second <= rings->presentedThrough) rings->lateMisses += decoded.written;
+        if (decoded.written != 0u) rings->missesByBatch[found->second] += decoded.written;
+        if (rings->missesByBatch.size() > CountedBatches) rings->missesByBatch.erase(rings->missesByBatch.begin());
         rings->batches.erase(found);
     }
     if (decoded.dropped != 0u) rings->clearSeen = true;
@@ -276,6 +278,13 @@ void BindlessTable::MarkPresented(std::uint64_t through) {
 void BindlessTable::ForgetReportedMisses() {
     std::lock_guard lock(rings->mutex);
     rings->clearSeen = true;
+}
+
+std::uint64_t BindlessTable::MissesSince(std::uint64_t batch) const {
+    std::lock_guard lock(rings->mutex);
+    std::uint64_t misses = 0;
+    for (auto counted = rings->missesByBatch.lower_bound(batch); counted != rings->missesByBatch.end(); ++counted) misses += counted->second;
+    return misses;
 }
 
 std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {

@@ -3628,6 +3628,24 @@ std::shared_ptr<const ShaderRegistry> Driver::RegisteredShaders() {
     return shaders;
 }
 
+std::uint64_t Driver::RegisteredProgramContent(std::uint64_t address) {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return 0;
+    const std::shared_ptr<const ShaderRegistry> registry = shaders;
+    lock.unlock();
+    auto found = registry->upper_bound(address);
+    if (found == registry->begin()) return 0;
+    --found;
+    std::uint64_t content = 0;
+    for (const auto& snapshot : found->second) {
+        const auto code = std::as_bytes(std::span(snapshot->code.data(), snapshot->code.size()));
+        if (address - snapshot->codeAddress >= code.size()) continue;
+        content = 0xcbf29ce484222325ull;
+        for (const auto byte : code) content = (content ^ std::to_integer<std::uint64_t>(byte)) * 0x100000001b3ull;
+    }
+    return content;
+}
+
 void Driver::RegisterShader(const Shader* shader) {
     BindTitleThread();
     PerformanceContext timingContext(FrameTiming::Preparation());

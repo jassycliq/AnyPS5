@@ -158,6 +158,7 @@ public:
     static std::uint64_t DrawCacheBytes();
     static ShaderMemory::PendingWrite QueryPendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
     std::shared_ptr<const ShaderRegistry> RegisteredShaders();
+    std::uint64_t RegisteredProgramContent(std::uint64_t address);
     static void SetCaptureCheckHook(void (*hook)());
     static void SetDrawEntryHook(void (*hook)());
     static void NotePendingWaitForTest(std::span<const std::uint32_t> packet);

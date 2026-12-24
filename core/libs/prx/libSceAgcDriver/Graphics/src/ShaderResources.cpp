@@ -9996,6 +9996,19 @@ void ShaderResources::StorageImages(std::vector<std::pair<VkImage, bool>>& out) 
     }
 }
 
+ShaderResources::StoredSurfaces ShaderResources::Stores() const {
+    StoredSurfaces stored;
+    for (std::size_t index = 0; index < storageTextures.size(); ++index) {
+        if (storageTextures[index] == nullptr || !storageWritten[index]) continue;
+        if (stored.images++ == 0u) stored.image = storageTextures[index]->Descriptor();
+    }
+    for (const auto& range : guestMemory.Writes()) {
+        if (stored.buffers++ == 0u) stored.buffer = range;
+        stored.readBack = stored.readBack || std::ranges::find(writeOnlyRanges, range) == writeOnlyRanges.end();
+    }
+    return stored;
+}
+
 bool ShaderResources::HasCachedStorageImages() const {
     if (std::any_of(storageTextures.begin(), storageTextures.end(), [](const auto& image) { return image != nullptr && !image->Cached(); })) return false;
     return std::none_of(textures.begin(), textures.end(), [](const auto& texture) { return texture != nullptr && texture->StorageSource() != nullptr && !texture->StorageSource()->Cached(); });

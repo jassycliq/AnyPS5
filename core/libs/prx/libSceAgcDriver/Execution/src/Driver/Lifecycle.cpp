@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessRepeat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
@@ -294,6 +295,7 @@ Driver::Driver() {
     static_cast<void>(GuestMemory::TrackerGeneration());
     ShaderMemory::SetWaitedMsProvider(&Graphics::Recorder::ThreadWaitedMs);
     GuestMemory::SetWaitedMsProvider(&Graphics::Recorder::ThreadWaitedMs);
+    if (Graphics::BindlessRepeat::Requested() != Graphics::BindlessRepeat::Mode::Off) Graphics::BindlessRepeat::NameProgramsWith([](std::uint64_t address) { return Driver::Get().RegisteredProgramContent(address); });
     try {
         LibcRegisterShutdown_nid_postfix([] { Driver::Get().Shutdown(); });
     } catch (...) {

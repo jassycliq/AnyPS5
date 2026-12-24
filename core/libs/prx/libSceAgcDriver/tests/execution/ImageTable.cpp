@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessRepeat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -389,6 +390,19 @@ alignas(256) constexpr std::array<std::uint32_t, 37> RuntimePointerCode{
     0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u, 0x01090401u, 0x7e120202u, 0x34101286u,
     0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
+
+template <std::size_t CodeWords, std::size_t ExtraWords>
+constexpr std::array<std::uint32_t, CodeWords + ExtraWords> BeforeEnd(const std::array<std::uint32_t, CodeWords>& code, const std::array<std::uint32_t, ExtraWords>& extra) {
+    std::array<std::uint32_t, CodeWords + ExtraWords> joined{};
+    std::copy(code.begin(), code.end() - 1, joined.begin());
+    std::copy(extra.begin(), extra.end(), joined.begin() + (CodeWords - 1u));
+    joined.back() = code.back();
+    return joined;
+}
+
+constexpr std::uint32_t RepeatCounterWord = 1023;
+alignas(256) constexpr auto RepeatAtomicCode = BeforeEnd(RuntimePointerCode, std::array<std::uint32_t, 3>{0x7e140281u, 0xe0c80ffcu, 0x80070a00u});
+alignas(256) constexpr auto RepeatReadBackCode = BeforeEnd(RuntimePointerCode, std::array<std::uint32_t, 6>{0xe0300ffcu, 0x80070a00u, 0xbf8c0000u, 0x4a141481u, 0xe0700ffcu, 0x80070a00u});
 
 alignas(256) constexpr std::array<std::uint32_t, 30> SplitRecordCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
@@ -855,6 +869,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     StderrCapture capture;
     try {
         device.Dispatch(result, groups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(span.data()));
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         device.WaitIdle();
     } catch (...) {
         static_cast<void>(capture.Finish());
@@ -3944,6 +3959,14 @@ alignas(256) constexpr std::array<std::uint32_t, 15> PixelTableCode{
 constexpr std::uint32_t TargetWidth = 64;
 constexpr std::uint32_t TargetHeight = 32;
 alignas(256) std::array<std::byte, TargetWidth * TargetHeight * 4> Pixels{};
+template <class Element>
+std::span<Element> ResidentBlock() {
+    constexpr std::uintptr_t Bytes = 65536;
+    static std::array<std::byte, 2 * Bytes> storage{};
+    return {reinterpret_cast<Element*>((reinterpret_cast<std::uintptr_t>(storage.data()) + Bytes - 1u) & ~(Bytes - 1u)), Bytes / sizeof(Element)};
+}
+const auto ResidentPixels = ResidentBlock<std::array<std::uint8_t, 4>>();
+const auto ResidentDepth = ResidentBlock<float>();
 alignas(256) std::array<std::uint32_t, 4 * 4> VertexResults{};
 alignas(256) std::array<std::uint32_t, 8> PixelResults{};
 alignas(256) std::array<std::uint32_t, 4 * 4> GraphicsTable{};
@@ -4239,7 +4262,7 @@ struct PixelDraw {
     std::uint32_t quadBroadcasts = 0;
 };
 
-PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, std::optional<bool> heap = std::nullopt) {
+PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, std::optional<bool> heap = std::nullopt, bool resident = false) {
     auto target = device.Target();
     if (heap.has_value()) target.bindlessImages = *heap;
     std::fill(Pixels.begin(), Pixels.end(), std::byte{0xa5});
@@ -4296,6 +4319,21 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     state.blend.colorWriteMask = 15;
+    if (resident) {
+        std::ranges::fill(ResidentPixels, std::array<std::uint8_t, 4>{0xa5u, 0xa5u, 0xa5u, 0xa5u});
+        std::ranges::fill(ResidentDepth, 1.0f);
+        state.color.address = state.color.surfaceAddress = reinterpret_cast<std::uintptr_t>(ResidentPixels.data());
+        state.color.bytes = ResidentPixels.size_bytes();
+        state.color.tileMode = AgcDriver::Graphics::ColorTileMode::RenderTarget;
+        state.colors = {state.color};
+        state.depth = AgcDriver::Graphics::DepthTarget{reinterpret_cast<std::uintptr_t>(ResidentDepth.data()), 0, {TargetWidth, TargetHeight}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+        state.depthTest = state.depthWrite = true;
+        state.depthCompare = VK_COMPARE_OP_LESS;
+        state.blend.blendEnable = VK_TRUE;
+        state.blend.srcColorBlendFactor = state.blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        state.blend.srcAlphaBlendFactor = state.blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        state.blend.colorBlendOp = state.blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
     state.blends = {state.blend};
     state.blendConstants = {};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
@@ -4449,6 +4487,98 @@ void RunPixelRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
         Require(service.Totals().misses - before.misses <= 2u, what + ": more than its 2 T#s missed");
     }
     std::puts("runtime image address pixel: T#s behind a waterfall pointer are served through the miss ring");
+}
+
+void RunRepeatTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::BindlessRepeat;
+    const auto mode = BindlessRepeat::Requested();
+    Require(mode == BindlessRepeat::Mode::Repeat || mode == BindlessRepeat::Mode::Count, "bindless repeat: run this with APS5_BINDLESS_REPEAT=1 or count");
+    const bool repeats = mode == BindlessRepeat::Mode::Repeat;
+    std::uint64_t again = 0;
+    std::uint64_t left = 0;
+    const auto requireCounts = [&](bool complete, const std::string& what) {
+        if (complete) ++again;
+        else ++left;
+        Require(BindlessRepeat::RunsAgain() == again && BindlessRepeat::JobsLeft() == left, what + ": " + std::to_string(BindlessRepeat::RunsAgain()) + " runs again and " + std::to_string(BindlessRepeat::JobsLeft()) + " jobs left with missing images, expected " + std::to_string(again) + " and " + std::to_string(left));
+    };
+    const auto run = [&](const auto& code, std::uint32_t groups, std::uint32_t entry) {
+        const auto palette = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Root.data())) + PaletteOffset + entry * 32u;
+        for (std::uint32_t copy = 0; copy < 2u; ++copy) {
+            Keys[60u + copy * 2u] = static_cast<std::uint32_t>(palette);
+            Keys[61u + copy * 2u] = static_cast<std::uint32_t>(palette >> 32u);
+        }
+        auto outcome = RunPointer(device, code, groups);
+        Require(outcome.bindlessHeap && !Faulted(outcome), "bindless repeat: the dispatch did not use the bindless heap or faulted:\n" + outcome.log);
+        return outcome;
+    };
+    const auto otherFloat = [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(OtherFloatTexels[x]); };
+    const auto uintTexel = [](std::uint32_t x) { return UintTexels[x]; };
+    const auto sintTexel = [](std::uint32_t x) { return static_cast<std::uint32_t>(SintTexels[x]); };
+    Fill();
+    std::fill(Root.begin(), Root.end(), 0u);
+    SetEntry(0, Image(FloatTexels.data(), Format32Float));
+    SetEntry(1, Image(UintTexels.data(), Format32UInt));
+    SetEntry(2, Image(SintTexels.data(), Format32SInt));
+    SetEntry(8, Image(OtherFloatTexels.data(), Format32Float));
+    SetEntry(16, Image(UintTexels.data(), Format32SInt));
+    Keys = {};
+    for (std::uint32_t group = 0; group < 3u; ++group) Keys[group] = group;
+    PixelRegistration registeredRoot(Root.data(), Root.size() * sizeof(std::uint32_t)), registeredKeys(Keys.data(), sizeof(Keys));
+    expectBindlessTables = false;
+
+    const auto first = run(RuntimePointerCode, 3u, 0u);
+    if (repeats) {
+        RequireRed(first, 0u, Lanes, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); }, "bindless repeat: first dispatch, float image");
+        RequireRed(first, 1u, Lanes, uintTexel, "bindless repeat: first dispatch, uint image");
+        RequireRed(first, 2u, Lanes, sintTexel, "bindless repeat: first dispatch, sint image");
+    } else {
+        Require(Zeros(first), "bindless repeat: a dispatch that is only counted did not read zeros from its missing images");
+    }
+    requireCounts(repeats, "bindless repeat: first dispatch");
+
+    const auto counted = run(RepeatAtomicCode, 1u, 8u);
+    Require(Zeros(counted) && Output[RepeatCounterWord] == 0xdeadbeefu + Lanes, "bindless repeat: a dispatch with an atomic did not run exactly once: its counter is " + Hex(Output[RepeatCounterWord]));
+    requireCounts(false, "bindless repeat: dispatch with an atomic");
+    RequireRed(run(RepeatAtomicCode, 1u, 8u), 0u, Lanes, otherFloat, "bindless repeat: second dispatch with an atomic");
+
+    Require(Zeros(run(RepeatReadBackCode, 1u, 16u)), "bindless repeat: a dispatch that reads what it stores ran again");
+    requireCounts(false, "bindless repeat: dispatch that reads what it stores");
+    RequireRed(run(RepeatReadBackCode, 1u, 16u), 0u, Lanes, uintTexel, "bindless repeat: second dispatch that reads what it stores");
+    expectBindlessTables = true;
+
+    alignas(256) static std::array<std::uint32_t, 8> pointers{};
+    FillSampleTextures();
+    const auto table = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(SampleTable.data()));
+    for (std::uint32_t copy = 0; copy < 2u; ++copy) {
+        pointers[copy * 2u] = static_cast<std::uint32_t>(table);
+        pointers[copy * 2u + 1u] = static_cast<std::uint32_t>(table >> 32u);
+    }
+    const auto scale = 1.0f / static_cast<float>(SampleSize);
+    PixelRegistration registeredTable(SampleTable.data(), sizeof(SampleTable)), registeredPixels(ResidentPixels.data(), ResidentPixels.size_bytes()), registeredDepth(ResidentDepth.data(), ResidentDepth.size_bytes());
+    const auto drawn = DrawPixelTable(device, PixelRuntimePointerCode, pointers, 0u, SamplePointSampler, scale, scale, std::nullopt, true);
+    RequirePixelHeap(drawn, "bindless repeat: first draw", device);
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(ResidentPixels.data()), ResidentPixels.size_bytes(), nullptr, "bindless repeat test");
+        device.WaitIdle();
+    }
+    if (repeats) {
+        for (std::uint32_t texture = 0; texture < 2u; ++texture) {
+            const std::array<std::uint8_t, 4> once{static_cast<std::uint8_t>(0xa5u + SampleLevelMark(0)), static_cast<std::uint8_t>(0xa5u + SampleTextureMark(texture)), 0xa5u + 7u, 255u};
+            const auto pixels = std::count(ResidentPixels.begin(), ResidentPixels.end(), once);
+            Require(pixels == TargetWidth * TargetHeight / 2u, "bindless repeat: " + std::to_string(pixels) + " pixels hold texture " + std::to_string(texture) + " added once over the target, expected half of them");
+        }
+    }
+    requireCounts(repeats, "bindless repeat: first draw");
+
+    AgcDriver::Graphics::State state{};
+    state.depthWrite = true;
+    state.stencilFront.writeMask = state.stencilBack.writeMask = 0xffu;
+    state.blends.resize(2);
+    for (auto& blend : state.blends) blend.colorWriteMask = 15;
+    const auto masked = AgcDriver::Graphics::WithoutWrites(state);
+    Require(!masked.depthWrite && masked.stencilFront.writeMask == 0u && masked.stencilBack.writeMask == 0u && masked.blends[0].colorWriteMask == 0u && masked.blends[1].colorWriteMask == 0u, "bindless repeat: a trial draw may write its targets");
+    std::puts(repeats ? "bindless repeat: jobs with missing images ran again, except those that would count twice" : "bindless repeat: jobs with missing images were counted and ran once");
 }
 
 void RunPixelRefusalTests(AgcDriver::VulkanDevice& device) {
@@ -4983,6 +5113,10 @@ int main(int argc, char** argv) {
         if (BindlessHeap() && !device->BindlessImagesEnabled()) {
             std::puts("image table: skipped, the device lacks the descriptor indexing features for the bindless descriptor heap");
             return VulkanTestSkipped;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--repeat") == 0) {
+            RunRepeatTests(*device);
+            return 0;
         }
         if (BindlessHeap() && device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
             std::puts("image table: skipped, unproven on CPU Vulkan (llvmpipe) with the bindless heap: it faults on a raw-address load that no invocation takes (issue #29543)");

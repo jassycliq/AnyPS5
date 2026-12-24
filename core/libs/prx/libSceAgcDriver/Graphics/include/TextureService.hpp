@@ -257,6 +257,10 @@ public:
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);
     std::optional<std::string> TakeLateBindingLine(std::uint64_t nowNanoseconds);
     void NotePresent(Recorder& recorder);
+    std::uint64_t Frame() const {
+        std::lock_guard lock(mutex);
+        return frame;
+    }
 
 private:
     enum class TableState { Queued, Reading, Prepared, Done };

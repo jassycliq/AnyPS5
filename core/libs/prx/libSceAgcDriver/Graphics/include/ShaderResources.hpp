@@ -442,6 +442,14 @@ public:
     bool ReadsImage(const StorageTexture* image) const;
     bool ReadsImageRange(std::uint64_t address, std::size_t bytes) const;
     bool HasCachedStorageImages() const;
+    struct StoredSurfaces {
+        std::size_t images = 0;
+        std::size_t buffers = 0;
+        GuestTextureResource image{};
+        std::pair<std::uint64_t, std::uint64_t> buffer{};
+        bool readBack = false;
+    };
+    StoredSurfaces Stores() const;
     bool HoldsReleasedTexture() const;
     std::uint32_t TableElements() const { return tableElements[0] + tableElements[1]; }
     const std::vector<std::uint32_t>& LayoutKey() const { return layoutKey; }

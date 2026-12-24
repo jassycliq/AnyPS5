@@ -76,6 +76,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessRepeat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
@@ -6924,7 +6925,7 @@ VulkanDevice::DispatchMoveCount VulkanDevice::DispatchMoveCounts() {
 }
 
 bool VulkanDevice::DispatchRecipes() {
-    static const bool noDispatchRecipe = std::getenv("APS5_NO_DISPATCH_RECIPE") != nullptr;
+    static const bool noDispatchRecipe = std::getenv("APS5_NO_DISPATCH_RECIPE") != nullptr || Graphics::BindlessRepeat::Requested() != Graphics::BindlessRepeat::Mode::Off;
     return !noDispatchRecipe;
 }
 
@@ -7164,12 +7165,43 @@ std::shared_ptr<RecipeHit> VulkanDevice::PrepareRecipe(const std::shared_ptr<con
     return hit;
 }
 
+namespace {
+
+bool repeatsForImages(const ShaderRecompiler::RecompileResult& shader) {
+    return shader.bindlessHeap && Graphics::BindlessRepeat::Requested() != Graphics::BindlessRepeat::Mode::Off;
+}
+
+}
+
+VulkanDevice::IndirectOutcome VulkanDevice::untilNoImageIsMissing(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, std::string work, const std::function<IndirectOutcome(bool)>& run) {
+    std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0, nullptr, programAddress}}};
+    const auto context = graphicsContext();
+    Graphics::BindlessRepeat repeat(context, *state->recorder, shaders, std::move(work));
+    if (splitSlice.has_value()) repeat.Refuse(Graphics::BindlessRepeat::Reason::SplitPart);
+    struct Current {
+        Graphics::BindlessRepeat*& current;
+        ~Current() { current = nullptr; }
+    } scope{repeated};
+    repeated = &repeat;
+    const auto outcome = run(true);
+    while (repeat.Again()) static_cast<void>(run(false));
+    return outcome;
+}
+
 void VulkanDevice::Dispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t programAddress, std::shared_ptr<PreparedDispatch> prepared, std::shared_ptr<const Recipe>* recipe, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews, std::optional<std::uint64_t> borderColorTable) {
-    static_cast<void>(dispatch(shader, x, y, z, 0, snapshots, programAddress, std::move(prepared), recipe, {}, htileClear, registeredImageViews, borderColorTable));
+    const auto run = [&](bool first) {
+        return dispatch(shader, x, y, z, 0, snapshots, programAddress, first ? std::move(prepared) : nullptr, first ? recipe : nullptr, {}, htileClear, registeredImageViews, borderColorTable);
+    };
+    static_cast<void>(repeatsForImages(shader) ? untilNoImageIsMissing(shader, programAddress, std::to_string(x) + "x" + std::to_string(y) + "x" + std::to_string(z) + " groups", run) : run(true));
 }
 
 VulkanDevice::IndirectOutcome VulkanDevice::DispatchIndirect(const ShaderRecompiler::RecompileResult& shader, std::uint64_t arguments, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t programAddress, std::shared_ptr<PreparedDispatch> prepared, std::shared_ptr<const Recipe>* recipe, const std::array<std::uint32_t, 3>& threadGroup, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews, std::optional<std::uint64_t> borderColorTable) {
-    return dispatch(shader, 0, 0, 0, arguments, snapshots, programAddress, std::move(prepared), recipe, threadGroup, std::nullopt, registeredImageViews, borderColorTable);
+    const auto run = [&](bool first) {
+        return dispatch(shader, 0, 0, 0, arguments, snapshots, programAddress, first ? std::move(prepared) : nullptr, first ? recipe : nullptr, threadGroup, std::nullopt, registeredImageViews, borderColorTable);
+    };
+    return repeatsForImages(shader) ? untilNoImageIsMissing(shader, programAddress, "indirect", run) : run(true);
 }
 
 void VulkanDevice::decideIndirect(RecordedDispatch& record, IndirectOutcome& outcome, char* groupsText) {
@@ -7371,6 +7403,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         recordStep(PhaseRecordBindlessLock);
         Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
+        if (repeated != nullptr) repeated->NoteStores(resources);
         recordStep(PhaseRecordBindless);
     }
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinearTouching("dispatch access", touches, resources.HoldsLease()));

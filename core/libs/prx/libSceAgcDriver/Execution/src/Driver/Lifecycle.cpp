@@ -340,6 +340,10 @@ void Driver::WaitIdle() {
         rethrowFailure();
         checkStopping();
     }
+    waitVulkanIdle();
+}
+
+void Driver::waitVulkanIdle() {
     std::exception_ptr waitFailure;
     {
         std::lock_guard gpuLock(GuestMemory::GpuMutex());

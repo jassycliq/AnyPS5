@@ -178,6 +178,7 @@ private:
     Driver();
     void rethrowFailure() const;
     void raiseIndirectFault();
+    void waitVulkanIdle();
     void checkStopping() const;
     std::uint32_t reserveEopFlip(const FlipInfo& info, std::uint32_t token);
     static bool& onWorkerThread();

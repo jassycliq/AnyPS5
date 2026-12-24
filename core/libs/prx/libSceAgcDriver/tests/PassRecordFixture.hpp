@@ -93,6 +93,7 @@ public:
     }
 
     void Inputs(std::string_view line) { inputs << line << "\n"; }
+    void NextFrame() { ++frame; }
 
     void Finish(const std::string& digest) {
         lines << "{\"kind\":\"end\",\"frames\":1,\"digest\":\"" << digest << "\"}\n";
@@ -121,7 +122,7 @@ private:
             pages.write(reinterpret_cast<const char*>(words.data()), sizeof(words));
             ++count;
         }
-        lines << "{\"pass\":\"" << id << "\",\"kind\":\"" << kind << "\",\"frame\":0" << fields << ",\"pages\":" << count << ",\"pages_at\":" << listed << ",\"digest\":\"0\"}\n";
+        lines << "{\"pass\":\"" << id << "\",\"kind\":\"" << kind << "\",\"frame\":" << frame << fields << ",\"pages\":" << count << ",\"pages_at\":" << listed << ",\"digest\":\"0\"}\n";
         listed += count;
     }
 
@@ -131,6 +132,7 @@ private:
     std::ofstream lines;
     std::ofstream pages;
     std::ofstream inputs;
+    std::uint64_t frame = 0;
     std::uint64_t groups = 0;
     std::uint64_t listed = 0;
 };

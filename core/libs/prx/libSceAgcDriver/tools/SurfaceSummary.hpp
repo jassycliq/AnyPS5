@@ -60,11 +60,38 @@ struct Finding {
     double share = 0.0;
 };
 
+struct SurfaceDetail {
+    std::uint32_t samplesPerCellSide = 4;
+    std::uint32_t mostSlices = 8;
+};
+
+struct ViewDifference {
+    double share = 0.0;
+    double brighterInSecond = 0.0;
+    std::array<double, 4> box{};
+    std::array<std::array<double, 4>, 2> means{};
+};
+
+struct WordsApart {
+    std::uint64_t words = 0;
+    std::uint64_t changed = 0;
+    std::uint64_t apart = 0;
+
+    void Add(std::span<const std::byte> first, std::span<const std::byte> second, float ratio);
+};
+
+struct BufferPiece {
+    std::uint64_t offset = 0;
+    std::uint64_t bytes = 0;
+};
+
 std::optional<std::vector<std::array<float, 4>>> ReadGrid(const SampledSurface& surface, std::uint32_t columns, std::uint32_t rows, const ReadMemory& read);
-std::optional<SurfaceSummary> SummarizeSurface(const SampledSurface& surface, const ReadMemory& read);
+std::optional<SurfaceSummary> SummarizeSurface(const SampledSurface& surface, const ReadMemory& read, const SurfaceDetail& detail = {});
+std::vector<BufferPiece> PiecesOf(std::uint64_t bytes);
 std::optional<WordSummary> SummarizeWords(std::uint64_t address, std::uint64_t bytes, const ReadMemory& read);
 std::vector<Finding> CompareSummaries(const SurfaceSummary& first, const SurfaceSummary& second);
 std::vector<Finding> CompareSummaries(const WordSummary& first, const WordSummary& second);
+ViewDifference CompareViews(const SurfaceSummary& first, const SurfaceSummary& second, float ratio);
 
 }
 

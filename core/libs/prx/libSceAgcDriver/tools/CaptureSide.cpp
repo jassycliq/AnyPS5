@@ -13,16 +13,6 @@ constexpr std::uint64_t PageBytes = 4096;
 constexpr std::uint64_t WriterBlockBytes = 64u * 1024u;
 constexpr std::size_t MostPages = 256;
 
-std::string keyOf(const SlotSource& source) {
-    std::string key;
-    if (const auto* const words = std::get_if<ImageWords>(&source)) {
-        for (const auto word : *words) key += std::to_string(word) + ",";
-    } else if (const auto* const target = std::get_if<TargetSurface>(&source)) {
-        key = target->format.name + "," + std::to_string(target->address) + "," + std::to_string(target->width) + "," + std::to_string(target->height) + "," + std::to_string(target->layout.Bytes());
-    }
-    return key;
-}
-
 SampledSurface texelsOf(const TargetSurface& target) {
     SampledSurface texels{target.width, target.height, 1, target.format.bytes, static_cast<std::uint32_t>(target.format.channelBits.size()), {}, {}};
     texels.find = [axes = target.layout.AxisOffsets(), address = target.address](std::uint32_t x, std::uint32_t y, std::uint32_t) { return std::optional(SurfaceTexel{address + axes.Offset(x, y), 0}); };
@@ -74,8 +64,22 @@ std::pair<std::uint64_t, std::uint64_t> spanOf(const SampledSurface& texels) {
 
 }
 
-CaptureSide::CaptureSide(const std::filesystem::path& recordDirectory, const std::filesystem::path& captureDirectory) : record(recordDirectory), inputs(recordDirectory / "inputs.jsonl"), capture(captureDirectory), memory(capture, recordDirectory) {
-    for (const auto& pass : record.Passes()) {
+std::string KeyOf(const SlotSource& source) {
+    std::string key;
+    if (const auto* const words = std::get_if<ImageWords>(&source)) {
+        for (const auto word : *words) key += std::to_string(word) + ",";
+    } else if (const auto* const target = std::get_if<TargetSurface>(&source)) {
+        key = target->format.name + "," + std::to_string(target->address) + "," + std::to_string(target->width) + "," + std::to_string(target->height) + "," + std::to_string(target->layout.Bytes());
+    } else if (const auto* const piece = std::get_if<MemoryPiece>(&source)) {
+        key = std::to_string(piece->address) + "+" + std::to_string(piece->bytes);
+    } else {
+        for (const auto page : std::get<PageList>(source)) key += std::to_string(page) + ";";
+    }
+    return key;
+}
+
+Recording::Recording(const std::filesystem::path& record, const std::filesystem::path& captureDirectory) : passes(record), inputs(record / "inputs.jsonl"), capture(captureDirectory) {
+    for (const auto& pass : passes.Passes()) {
         for (const auto& page : pass.pages) {
             auto& entries = writers[page.address / WriterBlockBytes];
             if (entries.empty() || entries.back() != pass.index) entries.push_back(static_cast<std::uint32_t>(pass.index));
@@ -83,29 +87,35 @@ CaptureSide::CaptureSide(const std::filesystem::path& recordDirectory, const std
     }
 }
 
-ReadMemory CaptureSide::readerAt(std::uint64_t group) {
+CaptureSide::CaptureSide(std::shared_ptr<const Recording> source, const std::filesystem::path& content, const SurfaceDetail& detail) : recording(std::move(source)), memory(recording->capture, content), detail(detail) {}
+
+ReadMemory CaptureSide::ReaderAt(std::uint64_t group) {
     return [this, group](std::uint64_t address, std::size_t bytes) -> std::optional<std::vector<std::byte>> {
         if (memory.Held(address, bytes) < bytes) return std::nullopt;
         return memory.Read(group, address, bytes);
     };
 }
 
-std::optional<std::size_t> CaptureSide::writerOf(std::uint64_t address, std::uint64_t bytes, std::size_t entries) const {
+std::optional<std::size_t> CaptureSide::Writer(const MemoryPiece& piece, std::size_t entries) const {
     std::optional<std::size_t> last;
-    if (bytes == 0) return last;
-    for (auto block = address / WriterBlockBytes; block <= (address + bytes - 1u) / WriterBlockBytes; ++block) {
-        const auto found = writers.find(block);
-        if (found == writers.end()) continue;
-        const auto next = std::ranges::lower_bound(found->second, entries, {}, [](std::uint32_t entry) { return static_cast<std::size_t>(entry); });
-        if (next != found->second.begin()) last = std::max(last, std::optional<std::size_t>(*std::prev(next)));
+    if (piece.bytes == 0) return last;
+    for (auto block = piece.address / WriterBlockBytes; block <= (piece.address + piece.bytes - 1u) / WriterBlockBytes; ++block) {
+        const auto found = recording->writers.find(block);
+        if (found == recording->writers.end()) continue;
+        const auto begin = std::max(piece.address, block * WriterBlockBytes);
+        const MemoryPiece part{begin, std::min(piece.address + piece.bytes, (block + 1u) * WriterBlockBytes) - begin};
+        for (auto next = std::ranges::lower_bound(found->second, entries, {}, [](std::uint32_t entry) { return static_cast<std::size_t>(entry); }); next != found->second.begin();) {
+            const std::size_t entry = *--next;
+            if (last && entry <= *last) break;
+            if (ChangesPages(recording->passes.Passes()[entry], part)) last = entry;
+        }
     }
     return last;
 }
 
 CaptureSide::KnownSurface* CaptureSide::surfaceOf(const SlotSource& source) {
-    const auto key = keyOf(source);
-    if (key.empty()) return nullptr;
-    const auto [found, added] = surfaces.try_emplace(key);
+    if (!std::holds_alternative<ImageWords>(source) && !std::holds_alternative<TargetSurface>(source)) return nullptr;
+    const auto [found, added] = surfaces.try_emplace(KeyOf(source));
     auto& known = found->second;
     if (!added) return &known;
     if (const auto* const target = std::get_if<TargetSurface>(&source)) {
@@ -124,24 +134,27 @@ CaptureSide::KnownSurface* CaptureSide::surfaceOf(const SlotSource& source) {
     return &known;
 }
 
-MemoryPiece CaptureSide::extentOf(const SlotSource& source) {
+MemoryPiece CaptureSide::Extent(const SlotSource& source) {
     if (const auto* const piece = std::get_if<MemoryPiece>(&source)) return *piece;
     const auto* const known = surfaceOf(source);
     return known == nullptr ? MemoryPiece{} : MemoryPiece{known->begin, known->end - known->begin};
 }
 
+bool CaptureSide::ChangesPages(const RecordedPass& pass, const MemoryPiece& piece) {
+    const auto first = std::ranges::lower_bound(pass.pages, piece.address / PageBytes * PageBytes, {}, &RecordedPage::address);
+    return first != pass.pages.end() && first->address < piece.address + piece.bytes;
+}
+
 bool CaptureSide::Changes(const RecordedPass& pass, const SlotSource& source) {
     if (const auto* const pages = std::get_if<PageList>(&source)) return !pages->empty();
-    const auto extent = extentOf(source);
-    const auto first = std::ranges::lower_bound(pass.pages, extent.address / PageBytes * PageBytes, {}, &RecordedPage::address);
-    return first != pass.pages.end() && first->address < extent.address + extent.bytes;
+    return ChangesPages(pass, Extent(source));
 }
 
 PageList CaptureSide::OtherPages(const RecordedPass& pass, const std::vector<SlotSource>& known) {
     PageList pages;
     for (const auto& page : pass.pages) pages.push_back(page.address);
     for (const auto& source : known) {
-        const auto extent = extentOf(source);
+        const auto extent = Extent(source);
         const auto first = std::ranges::lower_bound(pages, extent.address / PageBytes * PageBytes);
         pages.erase(first, std::lower_bound(first, pages.end(), extent.address + extent.bytes));
     }
@@ -155,10 +168,10 @@ SlotState CaptureSide::stateOf(const MemoryPiece& piece, const Moment& moment) {
     if (state.null) return state;
     state.bytes = memory.Held(piece.address, piece.bytes);
     if (state.bytes == 0) return state;
-    state.writer = writerOf(piece.address, state.bytes, moment.entries);
+    state.writer = Writer({piece.address, state.bytes}, moment.entries);
     auto& summary = pieces[{piece.address, state.bytes, state.writer}];
     if (summary == nullptr) {
-        if (auto words = SummarizeWords(piece.address, state.bytes, readerAt(moment.group))) summary = std::make_shared<const WordSummary>(*words);
+        if (auto words = SummarizeWords(piece.address, state.bytes, ReaderAt(moment.group))) summary = std::make_shared<const WordSummary>(*words);
     }
     state.words = summary;
     return state;
@@ -181,16 +194,31 @@ SlotState CaptureSide::stateOf(const PageList& pages, const Moment& moment) {
     return state;
 }
 
+SlotState CaptureSide::Shape(const SlotSource& source) {
+    if (const auto* const known = surfaceOf(source)) return known->shape;
+    SlotState state;
+    if (const auto* const pages = std::get_if<PageList>(&source)) {
+        state.address = pages->empty() ? 0 : pages->front();
+        state.bytes = pages->size() * PageBytes;
+    } else {
+        const auto& piece = std::get<MemoryPiece>(source);
+        state.address = piece.address;
+        state.bytes = piece.bytes;
+    }
+    state.null = state.address == 0 || state.bytes == 0;
+    return state;
+}
+
 SlotState CaptureSide::State(const SlotSource& source, const Moment& moment) {
     if (const auto* const piece = std::get_if<MemoryPiece>(&source)) return stateOf(*piece, moment);
     if (const auto* const pages = std::get_if<PageList>(&source)) return stateOf(*pages, moment);
     auto& known = *surfaceOf(source);
     auto state = known.shape;
     if (!known.texels.find) return state;
-    state.writer = writerOf(known.begin, known.end - known.begin, moment.entries);
+    state.writer = Writer({known.begin, known.end - known.begin}, moment.entries);
     const auto [found, added] = known.summaries.try_emplace(state.writer);
     if (added) {
-        if (auto summary = SummarizeSurface(known.texels, readerAt(moment.group))) found->second = std::make_shared<const SurfaceSummary>(std::move(*summary));
+        if (auto summary = SummarizeSurface(known.texels, ReaderAt(moment.group), detail)) found->second = std::make_shared<const SurfaceSummary>(std::move(*summary));
     }
     state.surface = found->second;
     return state;
@@ -199,7 +227,7 @@ SlotState CaptureSide::State(const SlotSource& source, const Moment& moment) {
 std::optional<std::vector<std::array<float, 4>>> CaptureSide::Picture(const SlotSource& source, const Moment& moment, std::uint32_t columns, std::uint32_t rows) {
     const auto* const known = surfaceOf(source);
     if (known == nullptr || !known->texels.find) return std::nullopt;
-    return ReadGrid(known->texels, columns, rows, readerAt(moment.group));
+    return ReadGrid(known->texels, columns, rows, ReaderAt(moment.group));
 }
 
 }

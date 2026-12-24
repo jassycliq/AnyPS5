@@ -1,13 +1,11 @@
 #include "CaptureSlots.hpp"
+#include "ComparisonReport.hpp"
 #include "FrameAlignment.hpp"
-#include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include <algorithm>
 #include <charconv>
-#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <future>
-#include <initializer_list>
 #include <iterator>
 #include <stdexcept>
 #include <string_view>
@@ -20,6 +18,12 @@ using AgcDriver::AlignedPair;
 using AgcDriver::CaptureSide;
 using AgcDriver::ComparedSlot;
 using AgcDriver::Finding;
+using AgcDriver::JsonCounts;
+using AgcDriver::JsonList;
+using AgcDriver::JsonPrograms;
+using AgcDriver::JsonQuoted;
+using AgcDriver::JsonReal;
+using AgcDriver::JsonState;
 using AgcDriver::Moment;
 using AgcDriver::RecordedPass;
 using AgcDriver::RecordedSubmission;
@@ -34,12 +38,8 @@ using Both = std::array<Value, 2>;
 
 constexpr Both<const char*> SideNames{"a", "b"};
 constexpr std::string_view OtherMemory = "other memory";
-constexpr std::size_t ListedPrograms = 8;
 constexpr std::size_t ListedReads = 32;
 constexpr std::size_t PassesPerNote = 200;
-constexpr std::uint32_t PictureWidth = 960;
-constexpr std::uint32_t PictureGap = 8;
-constexpr double ExposedShare = 0.995;
 
 struct Options {
     Both<std::filesystem::path> records;
@@ -94,52 +94,8 @@ std::optional<Options> parse(int argc, char** argv) {
     return options;
 }
 
-std::string jsonText(std::string_view text) {
-    std::string result = "\"";
-    for (const auto letter : text) {
-        if (letter == '"' || letter == '\\') result += '\\';
-        result += letter;
-    }
-    return result + "\"";
-}
-
-std::string realNumber(double value) {
-    char text[32];
-    std::snprintf(text, sizeof(text), "%.4g", value);
-    return text;
-}
-
-template <class Items, class Text>
-std::string listOf(const Items& items, const Text& text) {
-    std::string result = "[";
-    for (const auto& item : items) result += (result.size() == 1 ? "" : ",") + text(item);
-    return result + "]";
-}
-
-std::string countsOf(std::initializer_list<std::uint64_t> values) {
-    return listOf(values, [](std::uint64_t value) { return std::to_string(value); });
-}
-
-std::string programsOf(const std::set<std::string>& programs) {
-    const auto shown = std::next(programs.begin(), static_cast<std::ptrdiff_t>(std::min(programs.size(), ListedPrograms)));
-    return "\"program_count\":" + std::to_string(programs.size()) + ",\"programs\":" + listOf(std::vector<std::string>(programs.begin(), shown), jsonText);
-}
-
-std::string describe(const SlotState& state) {
-    if (state.null) return "null";
-    std::string text = "{\"address\":" + std::to_string(state.address);
-    if (state.surface != nullptr) {
-        const auto& surface = *state.surface;
-        text += ",\"size\":" + countsOf({state.size[0], state.size[1], state.size[2]}) + ",\"format\":" + jsonText(state.format) + ",\"mean\":" + listOf(std::span(surface.mean).first(surface.channels), realNumber);
-        text += ",\"zeros\":" + realNumber(surface.zeros) + ",\"not_numbers\":" + realNumber(surface.notNumbers) + ",\"flat_blocks\":" + countsOf({surface.flatBlocks, surface.blocks});
-    } else if (state.words != nullptr) {
-        text += ",\"bytes\":" + std::to_string(state.bytes) + ",\"words\":" + std::to_string(state.words->words) + ",\"zeros\":" + std::to_string(state.words->zeros) + ",\"not_numbers\":" + std::to_string(state.words->notNumbers);
-    }
-    return text + "}";
-}
-
 std::string describe(const Finding& finding) {
-    return "{\"is\":" + jsonText(finding.name) + ",\"in\":\"" + SideNames[finding.inSecond ? 1 : 0] + "\",\"share\":" + realNumber(finding.share) + "}";
+    return "{\"is\":" + JsonQuoted(finding.name) + ",\"in\":\"" + SideNames[finding.inSecond ? 1 : 0] + "\",\"share\":" + JsonReal(finding.share) + "}";
 }
 
 struct PassPair {
@@ -196,7 +152,7 @@ public:
         }
         std::string counted;
         for (std::size_t role = 0; role < roles.size(); ++role) counted += ",\"" + std::string(RoleNames[role]) + "\":" + std::to_string(roles[role]);
-        std::printf("{\"kind\":\"summary\",\"compared\":%zu,\"alike\":%zu%s,\"not_listed\":%zu,\"only_in\":%s,\"results\":%zu,\"unread\":%zu,\"first\":%s}\n", pairs.size(), pairs.size() - differ.size(), counted.c_str(), notListed, countsOf({unmatched[0], unmatched[1]}).c_str(), resultCount, unreadCount, jsonText(first).c_str());
+        std::printf("{\"kind\":\"summary\",\"compared\":%zu,\"alike\":%zu%s,\"not_listed\":%zu,\"only_in\":%s,\"results\":%zu,\"unread\":%zu,\"first\":%s}\n", pairs.size(), pairs.size() - differ.size(), counted.c_str(), notListed, JsonCounts({unmatched[0], unmatched[1]}).c_str(), resultCount, unreadCount, JsonQuoted(first).c_str());
         std::fflush(stdout);
         return differ.empty();
     }
@@ -214,10 +170,10 @@ private:
             for (const auto& [left, right] : submission.passes) addPair({submission.first->passes[left], submission.second->passes[right]});
         }
         std::ranges::sort(pairs, {}, [](const PassPair& pair) { return pair.passes[0]->index; });
-        const auto text = listOf(aligned, [](const AgcDriver::AlignedSubmission& submission) {
-            return "{\"a\":" + jsonText(submission.first->id) + ",\"b\":" + jsonText(submission.second->id) + ",\"passes\":" + countsOf({submission.first->passes.size(), submission.second->passes.size(), submission.passes.size()}) + ",\"likeness\":" + realNumber(submission.likeness) + "}";
+        const auto text = JsonList(aligned, [](const AgcDriver::AlignedSubmission& submission) {
+            return "{\"a\":" + JsonQuoted(submission.first->id) + ",\"b\":" + JsonQuoted(submission.second->id) + ",\"passes\":" + JsonCounts({submission.first->passes.size(), submission.second->passes.size(), submission.passes.size()}) + ",\"likeness\":" + JsonReal(submission.likeness) + "}";
         });
-        std::printf("{\"kind\":\"alignment\",\"submissions\":%s,\"only_in\":%s}\n", text.c_str(), countsOf({submissions[0].size() - aligned.size(), submissions[1].size() - aligned.size()}).c_str());
+        std::printf("{\"kind\":\"alignment\",\"submissions\":%s,\"only_in\":%s}\n", text.c_str(), JsonCounts({submissions[0].size() - aligned.size(), submissions[1].size() - aligned.size()}).c_str());
     }
 
     void addPair(const Both<const RecordedPass*>& passes) {
@@ -314,11 +270,11 @@ private:
         const auto origin = originOf(side, state);
         if (origin == Origin::Before) return "null";
         constexpr std::array<const char*, 5> Names{"before", "cpu", "alike", "differs", "unmatched"};
-        return "{\"pass\":" + jsonText(sides[side]->Record().Passes()[*state.writer].id) + ",\"is\":\"" + Names[static_cast<std::size_t>(origin)] + "\"}";
+        return "{\"pass\":" + JsonQuoted(sides[side]->Record().Passes()[*state.writer].id) + ",\"is\":\"" + Names[static_cast<std::size_t>(origin)] + "\"}";
     }
 
     std::string describe(const ComparedSlot& compared, bool read) const {
-        std::string text = "{\"name\":" + jsonText(compared.slot.name) + ",\"findings\":" + listOf(compared.findings, [](const Finding& finding) { return ::describe(finding); }) + ",\"a\":" + ::describe(compared.states[0]) + ",\"b\":" + ::describe(compared.states[1]);
+        std::string text = "{\"name\":" + JsonQuoted(compared.slot.name) + ",\"findings\":" + JsonList(compared.findings, [](const Finding& finding) { return ::describe(finding); }) + ",\"a\":" + JsonState(compared.states[0]) + ",\"b\":" + JsonState(compared.states[1]);
         if (read) text += ",\"written_by\":[" + describeOrigin(0, compared.states[0]) + "," + describeOrigin(1, compared.states[1]) + "]";
         return text + "}";
     }
@@ -348,7 +304,7 @@ private:
                 }
             }
         });
-        return "\"constants\":{\"words\":" + std::to_string(words) + ",\"zero_only_in\":" + countsOf({zeros[0], zeros[1]}) + ",\"not_number_only_in\":" + countsOf({notNumbers[0], notNumbers[1]}) + "},\"table_images\":" + countsOf({tables[0], tables[1]}) + ",\"null_table_images\":" + countsOf({nullImages[0], nullImages[1]});
+        return "\"constants\":{\"words\":" + std::to_string(words) + ",\"zero_only_in\":" + JsonCounts({zeros[0], zeros[1]}) + ",\"not_number_only_in\":" + JsonCounts({notNumbers[0], notNumbers[1]}) + "},\"table_images\":" + JsonCounts({tables[0], tables[1]}) + ",\"null_table_images\":" + JsonCounts({nullImages[0], nullImages[1]});
     }
 
     std::string describeUnmatchedWork(const PassPair& pair) const {
@@ -364,7 +320,7 @@ private:
                 ++count;
                 for (const auto& [stage, hash] : work[index].programs) programs.insert(stage + ":" + hash);
             }
-            if (count != 0) text += ",\"work_only_in_" + std::string(SideNames[side]) + "\":{\"work\":" + std::to_string(count) + "," + programsOf(programs) + "}";
+            if (count != 0) text += ",\"work_only_in_" + std::string(SideNames[side]) + "\":{\"work\":" + std::to_string(count) + "," + JsonPrograms(programs) + "}";
         }
         return text;
     }
@@ -372,10 +328,10 @@ private:
     void print(const DifferingPass& pass, Role role, const std::vector<ComparedSlot>& reads) {
         const auto& pair = *pass.pair;
         const auto& [first, second] = pair.passes;
-        std::string line = "{\"kind\":\"pass\",\"a\":" + jsonText(first->id) + ",\"b\":" + jsonText(second->id) + ",\"does\":" + jsonText(first->kind) + ",\"role\":" + jsonText(RoleNames[static_cast<std::size_t>(role)]);
-        line += ",\"work\":" + countsOf({first->work, second->work}) + ",\"skipped\":" + countsOf({first->skipped, second->skipped}) + ",\"changed_pages\":" + countsOf({first->pages.size(), second->pages.size()}) + "," + programsOf({first->programs.begin(), first->programs.end()}) + describeUnmatchedWork(pair);
-        line += ",\"results\":" + listOf(pass.results, [&](const ComparedSlot& compared) { return describe(compared, false); }) + ",\"read_count\":" + std::to_string(reads.size()) + ",\"reads\":" + listOf(std::span(reads).first(std::min(reads.size(), ListedReads)), [&](const ComparedSlot& compared) { return describe(compared, true); }) + "," + describeConstants(pair);
-        if (!options.images.empty()) line += ",\"images\":" + listOf(picturesOf(pass), jsonText);
+        std::string line = "{\"kind\":\"pass\",\"a\":" + JsonQuoted(first->id) + ",\"b\":" + JsonQuoted(second->id) + ",\"does\":" + JsonQuoted(first->kind) + ",\"role\":" + JsonQuoted(RoleNames[static_cast<std::size_t>(role)]);
+        line += ",\"work\":" + JsonCounts({first->work, second->work}) + ",\"skipped\":" + JsonCounts({first->skipped, second->skipped}) + ",\"changed_pages\":" + JsonCounts({first->pages.size(), second->pages.size()}) + "," + JsonPrograms({first->programs.begin(), first->programs.end()}) + describeUnmatchedWork(pair);
+        line += ",\"results\":" + JsonList(pass.results, [&](const ComparedSlot& compared) { return describe(compared, false); }) + ",\"read_count\":" + std::to_string(reads.size()) + ",\"reads\":" + JsonList(std::span(reads).first(std::min(reads.size(), ListedReads)), [&](const ComparedSlot& compared) { return describe(compared, true); }) + "," + describeConstants(pair);
+        if (!options.images.empty()) line += ",\"images\":" + JsonList(picturesOf(pass), JsonQuoted);
         std::printf("%s}\n", line.c_str());
         std::fflush(stdout);
     }
@@ -394,8 +350,8 @@ private:
             }
             unmatched[side] += static_cast<std::size_t>(pass - begin);
             std::string counted;
-            for (const auto& [kind, count] : kinds) counted += (counted.empty() ? "" : ",") + jsonText(kind) + ":" + std::to_string(count);
-            std::printf("{\"kind\":\"unmatched\",\"only_in\":\"%s\",\"passes\":%td,\"first\":%s,\"last\":%s,\"kinds\":{%s},%s}\n", SideNames[side], pass - begin, jsonText((*begin)->id).c_str(), jsonText((*std::prev(pass))->id).c_str(), counted.c_str(), programsOf(programs).c_str());
+            for (const auto& [kind, count] : kinds) counted += (counted.empty() ? "" : ",") + JsonQuoted(kind) + ":" + std::to_string(count);
+            std::printf("{\"kind\":\"unmatched\",\"only_in\":\"%s\",\"passes\":%td,\"first\":%s,\"last\":%s,\"kinds\":{%s},%s}\n", SideNames[side], pass - begin, JsonQuoted((*begin)->id).c_str(), JsonQuoted((*std::prev(pass))->id).c_str(), counted.c_str(), JsonPrograms(programs).c_str());
         }
     }
 
@@ -411,49 +367,16 @@ private:
     }
 
     bool writePicture(const PassPair& pair, const ComparedSlot& result, const std::filesystem::path& path) {
-        const auto& size = result.states[0].size;
-        const auto columns = std::min(size[0], PictureWidth);
-        const auto rows = std::max(1u, static_cast<std::uint32_t>(static_cast<std::uint64_t>(size[1]) * columns / size[0]));
+        const auto size = AgcDriver::PictureSize(result.states[0]);
         const auto moments = momentsOf(pair, CaptureSide::After);
-        Both<std::vector<std::array<float, 4>>> texels;
+        Both<AgcDriver::GridTexels> texels;
         for (std::size_t side = 0; side < sides.size(); ++side) {
-            auto picture = sides[side]->Picture(result.slot.sources[side], moments[side], columns, rows);
+            auto picture = sides[side]->Picture(result.slot.sources[side], moments[side], size.columns, size.rows);
             if (!picture) return false;
             texels[side] = std::move(*picture);
         }
-        const auto brightest = exposureOf(texels);
-        const auto channels = std::min(result.states[0].surface->channels, result.states[1].surface->channels);
-        const auto width = 2u * columns + PictureGap;
-        std::vector<std::byte> pixels(static_cast<std::size_t>(width) * rows * 4u, std::byte{0x40});
-        for (std::size_t side = 0; side < sides.size(); ++side) {
-            for (std::size_t at = 0; at < texels[side].size(); ++at) {
-                auto* const pixel = pixels.data() + (at / columns * width + side * (columns + PictureGap) + at % columns) * 4u;
-                for (std::uint32_t color = 0; color < 3; ++color) pixel[2u - color] = shadeOf(texels[side][at][std::min(color, channels - 1u)] / brightest);
-            }
-        }
-        std::FILE* const file = std::fopen(path.string().c_str(), "wb");
-        const auto failure = file != nullptr ? AgcDriver::WriteBmpAndClose_nid_no_patch(file, width, rows, pixels) : AgcDriver::FrameDumpIoFailure{"open", errno};
-        if (failure) throw std::runtime_error("cannot write " + path.string() + ": " + failure.operation + " failed");
+        AgcDriver::WriteSideBySide(path, size, std::min(result.states[0].surface->channels, result.states[1].surface->channels), texels);
         return true;
-    }
-
-    static float exposureOf(const Both<std::vector<std::array<float, 4>>>& texels) {
-        std::vector<float> values;
-        for (const auto& side : texels) {
-            for (const auto& texel : side) {
-                for (std::size_t channel = 0; channel < 3; ++channel) {
-                    if (std::isfinite(texel[channel])) values.push_back(std::abs(texel[channel]));
-                }
-            }
-        }
-        if (values.empty()) return 1.0f;
-        const auto bright = values.begin() + static_cast<std::ptrdiff_t>(ExposedShare * static_cast<double>(values.size() - 1));
-        std::ranges::nth_element(values, bright);
-        return *bright > 0.0f ? *bright : 1.0f;
-    }
-
-    static std::byte shadeOf(float value) {
-        return std::isfinite(value) ? static_cast<std::byte>(std::lround(255.0f * std::sqrt(std::min(std::abs(value), 1.0f)))) : std::byte{0xff};
     }
 
     const Options& options;

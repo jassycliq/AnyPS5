@@ -8,8 +8,10 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -23,9 +25,31 @@ inline std::uint64_t ContentHash(const std::byte* bytes, std::size_t size) {
     return hash;
 }
 
+class ChunkCache {
+public:
+    explicit ChunkCache(const FrameCaptureReader& reader) : reader(reader) {}
+
+    const std::vector<std::byte>& Load(const FrameMemoryChunk& chunk) {
+        const auto known = loaded.find(&chunk);
+        if (known != loaded.end()) {
+            known->second.first = ++uses;
+            return known->second.second;
+        }
+        if (loaded.size() >= MostChunks) loaded.erase(std::ranges::min_element(loaded, {}, [](const auto& entry) { return entry.second.first; }));
+        return loaded.emplace(&chunk, std::pair(++uses, reader.Read(chunk))).first->second.second;
+    }
+
+private:
+    static constexpr std::size_t MostChunks = 64;
+
+    const FrameCaptureReader& reader;
+    std::map<const FrameMemoryChunk*, std::pair<std::uint64_t, std::vector<std::byte>>> loaded;
+    std::uint64_t uses = 0;
+};
+
 class CapturedMemory {
 public:
-    explicit CapturedMemory(const FrameCaptureReader& reader) : reader(reader) {
+    explicit CapturedMemory(const FrameCaptureReader& reader) : reader(reader), cache(reader) {
         for (const auto& chunk : reader.Chunks()) {
             if (chunk.kind == FrameMemoryKind::Snapshot) snapshots.push_back(&chunk);
             else if (chunk.kind == FrameMemoryKind::Range) ranges.push_back(&chunk);
@@ -45,7 +69,7 @@ public:
             auto end = std::min(address + bytes, range->address + range->bytes);
             if (snapshot != nullptr) {
                 end = std::min(end, snapshot->address + snapshot->bytes);
-                const auto& data = load(*snapshot);
+                const auto& data = cache.Load(*snapshot);
                 std::memcpy(result.data() + (at - address), data.data() + (at - snapshot->address), static_cast<std::size_t>(end - at));
             } else {
                 const auto next = std::upper_bound(snapshots.begin(), snapshots.end(), at, [](std::uint64_t value, const FrameMemoryChunk* chunk) { return value < chunk->address; });
@@ -85,20 +109,11 @@ private:
         return address < chunk->address + chunk->bytes ? chunk : nullptr;
     }
 
-    const std::vector<std::byte>& load(const FrameMemoryChunk& chunk) {
-        if (cached != &chunk) {
-            data = reader.Read(chunk);
-            cached = &chunk;
-        }
-        return data;
-    }
-
     const FrameCaptureReader& reader;
+    ChunkCache cache;
     std::vector<const FrameMemoryChunk*> snapshots;
     std::vector<const FrameMemoryChunk*> ranges;
     std::vector<const FrameMemoryChunk*> deltas;
-    const FrameMemoryChunk* cached = nullptr;
-    std::vector<std::byte> data;
 };
 
 }

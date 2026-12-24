@@ -6,6 +6,7 @@ add_library(shader_reference STATIC EXCLUDE_FROM_ALL
         src/Division.cpp
         src/ElementFormat.cpp
         src/ImageDescriptor.cpp
+        src/ImageReader.cpp
         src/ImageSampler.cpp
         src/ImageUnit.cpp
         src/ImageView.cpp

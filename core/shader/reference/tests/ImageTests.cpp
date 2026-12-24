@@ -2,6 +2,7 @@
 #include "../src/SurfaceLayout.hpp"
 #include "../src/TexelFormat.hpp"
 #include "ProgramFixture.hpp"
+#include "ShaderReference/ImageReader.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -383,6 +384,30 @@ void checkCubes() {
     Require(sample(0.0f, 0.0f, 0.0f) == 7.0f, "corner of face 0 gives " + std::to_string(sample(0.0f, 0.0f, 0.0f)));
 }
 
+void checkReader() {
+    using ShaderReference::ImageReader;
+    using ShaderReference::ImageState;
+    const Image chain{PlaneArray, SingleFloat, 8, 8, 2, 4};
+    auto memory = paint(chain, [](auto level, auto slice, auto x, auto y) { return bits(static_cast<float>(1000u * level + 100u * slice + 10u * y + x)); });
+    const auto words = describe(chain);
+    std::array<std::uint32_t, 8> descriptor{};
+    std::copy_n(words.begin(), descriptor.size(), descriptor.begin());
+    descriptor[1] |= 0x180u << 8u;
+    const ImageReader reader(descriptor);
+    Require(reader.State() == ImageState::Ready && reader.Format() == SingleFloat && reader.Components() == 1u && reader.ElementBytes() == 4u && !reader.Integer() && !reader.Compressed(), "the reader does not know the image's format");
+    Require(reader.Levels() == 4u && reader.LargestLevel() == 1u, "the reader gives " + std::to_string(reader.Levels()) + " levels from " + std::to_string(reader.LargestLevel()));
+    const auto extent = reader.Extent(1);
+    Require(extent.width == 4u && extent.height == 4u && extent.slices == 2u && !reader.Find(1, 4, 0, 0), "the reader gives another size for level 1");
+    const auto element = reader.Find(1, 3, 2, 1);
+    Require(element.has_value(), "the reader does not find a texel of level 1");
+    const auto page = element->address & ~(ShaderReference::GuestPageBytes - 1u);
+    const auto texel = number(reader.Decode(memory.ReadablePage(page) + (element->address - page), element->texel)[0]);
+    Require(texel == 1123.0f, "the reader decodes " + std::to_string(texel) + " in level 1");
+    Require(ImageReader({}).State() == ImageState::Null, "an empty descriptor is not a null image");
+    descriptor[1] = (descriptor[1] & ~(0x1ffu << 20u)) | (UnsetFormat << 20u);
+    Require(ImageReader(descriptor).State() == ImageState::Unknown, "an image without a format can be read");
+}
+
 }
 
 int main() {
@@ -397,6 +422,7 @@ int main() {
         checkLevels();
         checkComparisonsAndGathers();
         checkCubes();
+        checkReader();
         std::puts("shader reference image tests passed");
         return 0;
     } catch (const std::exception& error) {

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <utility>
@@ -45,6 +46,7 @@ struct BoundTargets {
     std::vector<std::string> skipped;
 };
 
+std::function<std::array<float, 4>(const std::byte* texel)> TexelDecoder(const TexelFormat& format);
 BoundTargets DecodeTargets(std::span<const std::pair<std::uint32_t, std::uint32_t>> registers);
 
 inline constexpr std::array<std::uint64_t, 5> StepLimits{1, 4, 16, 256, 65536};

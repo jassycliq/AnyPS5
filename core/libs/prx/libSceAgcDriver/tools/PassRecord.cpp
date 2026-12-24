@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
-#include <functional>
-#include <iterator>
 #include <stdexcept>
 
 namespace AgcDriver {
@@ -84,6 +82,10 @@ void PassRecord::read(std::string_view line, std::span<const std::uint64_t> page
     if (const auto* const targets = entry.Find("targets")) {
         for (const auto& target : targets->Items()) pass.targets.emplace_back(static_cast<std::uint32_t>(target.Items().at(0).Number()), static_cast<std::uint32_t>(target.Items().at(1).Number()));
     }
+    if (const auto* const groups = entry.Find("groups")) {
+        auto& counts = pass.groups.emplace();
+        for (std::size_t axis = 0; axis < counts.size(); ++axis) counts[axis] = static_cast<std::uint32_t>(groups->Items().at(axis).Number());
+    }
     pass.contentBefore = numberIn(entry, "content_before");
     pass.contentAfter = numberIn(entry, "content_after");
     pass.contentDiffering = numberIn(entry, "content_differing");
@@ -122,62 +124,52 @@ std::optional<std::uint64_t> PassRecord::DigestAtStart(std::uint64_t page) const
     return found == histories.end() ? std::nullopt : std::optional(found->second.front().before);
 }
 
-RecordedMemory::RecordedMemory(const FrameCaptureReader& capture, const std::filesystem::path& record) : captured(capture), content(record / "content") {
-    const auto& chunks = content.Chunks();
-    for (std::size_t index = 0; index < chunks.size(); ++index) {
-        const auto& chunk = chunks[index];
+RecordedMemory::RecordedMemory(const FrameCaptureReader& capture, const std::filesystem::path& record) : captured(capture), content(record / "content"), cache(content) {
+    for (const auto& chunk : content.Chunks()) {
         if (chunk.kind != FrameMemoryKind::Delta || chunk.bytes == 0) continue;
-        for (auto region = chunk.address / RegionBytes; region <= (chunk.address + chunk.bytes - 1) / RegionBytes; ++region) regions[region].push_back(index);
+        for (auto region = chunk.address / RegionBytes; region <= (chunk.address + chunk.bytes - 1) / RegionBytes; ++region) regions[region].push_back(&chunk);
     }
-}
-
-const std::vector<std::byte>& RecordedMemory::load(std::size_t index) {
-    const auto known = cached.find(index);
-    if (known != cached.end()) {
-        known->second.first = ++uses;
-        return known->second.second;
-    }
-    if (cached.size() >= CachedChunks) cached.erase(std::ranges::min_element(cached, {}, [](const auto& entry) { return entry.second.first; }));
-    return cached.emplace(index, std::pair(++uses, content.Read(content.Chunks()[index]))).first->second.second;
 }
 
 std::vector<std::byte> RecordedMemory::Read(std::uint64_t group, std::uint64_t address, std::size_t bytes) {
     std::vector<std::byte> result(bytes);
-    if (bytes == 0) return result;
-    std::vector<std::size_t> indexes;
-    for (auto region = address / RegionBytes; region <= (address + bytes - 1) / RegionBytes; ++region) {
-        const auto found = regions.find(region);
-        if (found != regions.end()) indexes.insert(indexes.end(), found->second.begin(), found->second.end());
+    for (std::size_t at = 0; at < bytes;) {
+        const auto part = static_cast<std::size_t>(std::min<std::uint64_t>(bytes - at, RegionBytes - (address + at) % RegionBytes));
+        fill(group, address + at, std::span(result).subspan(at, part));
+        at += part;
     }
-    std::ranges::sort(indexes, std::greater{});
-    indexes.erase(std::unique(indexes.begin(), indexes.end()), indexes.end());
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> missing{{address, address + bytes}};
-    for (const auto index : indexes) {
-        if (missing.empty()) break;
-        const auto& chunk = content.Chunks()[index];
-        const auto chunkEnd = chunk.address + chunk.bytes;
-        if (chunk.group > group || std::ranges::none_of(missing, [&](const auto& run) { return chunk.address < run.second && run.first < chunkEnd; })) continue;
-        const auto& data = load(index);
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> left;
-        for (const auto& [first, last] : missing) {
-            const auto begin = std::max(first, chunk.address);
-            const auto end = std::min(last, chunkEnd);
-            if (begin >= end) {
-                left.emplace_back(first, last);
-                continue;
+    return result;
+}
+
+void RecordedMemory::fill(std::uint64_t group, std::uint64_t address, std::span<std::byte> destination) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> missing{{address, address + destination.size()}};
+    if (const auto found = regions.find(address / RegionBytes); found != regions.end()) {
+        const auto& chunks = found->second;
+        for (auto next = std::ranges::upper_bound(chunks, group, {}, &FrameMemoryChunk::group); next != chunks.begin() && !missing.empty();) {
+            const auto& chunk = **--next;
+            const auto chunkEnd = chunk.address + chunk.bytes;
+            if (std::ranges::none_of(missing, [&](const auto& run) { return chunk.address < run.second && run.first < chunkEnd; })) continue;
+            const auto& data = cache.Load(chunk);
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> left;
+            for (const auto& [first, last] : missing) {
+                const auto begin = std::max(first, chunk.address);
+                const auto end = std::min(last, chunkEnd);
+                if (begin >= end) {
+                    left.emplace_back(first, last);
+                    continue;
+                }
+                std::memcpy(destination.data() + (begin - address), data.data() + (begin - chunk.address), static_cast<std::size_t>(end - begin));
+                if (first < begin) left.emplace_back(first, begin);
+                if (end < last) left.emplace_back(end, last);
             }
-            std::memcpy(result.data() + (begin - address), data.data() + (begin - chunk.address), static_cast<std::size_t>(end - begin));
-            if (first < begin) left.emplace_back(first, begin);
-            if (end < last) left.emplace_back(end, last);
+            missing = std::move(left);
         }
-        missing = std::move(left);
     }
     for (const auto& [first, last] : missing) {
         const auto data = captured.Read(first, last - first);
         if (!data) throw std::runtime_error("pass record: the capture does not hold the memory at " + std::to_string(first));
-        std::memcpy(result.data() + (first - address), data->data(), data->size());
+        std::memcpy(destination.data() + (first - address), data->data(), data->size());
     }
-    return result;
 }
 
 void RecordedMemory::Overlay(std::uint64_t group, std::uint64_t address, std::span<std::byte> bytes) {
@@ -185,12 +177,11 @@ void RecordedMemory::Overlay(std::uint64_t group, std::uint64_t address, std::sp
     for (auto region = address / RegionBytes; region <= (last - 1) / RegionBytes; ++region) {
         const auto found = regions.find(region);
         if (found == regions.end()) continue;
-        for (const auto index : found->second) {
-            const auto& chunk = content.Chunks()[index];
-            const auto begin = std::max(address, chunk.address);
-            const auto end = std::min(last, chunk.address + chunk.bytes);
-            if (chunk.group != group || begin >= end) continue;
-            std::memcpy(bytes.data() + (begin - address), load(index).data() + (begin - chunk.address), static_cast<std::size_t>(end - begin));
+        for (const auto* const chunk : found->second) {
+            const auto begin = std::max(address, chunk->address);
+            const auto end = std::min(last, chunk->address + chunk->bytes);
+            if (chunk->group != group || begin >= end) continue;
+            std::memcpy(bytes.data() + (begin - address), cache.Load(*chunk).data() + (begin - chunk->address), static_cast<std::size_t>(end - begin));
         }
     }
 }

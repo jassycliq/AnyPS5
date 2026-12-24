@@ -330,6 +330,15 @@ std::uint64_t apart(std::int64_t first, std::int64_t second) {
 
 }
 
+std::function<std::array<float, 4>(const std::byte* texel)> TexelDecoder(const TexelFormat& format) {
+    return [format, reader = TexelReader(format)](const std::byte* texel) {
+        const auto words = reader.Load(texel);
+        std::array<float, 4> values{};
+        for (std::size_t channel = 0; channel < format.channelBits.size(); ++channel) values[channel] = static_cast<float>(valueAs(format.kind, format.channelBits[channel], reader.Code(words, channel, format.channelBits[channel])));
+        return values;
+    };
+}
+
 BoundTargets DecodeTargets(std::span<const std::pair<std::uint32_t, std::uint32_t>> registers) {
     const RegisterMap known(registers.begin(), registers.end());
     BoundTargets result;

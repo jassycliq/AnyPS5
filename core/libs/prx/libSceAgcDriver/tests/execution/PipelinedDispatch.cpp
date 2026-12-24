@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -259,6 +260,75 @@ Handling SubmitBehindHeldCommitter(std::vector<std::uint32_t>& words, const void
     released->store(true, std::memory_order_release);
     AgcDriverWaitIdle_nid_postfix();
     return handling;
+}
+
+std::vector<std::uint32_t> AddOne(const void* input, const void* output) {
+    const auto codeAddress = reinterpret_cast<std::uintptr_t>(Code.data());
+    const auto from = BufferDescriptor(input, BufferBytes);
+    const auto to = BufferDescriptor(output, BufferBytes);
+    return {
+        0xc0027600u, 0x20cu, static_cast<std::uint32_t>(codeAddress >> 8u), static_cast<std::uint32_t>(codeAddress >> 40u),
+        0xc0037600u, 0x207u, Lanes, 1u, 1u,
+        0xc0017600u, 0x213u, 8u << 1u,
+        0xc0087600u, 0x240u, from[0], from[1], from[2], from[3], to[0], to[1], to[2], to[3],
+        0xc0031500u, 1u, 1u, 1u, 0x8041u,
+    };
+}
+
+void UnalignedCopyBetweenReaders() {
+    using AgcDriver::DriverDetail::storesDrained;
+    constexpr std::uint32_t copyBytes = 4098;
+    for (const bool gpu : {true, false}) {
+        auto* source = NewBlock(gpu);
+        auto* destination = NewBlock(gpu);
+        auto* before = NewBlock(gpu);
+        auto* after = NewBlock(gpu);
+        for (std::uint32_t round = 0; round < 4; ++round) {
+            for (std::uint32_t i = 0; i < copyBytes / 4u + 1u; ++i) {
+                source[i] = 0x1000u * (round + 1u) + i;
+                destination[i] = 0x77000000u + round * 0x100u + i;
+            }
+            std::memset(before, 0, BufferBytes);
+            std::memset(after, 0, BufferBytes);
+            auto words = AddOne(destination, before);
+            words.insert(words.end(), {0xc0004600u, 0x407u});
+            const auto from = reinterpret_cast<std::uintptr_t>(source);
+            const auto to = reinterpret_cast<std::uintptr_t>(destination);
+            words.insert(words.end(), {0xc0055000u, 0u, static_cast<std::uint32_t>(from), static_cast<std::uint32_t>(from >> 32u), static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(to >> 32u), copyBytes});
+            const auto reader = AddOne(destination, after);
+            words.insert(words.end(), reader.begin(), reader.end());
+            const auto drainedBefore = storesDrained.load();
+            const bool held = round % 2 == 0;
+            if (held) {
+                WaitUntil([] { return DrawPipeline::QueuedItems() == 0; }, "the pipeline to empty before the copy between two readers");
+                const auto released = std::make_shared<std::atomic<bool>>(false);
+                struct Release {
+                    std::atomic<bool>& flag;
+                    ~Release() { flag.store(true, std::memory_order_release); }
+                } release{*released};
+                const auto drainsBefore = DrainRequests();
+                DrawPipeline::Queue0().Enqueue([released] {
+                    while (!released->load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }, {});
+                Submit(words);
+                const auto afterAddress = reinterpret_cast<std::uintptr_t>(after);
+                WaitUntil([&] { return DrainRequests() != drainsBefore || DrawPipeline::Queue0().Overlaps(afterAddress, BufferBytes); }, "the copy between two readers to drain the held pipeline or pass it");
+            } else {
+                Submit(words);
+            }
+            AgcDriverWaitIdle_nid_postfix();
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(before), BufferBytes);
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(after), BufferBytes);
+            const std::string where = std::string(gpu ? "GPU" : "host") + " memory, round " + std::to_string(round) + (held ? " behind a held committer" : "");
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+                const auto old = 0x77000000u + round * 0x100u + lane;
+                const auto fresh = 0x1000u * (round + 1u) + lane;
+                check(before[lane] == old + 1u, "a dispatch before a " + std::to_string(copyBytes) + "-byte DMA_DATA copy read " + std::to_string(before[lane]) + " in lane " + std::to_string(lane) + ", expected the old " + std::to_string(old + 1u) + " (" + where + ")");
+                check(after[lane] == fresh + 1u, "a dispatch after a " + std::to_string(copyBytes) + "-byte DMA_DATA copy read " + std::to_string(after[lane]) + " in lane " + std::to_string(lane) + ", expected the copied " + std::to_string(fresh + 1u) + " (" + where + ")");
+            }
+            std::printf("pipelined dispatch: %u-byte copy between two readers, %s: %llu device drains, right values\n", copyBytes, where.c_str(), static_cast<unsigned long long>(storesDrained.load() - drainedBefore));
+        }
+    }
 }
 
 std::atomic<std::uint64_t> stalePromisedSnapshots{0};
@@ -591,6 +661,7 @@ int main(int argc, char** argv) {
                 check(matched == 1u, "depth plane round " + std::to_string(round) + ": the inline path matched " + std::to_string(matched) + " depth plane clears, expected 1");
             }
         }
+        UnalignedCopyBetweenReaders();
         LibcRunShutdown_nid_postfix();
         std::puts("pipelined dispatch tests passed");
         return 0;

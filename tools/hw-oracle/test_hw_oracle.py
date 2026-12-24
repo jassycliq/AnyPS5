@@ -1055,7 +1055,7 @@ class VulkanRuntimeTests(unittest.TestCase):
         argv = ["hw_oracle.py", str(body), str(rows)]
         argv += [item for name, value in MODES.items() for item in ["--" + name.replace("_", "-"), str(value)]]
         for selected, options, message in (("vulkan", ["--coarse"], "coarse has no meaning for the vulkan runtime"),
-                                           ("rocm", [], "HW_ORACLE_RUNTIME must be one of hsa, hip, vulkan")):
+                                           ("rocm", [], "HW_ORACLE_RUNTIME must be one of hsa, hip, vulkan, reference")):
             with self.subTest(runtime=selected):
                 with patch.dict(os.environ, {"HW_ORACLE_RUNTIME": selected}), patch("sys.argv", argv + options), \
                         patch.object(hw_oracle, "assemble", side_effect=AssertionError("assembler called")), \
@@ -1112,7 +1112,7 @@ class VulkanRuntimeTests(unittest.TestCase):
             rows.write_text("1 2 3 4\n", encoding="utf-8")
             argv = ["hw_oracle.py", str(body), str(rows), "--validate-only", "--json"]
             argv += [item for name, value in MODES.items() for item in ["--" + name.replace("_", "-"), str(value)]]
-            with patch("sys.argv", argv), patch.object(hw_oracle, "vulkan_runner", side_effect=AssertionError("runner lookup")), \
+            with patch("sys.argv", argv), patch.object(hw_oracle, "software_runner", side_effect=AssertionError("runner lookup")), \
                     patch.object(hw_oracle, "run", side_effect=AssertionError("run")), \
                     patch.object(hw_oracle, "target", side_effect=AssertionError("target lookup")), \
                     contextlib.redirect_stdout(io.StringIO()) as output:
@@ -1135,6 +1135,68 @@ class VulkanRuntimeTests(unittest.TestCase):
                 report = json.loads(output.getvalue())
                 self.assertEqual(report["runtime"], selected)
                 self.assertEqual(report["assembly_target"], "gfx1036")
+
+
+class ReferenceRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.runner = self.root / "agc_reference_oracle_runner"
+        self.runner.write_bytes(b"runner")
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in ("HW_ORACLE_VULKAN_RUNNER", "HW_ORACLE_REFERENCE_RUNNER", "HW_ORACLE_TARGET")}
+        environment["HW_ORACLE_RUNTIME"] = "reference"
+        patcher = patch.dict(os.environ, environment, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_missing_runner_names_its_own_variable_and_target(self):
+        os.environ["HW_ORACLE_VULKAN_RUNNER"] = str(self.runner)
+        with patch.object(hw_oracle, "assemble", side_effect=AssertionError("assembler called")), self.assertRaises(SystemExit) as exited:
+            hw_oracle.run("s_nop 0", [(0, 0, 0, 0)], **MODES)
+        self.assertIn("HW_ORACLE_REFERENCE_RUNNER", str(exited.exception))
+        self.assertIn("--target agc_reference_oracle_runner", str(exited.exception))
+
+    def test_run_dispatches_through_the_reference_runner(self):
+        os.environ["HW_ORACLE_REFERENCE_RUNNER"] = str(self.runner)
+        commands = []
+
+        def dispatch(command, **kwargs):
+            commands.append(command)
+            Path(command[4]).write_bytes(bytes(int(command[2]) * 64))
+
+        with patch.object(hw_oracle, "assemble", return_value=self.root / "kernel.co"), \
+                patch.object(hw_oracle, "oracle", side_effect=AssertionError("oracle built")), \
+                patch.object(hw_oracle.subprocess, "run", side_effect=dispatch):
+            self.assertEqual(hw_oracle.run("s_nop 0", [(1, 2, 3, 4)], **MODES), [(0,) * 16])
+        self.assertEqual([command[0] for command in commands], [str(self.runner)])
+
+    def test_coarse_is_rejected(self):
+        os.environ["HW_ORACLE_REFERENCE_RUNNER"] = str(self.runner)
+        with patch.object(hw_oracle, "assemble", side_effect=AssertionError("assembler called")), \
+                self.assertRaisesRegex(ValueError, "coarse has no meaning for the reference runtime"):
+            hw_oracle.run("s_nop 0", [(0, 0, 0, 0)], coarse=True, **MODES)
+
+    def test_target_is_the_console_without_a_gpu_probe(self):
+        for name in ("posix", "nt"):
+            with self.subTest(name=name), patch.object(hw_oracle.os, "name", name), \
+                    patch.object(hw_oracle, "hip_runtime", side_effect=AssertionError("HIP probe")), \
+                    patch.object(hw_oracle, "oracle", side_effect=AssertionError("GPU probe")):
+                self.assertEqual(hw_oracle.target(), "gfx1013")
+
+    def test_assembly_uses_llvm_on_every_host(self):
+        for name in ("posix", "nt"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                with patch.object(hw_oracle.os, "name", name), \
+                        patch.object(hw_oracle, "hip_runtime", side_effect=AssertionError("comgr called")), \
+                        patch.object(hw_oracle, "tool", side_effect=lambda tool: tool), \
+                        patch.object(hw_oracle.subprocess, "run") as run:
+                    hw_oracle.assemble("s_nop 0", work, False, **MODES)
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual([command[0] for command in commands], ["clang", "ld.lld"])
+                self.assertIn("-mcpu=gfx1013", commands[0])
 
 
 class HipOracleTests(unittest.TestCase):

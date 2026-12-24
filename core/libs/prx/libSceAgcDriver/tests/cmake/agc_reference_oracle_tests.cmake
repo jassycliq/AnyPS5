@@ -1,0 +1,8 @@
+if(BUILD_TESTING)
+    add_test_executable(agc_reference_oracle_tests tests/ReferenceOracle.cpp)
+    target_link_libraries(agc_reference_oracle_tests PRIVATE agc_reference_oracle_support)
+    set_target_properties(agc_reference_oracle_tests PROPERTIES CXX_EXTENSIONS OFF)
+    configure_windows_unwind(agc_reference_oracle_tests)
+    add_test(NAME agc_reference_oracle COMMAND agc_reference_oracle_tests)
+    set_tests_properties(agc_reference_oracle PROPERTIES TIMEOUT 30)
+endif()

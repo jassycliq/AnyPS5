@@ -966,6 +966,7 @@ void FrameRecorder::recordHostDepthPlanes() {
     });
     depthPlanes = planes.read;
     depthPlanesLeft = planes.left;
+    depthPlanesHeld = planes.held;
     if (depthPlaneBytes == 0) return;
     depthPlaneGroup = group;
     deltaGroups = group;
@@ -1191,6 +1192,9 @@ std::string FrameRecorder::header() const {
     const auto budget = importBudget != 0 ? importBudget : Graphics::HostImportCounters().budgetBytes;
     text += ",\"host_import_budget\":" + std::to_string(budget) + ",\"host_import_pinned\":" + std::to_string(importPinned);
     text += ",\"depth_planes\":" + std::to_string(depthPlanes) + ",\"depth_plane_bytes\":" + std::to_string(depthPlaneBytes) + ",\"depth_plane_group\":" + std::to_string(depthPlaneGroup) + ",\"depth_planes_left\":" + std::to_string(depthPlanesLeft);
+    text += ",\"depth_planes_held\":[";
+    for (std::size_t index = 0; index < depthPlanesHeld.size(); ++index) text += (index == 0 ? "[" : ",[") + std::to_string(depthPlanesHeld[index].first) + "," + std::to_string(depthPlanesHeld[index].second) + "]";
+    text += "]";
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes);
     text += ",\"capture_seconds\":" + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
     text += ",\"env\":{";

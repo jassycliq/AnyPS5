@@ -2920,6 +2920,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> GpuOwnedRanges(std::uint64_
         AppendHostWrittenDepthRanges(address, bytes, ranges);
     }
     AppendStaleDepthPlanes(address, bytes, ranges);
+    AppendUnstoredDepthPlanes(address, bytes, ranges);
     StorageTexture::AppendPendingRanges(address, bytes, ranges);
     std::erase_if(ranges, [&](const auto& range) { return range.first >= address + bytes || range.first + range.second <= address; });
     std::ranges::sort(ranges);

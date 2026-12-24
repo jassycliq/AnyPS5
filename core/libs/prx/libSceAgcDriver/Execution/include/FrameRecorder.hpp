@@ -159,6 +159,7 @@ private:
     std::uint64_t depthPlaneBytes = 0;
     std::uint64_t depthPlaneGroup = 0;
     std::uint64_t depthPlanesLeft = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> depthPlanesHeld;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t lateRanges = 0;
     std::atomic<std::uint64_t> releasesLeftToNextCall{0};

@@ -3607,7 +3607,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         const auto pages = importPages(base, bytes);
         if (pages.committed && !pages.writable && !pages.readOnly) {
             if (stepDown) return importAllocation(context, state, address, lease, requester, end, evict, bytes / 2);
-            if (!joined || !joinRetiresDirectImports()) return nullptr;
+            if (!joined || !joinRetiresDirectImports()) return gaveUp("it aliases a direct import whose pages are not writable");
             const auto [retired, retiredBytes] = retireDirectImportsUnderJoin(context, state, lease, base, bytes);
             auto& waiting = state.waitingJoins[base];
             if (waiting.bytes != bytes) waiting = HostImports::WaitingJoin{bytes, state.framesEnded};
@@ -3619,11 +3619,11 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
                 static std::atomic<std::uint64_t> waits{0};
                 const auto count = waits.fetch_add(1, std::memory_order_relaxed) + 1;
                 if ((count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) waits for the direct imports over its resident pages to be released: retired %llu (%llu MiB) now, %llu so far, attempt %llu (#%llu)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(retired), static_cast<unsigned long long>(retiredBytes >> 20u), static_cast<unsigned long long>(waiting.retired), static_cast<unsigned long long>(waiting.attempts), static_cast<unsigned long long>(count));
-                return nullptr;
+                return gaveUp("it waits for the direct imports over its resident pages to be released");
             }
         }
     }
-    if (!joined && waitingJoinCovers(state, base, bytes)) return nullptr;
+    if (!joined && waitingJoinCovers(state, base, bytes)) return gaveUp("a join over its resident pages waits for the direct imports there to be released");
 #endif
     if (const auto failed = failures.find(base); !stepDown && failed != failures.end()) {
         if (sameRun(failed->second, run)) return gaveUp("it failed before and is not retried until the registry changes there");
@@ -3772,7 +3772,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const UntrappedImport untrapped(base, bytes);
     if (!untrapped.Held()) {
         rememberTrapRefusal(state, base, bytes, requester == ImportRequester::Map ? std::max(state.refreshedGeneration, state.mapGeneration) : state.refreshedGeneration);
-        return nullptr;
+        return gaveUp("read traps over its pages");
     }
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
     ImportConstruction owner(context, base, bytes);

@@ -1,5 +1,5 @@
 #include "../src/ElementFormat.hpp"
-#include "ShaderReference/ComputeInterpreter.hpp"
+#include "ProgramFixture.hpp"
 #include <array>
 #include <bit>
 #include <cfenv>
@@ -7,31 +7,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <exception>
-#include <map>
 #include <random>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 namespace {
 
-using ShaderReference::ComputeDispatch;
-using ShaderReference::ExecutionReport;
-using ShaderReference::FloatState;
-using ShaderReference::GuestPageBytes;
-using ShaderReference::StopReason;
-using ShaderReference::UnmeasuredRule;
-using Row = std::array<std::uint32_t, 4>;
-using Result = std::array<std::uint32_t, 2>;
+using namespace ProgramFixture;
 
-constexpr std::uint64_t CodeAddress = 0x100000000ull;
-constexpr std::uint64_t InputAddress = 0x200000000ull;
-constexpr std::uint64_t OutputAddress = 0x300000000ull;
-constexpr std::uint64_t BufferAddress = 0x400000000ull;
 constexpr std::uint8_t Flushed = 0x00;
 constexpr std::uint8_t TitleMode = 0xc0;
 constexpr std::uint8_t Kept = 0xf0;
@@ -50,8 +36,6 @@ constexpr std::array<std::uint32_t, 2> Export{0xbf800000, 0xf800180f};
 constexpr std::array<std::uint32_t, 2> Reserved{0xbf800000, 0xffffffff};
 constexpr std::array<std::uint32_t, 12> NullStore{0x7e040280, 0x7e060280, 0x7e080285, 0xdc708000, 0x007d0402, 0xdc308010, 0x057d0002, 0x4a0a0a89, 0x34020082, 0xdc708000, 0x00000501, 0xbf810000};
 
-constexpr std::array<std::uint32_t, 6> Prologue{0x34020084, 0xdc388000, 0x04000001, 0x34020083, 0x7e100280, 0x7e120280};
-constexpr std::array<std::uint32_t, 3> Epilogue{0xdc748000, 0x00020801, 0xbf810000};
 constexpr std::array<std::uint32_t, 1> AddSingle{0x06100b04};
 constexpr std::array<std::uint32_t, 1> MultiplySingle{0x10100b04};
 constexpr std::array<std::uint32_t, 2> FusedSingle{0xd54b0008, 0x041a0b04};
@@ -80,91 +64,13 @@ struct ModeRow {
     Result output;
 };
 
-void require(bool condition, const std::string& what) {
-    if (!condition) throw std::runtime_error(what);
-}
-
-std::string hexadecimal(std::uint64_t value) {
-    std::array<char, 20> text{};
-    std::snprintf(text.data(), text.size(), "%llx", static_cast<unsigned long long>(value));
-    return text.data();
-}
-
-class PagedMemory : public ShaderReference::GuestMemory {
-public:
-    void Map(std::uint64_t address, std::size_t bytes) {
-        for (std::uint64_t page = address / GuestPageBytes; page * GuestPageBytes < address + bytes; ++page) pages[page * GuestPageBytes].resize(GuestPageBytes);
-    }
-
-    void Write(std::uint64_t address, std::span<const std::uint32_t> words) {
-        Map(address, words.size_bytes());
-        for (std::size_t index = 0; index < words.size(); ++index) std::memcpy(at(address + index * 4u), &words[index], 4);
-    }
-
-    [[nodiscard]] std::uint32_t Word(std::uint64_t address) {
-        std::uint32_t value = 0;
-        std::memcpy(&value, at(address), 4);
-        return value;
-    }
-
-    const std::byte* ReadablePage(std::uint64_t address) override { return WritablePage(address); }
-    std::byte* WritablePage(std::uint64_t address) override {
-        const auto page = pages.find(address);
-        return page == pages.end() ? nullptr : page->second.data();
-    }
-
-private:
-    std::byte* at(std::uint64_t address) { return pages.at(address / GuestPageBytes * GuestPageBytes).data() + address % GuestPageBytes; }
-
-    std::map<std::uint64_t, std::vector<std::byte>> pages;
-};
-
-std::vector<std::uint32_t> pointer(std::uint64_t address) { return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)}; }
-
-ExecutionReport launch(ComputeDispatch dispatch, std::span<const std::uint32_t> code, PagedMemory& memory, std::uint64_t limit = 1u << 20u) {
-    memory.Write(CodeAddress, code);
-    dispatch.programAddress = CodeAddress;
-    if (dispatch.userData.empty()) dispatch.userData = pointer(OutputAddress);
-    return ShaderReference::RunCompute(dispatch, memory, {limit});
-}
-
-void requireCompleted(const ExecutionReport& report, const std::string& name) {
-    require(report.stop == StopReason::Completed, name + ": stopped, " + report.stopDetail);
-    require(report.faultCount == 0, name + ": faulted at 0x" + (report.faults.empty() ? "?" : hexadecimal(report.faults.front().address)));
-}
-
-struct Computed {
-    ExecutionReport report;
-    std::vector<Result> results;
-};
-
-Computed compute(const std::string& name, std::span<const std::uint32_t> body, std::span<const Row> rows, const FloatState& state, PagedMemory& memory, std::span<const std::uint32_t> descriptor = {}) {
-    std::vector<std::uint32_t> code(Prologue.begin(), Prologue.end());
-    code.insert(code.end(), body.begin(), body.end());
-    code.insert(code.end(), Epilogue.begin(), Epilogue.end());
-    for (std::size_t index = 0; index < rows.size(); ++index) memory.Write(InputAddress + index * sizeof(Row), rows[index]);
-    memory.Map(OutputAddress, rows.size() * sizeof(Result));
-    ComputeDispatch dispatch;
-    dispatch.floatState = state;
-    dispatch.groupThreads = {static_cast<std::uint32_t>(rows.size()), 1, 1};
-    dispatch.localShareBytes = 4096;
-    dispatch.userData = pointer(InputAddress);
-    const auto output = pointer(OutputAddress);
-    dispatch.userData.insert(dispatch.userData.end(), output.begin(), output.end());
-    dispatch.userData.insert(dispatch.userData.end(), descriptor.begin(), descriptor.end());
-    Computed computed{launch(dispatch, code, memory), {}};
-    requireCompleted(computed.report, name);
-    for (std::size_t index = 0; index < rows.size(); ++index) computed.results.push_back({memory.Word(OutputAddress + index * 8u), memory.Word(OutputAddress + index * 8u + 4u)});
-    return computed;
-}
-
 void checkRows(const std::string& name, std::span<const std::uint32_t> body, std::span<const ModeRow> rows) {
     for (const auto& row : rows) {
         PagedMemory memory;
-        const auto computed = compute(name, body, std::span(&row.input, 1), {row.modeBits, true, row.ieee, false}, memory);
+        const auto computed = ComputeWithoutFaults(name, body, std::span(&row.input, 1), {row.modeBits, true, row.ieee, false}, memory);
         const auto& result = computed.results.front();
-        const auto shown = [](const Result& value) { return hexadecimal(value[0]) + " " + hexadecimal(value[1]); };
-        require(result == row.output, name + " of " + hexadecimal(row.input[0]) + " " + hexadecimal(row.input[1]) + " " + hexadecimal(row.input[2]) + " gives " + shown(result) + ", not " + shown(row.output));
+        const auto shown = [](const Result& value) { return Hexadecimal(value[0]) + " " + Hexadecimal(value[1]); };
+        Require(result == row.output, name + " of " + Hexadecimal(row.input[0]) + " " + Hexadecimal(row.input[1]) + " " + Hexadecimal(row.input[2]) + " gives " + shown(result) + ", not " + shown(row.output));
     }
 }
 
@@ -177,11 +83,11 @@ void checkThreadIds() {
     dispatch.groupCount = {2, 1, 1};
     dispatch.groupIdEnable = {true, false, false};
     dispatch.threadIdComponents = 3;
-    requireCompleted(launch(dispatch, ThreadIds, memory), "thread ids");
+    RequireCompleted(Launch(dispatch, ThreadIds, memory), "thread ids");
     for (std::uint32_t slot = 0; slot < 60u; ++slot) {
         const std::array<std::uint32_t, 4> expected{slot / 30u, slot % 5u, slot / 5u % 3u, slot % 30u / 15u};
         const bool launched = expected[0] == 0 || expected[1] < 3u;
-        for (std::uint32_t word = 0; word < 4u; ++word) require(memory.Word(OutputAddress + slot * 16u + word * 4u) == (launched ? expected[word] : 0u), "thread ids: slot " + std::to_string(slot) + " word " + std::to_string(word));
+        for (std::uint32_t word = 0; word < 4u; ++word) Require(memory.Word(OutputAddress + slot * 16u + word * 4u) == (launched ? expected[word] : 0u), "thread ids: slot " + std::to_string(slot) + " word " + std::to_string(word));
     }
 }
 
@@ -191,19 +97,19 @@ void checkBarriers() {
     ComputeDispatch dispatch;
     dispatch.groupThreads = {64, 1, 1};
     dispatch.localShareBytes = 256;
-    requireCompleted(launch(dispatch, Exchange, memory), "exchange");
-    for (std::uint32_t thread = 0; thread < 64u; ++thread) require(memory.Word(OutputAddress + thread * 4u) == 100u + (thread ^ 32u), "exchange: thread " + std::to_string(thread) + " did not see the other wave's value");
+    RequireCompleted(Launch(dispatch, Exchange, memory), "exchange");
+    for (std::uint32_t thread = 0; thread < 64u; ++thread) Require(memory.Word(OutputAddress + thread * 4u) == 100u + (thread ^ 32u), "exchange: thread " + std::to_string(thread) + " did not see the other wave's value");
     PagedMemory other;
     other.Map(OutputAddress, 64u * 4u);
-    requireCompleted(launch(dispatch, EarlyEnd, other), "early end");
-    for (std::uint32_t thread = 0; thread < 64u; ++thread) require(other.Word(OutputAddress + thread * 4u) == (thread < 32u ? 7u : 0u), "early end: thread " + std::to_string(thread));
+    RequireCompleted(Launch(dispatch, EarlyEnd, other), "early end");
+    for (std::uint32_t thread = 0; thread < 64u; ++thread) Require(other.Word(OutputAddress + thread * 4u) == (thread < 32u ? 7u : 0u), "early end: thread " + std::to_string(thread));
 }
 
 void checkStops() {
     const auto stops = [](const std::string& name, std::span<const std::uint32_t> code, StopReason reason, std::uint64_t offset) {
         PagedMemory memory;
-        const auto report = launch({}, code, memory, 2000);
-        require(report.stop == reason && report.stopAddress == CodeAddress + offset, name + ": stop " + std::to_string(static_cast<int>(report.stop)) + " at 0x" + hexadecimal(report.stopAddress) + ", " + report.stopDetail);
+        const auto report = Launch({}, code, memory, 2000);
+        Require(report.stop == reason && report.stopAddress == CodeAddress + offset, name + ": stop " + std::to_string(static_cast<int>(report.stop)) + " at 0x" + Hexadecimal(report.stopAddress) + ", " + report.stopDetail);
     };
     stops("reserved encoding", Reserved, StopReason::UndecodableInstruction, 4);
     stops("export", Export, StopReason::UnsupportedInstruction, 4);
@@ -211,11 +117,11 @@ void checkStops() {
     cut.back() = Export[1];
     stops("instruction cut by an unmapped page", cut, StopReason::UnreadableProgram, GuestPageBytes - 4u);
     PagedMemory memory;
-    const auto endless = launch({}, Loop, memory, 1000);
-    require(endless.stop == StopReason::InstructionLimit, "an endless program did not reach the instruction limit");
+    const auto endless = Launch({}, Loop, memory, 1000);
+    Require(endless.stop == StopReason::InstructionLimit, "an endless program did not reach the instruction limit");
     ComputeDispatch dispatch;
     dispatch.programAddress = InputAddress;
-    require(ShaderReference::RunCompute(dispatch, memory).stop == StopReason::UnreadableProgram, "an unmapped program ran");
+    Require(ShaderReference::RunCompute(dispatch, memory).stop == StopReason::UnreadableProgram, "an unmapped program ran");
 }
 
 void checkFaults() {
@@ -223,12 +129,12 @@ void checkFaults() {
     memory.Map(OutputAddress, 32u * 4u);
     ComputeDispatch dispatch;
     dispatch.groupThreads = {32, 1, 1};
-    const auto report = launch(dispatch, NullStore, memory);
-    require(report.stop == StopReason::Completed, "null store: stopped, " + report.stopDetail);
-    require(report.faultCount == 64u && report.faults.size() == 64u, "null store: " + std::to_string(report.faultCount) + " faults");
-    require(report.faults.front().write && report.faults.front().address == 0 && report.faults.front().instructionAddress == CodeAddress + 12u, "null store: the first fault is not the store");
-    require(!report.faults.back().write && report.faults.back().address == 16u && report.faults.back().instructionAddress == CodeAddress + 20u, "null store: the last fault is not the load");
-    for (std::uint32_t thread = 0; thread < 32u; ++thread) require(memory.Word(OutputAddress + thread * 4u) == 9u, "null store: a faulted load is not 0");
+    const auto report = Launch(dispatch, NullStore, memory);
+    Require(report.stop == StopReason::Completed, "null store: stopped, " + report.stopDetail);
+    Require(report.faultCount == 64u && report.faults.size() == 64u, "null store: " + std::to_string(report.faultCount) + " faults");
+    Require(report.faults.front().write && report.faults.front().address == 0 && report.faults.front().instructionAddress == CodeAddress + 12u, "null store: the first fault is not the store");
+    Require(!report.faults.back().write && report.faults.back().address == 16u && report.faults.back().instructionAddress == CodeAddress + 20u, "null store: the last fault is not the load");
+    for (std::uint32_t thread = 0; thread < 32u; ++thread) Require(memory.Word(OutputAddress + thread * 4u) == 9u, "null store: a faulted load is not 0");
 }
 
 template <typename Real> Real hostResult(Real first, Real second, bool product, int direction) {
@@ -264,13 +170,13 @@ template <typename Real> void checkHostArithmetic(const std::string& name, std::
     for (std::uint32_t rounding = 0; rounding < directions.size(); ++rounding) {
         PagedMemory memory;
         const auto modeBits = static_cast<std::uint8_t>(Kept | rounding | (rounding << 2u));
-        const auto computed = compute(name, body, rows, {modeBits, true, false, false}, memory);
+        const auto computed = ComputeWithoutFaults(name, body, rows, {modeBits, true, false, false}, memory);
         for (std::size_t index = 0; index < rows.size(); ++index) {
             const auto expected = hostResult(std::bit_cast<Real>(operands[index][0]), std::bit_cast<Real>(operands[index][1]), product, directions[rounding]);
             if (std::isnan(expected)) continue;
             const auto& words = computed.results[index];
             const auto result = static_cast<Bits>(words[0] | (static_cast<std::uint64_t>(words[1]) << 32u));
-            require(result == std::bit_cast<Bits>(expected), name + " in round mode " + std::to_string(rounding) + " of " + hexadecimal(operands[index][0]) + " and " + hexadecimal(operands[index][1]) + " gives " + hexadecimal(result) + ", the host " + hexadecimal(std::bit_cast<Bits>(expected)));
+            Require(result == std::bit_cast<Bits>(expected), name + " in round mode " + std::to_string(rounding) + " of " + Hexadecimal(operands[index][0]) + " and " + Hexadecimal(operands[index][1]) + " gives " + Hexadecimal(result) + ", the host " + Hexadecimal(std::bit_cast<Bits>(expected)));
         }
     }
 }
@@ -356,17 +262,17 @@ void checkIntegers() {
     std::mt19937 random(3);
     const auto word = [&] { return static_cast<std::uint32_t>(random()); };
     for (std::uint32_t index = 0; index < 64u; ++index) rows.push_back({word(), word(), word(), word()});
-    const auto sums = compute("carry chain", CarryChain, rows, {}, memory).results;
-    const auto products = compute("wide multiply", WideMultiply, rows, {}, memory).results;
-    const auto moved = compute("lane move", ReversedMove, rows, {}, memory).results;
+    const auto sums = ComputeWithoutFaults("carry chain", CarryChain, rows, {}, memory).results;
+    const auto products = ComputeWithoutFaults("wide multiply", WideMultiply, rows, {}, memory).results;
+    const auto moved = ComputeWithoutFaults("lane move", ReversedMove, rows, {}, memory).results;
     for (std::uint32_t index = 0; index < rows.size(); ++index) {
         const auto& row = rows[index];
         const auto wide = [](std::uint32_t low, std::uint32_t high) { return low | (static_cast<std::uint64_t>(high) << 32u); };
         const auto& other = rows[index ^ 7u];
-        require(wide(sums[index][0], sums[index][1]) == wide(row[0], row[1]) + wide(row[2], row[3]), "carry chain: lane " + std::to_string(index));
-        require(wide(products[index][0], products[index][1]) == static_cast<std::uint64_t>(row[0]) * row[1] + wide(row[2], row[3]), "wide multiply: lane " + std::to_string(index));
-        require(moved[index][0] == other[1] - row[0], "a reversed subtraction does not move its second operand");
-        require(moved[index][1] == other[0] - row[1], "a subtraction does not move its first operand");
+        Require(wide(sums[index][0], sums[index][1]) == wide(row[0], row[1]) + wide(row[2], row[3]), "carry chain: lane " + std::to_string(index));
+        Require(wide(products[index][0], products[index][1]) == static_cast<std::uint64_t>(row[0]) * row[1] + wide(row[2], row[3]), "wide multiply: lane " + std::to_string(index));
+        Require(moved[index][0] == other[1] - row[0], "a reversed subtraction does not move its second operand");
+        Require(moved[index][1] == other[0] - row[1], "a subtraction does not move its first operand");
     }
 }
 
@@ -374,42 +280,42 @@ void checkLocalMemory() {
     PagedMemory memory;
     std::vector<Row> rows;
     for (std::uint32_t index = 0; index < 32u; ++index) rows.push_back({index + 1u, index + 1000u});
-    const auto paired = compute("paired write", PairedWrite, rows, {}, memory);
-    for (std::uint32_t index = 0; index < rows.size(); ++index) require(paired.results[index][0] == rows[index][1], "two writes to one address keep the first");
-    const auto misaligned = compute("misaligned read", MisalignedShare, rows, {}, memory);
-    for (std::uint32_t index = 0; index < rows.size(); ++index) require(misaligned.results[index][0] == rows[index][0], "a misaligned read does not return its dword");
+    const auto paired = ComputeWithoutFaults("paired write", PairedWrite, rows, {}, memory);
+    for (std::uint32_t index = 0; index < rows.size(); ++index) Require(paired.results[index][0] == rows[index][1], "two writes to one address keep the first");
+    const auto misaligned = ComputeWithoutFaults("misaligned read", MisalignedShare, rows, {}, memory);
+    for (std::uint32_t index = 0; index < rows.size(); ++index) Require(misaligned.results[index][0] == rows[index][0], "a misaligned read does not return its dword");
     const auto uses = [](const Computed& run) { return run.report.unmeasured[static_cast<std::size_t>(UnmeasuredRule::MisalignedLocalAccess)]; };
-    require(uses(paired).count == 0, "an aligned access counts as unmeasured");
-    require(uses(misaligned).count == 32u && uses(misaligned).firstInstructionAddress == CodeAddress + (Prologue.size() + 4u) * 4u, "the misaligned reads are not counted");
+    Require(uses(paired).count == 0, "an aligned access counts as unmeasured");
+    Require(uses(misaligned).count == 32u && uses(misaligned).firstInstructionAddress == CodeAddress + (Prologue.size() + 4u) * 4u, "the misaligned reads are not counted");
 }
 
 void checkBuffers() {
     constexpr std::uint32_t rangeRuleBit = 28;
     constexpr std::uint32_t uint32Selects = 0x00014facu;
     const auto descriptor = [&](std::uint32_t byte, std::uint32_t stride, std::uint32_t records, std::uint32_t rangeRule) {
-        return std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(BufferAddress) + byte, static_cast<std::uint32_t>(BufferAddress >> 32u) | (stride << 16u), records, uint32Selects | (rangeRule << rangeRuleBit)};
+        return std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(ResourceAddress) + byte, static_cast<std::uint32_t>(ResourceAddress >> 32u) | (stride << 16u), records, uint32Selects | (rangeRule << rangeRuleBit)};
     };
     PagedMemory memory;
     constexpr std::array<std::uint32_t, 8> words{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
-    memory.Write(BufferAddress, words);
+    memory.Write(ResourceAddress, words);
     constexpr std::array<Row, 6> offsets{{{0}, {1}, {4}, {16}, {17}, {20}}};
-    const auto raw = compute("raw load", BufferLoad, offsets, {}, memory, descriptor(1, 0, 20, 3)).results;
+    const auto raw = ComputeWithoutFaults("raw load", BufferLoad, offsets, {}, memory, descriptor(1, 0, 20, 3)).results;
     constexpr std::array<std::uint32_t, 6> expectedRaw{0x11, 0x11, 0x22, 0x55, 0, 0};
-    for (std::size_t index = 0; index < offsets.size(); ++index) require(raw[index][0] == expectedRaw[index], "raw load at offset " + std::to_string(offsets[index][0]) + " gives " + hexadecimal(raw[index][0]));
+    for (std::size_t index = 0; index < offsets.size(); ++index) Require(raw[index][0] == expectedRaw[index], "raw load at offset " + std::to_string(offsets[index][0]) + " gives " + Hexadecimal(raw[index][0]));
     constexpr std::array<Row, 5> records{{{0, 4}, {1, 0}, {1, 8}, {2, 0}, {3, 0}}};
     constexpr std::array<std::array<std::uint32_t, 5>, 2> expectedIndexed{{{0x22, 0x33, 0, 0x55, 0}, {0x22, 0x33, 0x55, 0x55, 0}}};
     for (std::uint32_t rule = 0; rule < 2u; ++rule) {
-        const auto loaded = compute("indexed load", BufferIndexed, records, {}, memory, descriptor(0, 8, 3, rule)).results;
-        for (std::size_t index = 0; index < records.size(); ++index) require(loaded[index][0] == expectedIndexed[rule][index], "indexed load " + std::to_string(index) + " under range rule " + std::to_string(rule) + " gives " + hexadecimal(loaded[index][0]));
+        const auto loaded = ComputeWithoutFaults("indexed load", BufferIndexed, records, {}, memory, descriptor(0, 8, 3, rule)).results;
+        for (std::size_t index = 0; index < records.size(); ++index) Require(loaded[index][0] == expectedIndexed[rule][index], "indexed load " + std::to_string(index) + " under range rule " + std::to_string(rule) + " gives " + Hexadecimal(loaded[index][0]));
     }
     std::vector<Row> values;
     for (std::uint32_t index = 0; index < 32u; ++index) values.push_back({index, ~index, index * 3u, 7u});
     PagedMemory typed;
-    typed.Map(BufferAddress, values.size() * sizeof(Row));
-    const auto stored = compute("typed store and load", TypedStoreLoad, values, {}, typed, descriptor(0, 16, 32, 0)).results;
+    typed.Map(ResourceAddress, values.size() * sizeof(Row));
+    const auto stored = ComputeWithoutFaults("typed store and load", TypedStoreLoad, values, {}, typed, descriptor(0, 16, 32, 0)).results;
     for (std::uint32_t index = 0; index < values.size(); ++index) {
-        require(stored[index][0] == values[index][0] && stored[index][1] == values[index][1], "typed load of element " + std::to_string(index));
-        for (std::uint32_t word = 0; word < 4u; ++word) require(typed.Word(BufferAddress + index * 16u + word * 4u) == values[index][word], "typed store of element " + std::to_string(index));
+        Require(stored[index][0] == values[index][0] && stored[index][1] == values[index][1], "typed load of element " + std::to_string(index));
+        for (std::uint32_t word = 0; word < 4u; ++word) Require(typed.Word(ResourceAddress + index * 16u + word * 4u) == values[index][word], "typed store of element " + std::to_string(index));
     }
 }
 
@@ -430,11 +336,11 @@ void checkElementFormats() {
                 const bool lowest = format->kind == NumberKind::SignedNormal && field == 1u << (width - 1u);
                 const auto value = ShaderReference::DecodeField(*format, component, field, false);
                 const auto encoded = ShaderReference::EncodeField(*format, component, value, false);
-                require(encoded == (lowest ? field + 1u : field), "format " + std::to_string(code) + " component " + std::to_string(component) + " stores " + hexadecimal(encoded) + " for the value of " + hexadecimal(field));
+                Require(encoded == (lowest ? field + 1u : field), "format " + std::to_string(code) + " component " + std::to_string(component) + " stores " + Hexadecimal(encoded) + " for the value of " + Hexadecimal(field));
             }
         }
     }
-    require(formats == 77u, std::to_string(formats) + " buffer formats");
+    Require(formats == 77u, std::to_string(formats) + " buffer formats");
 }
 
 }

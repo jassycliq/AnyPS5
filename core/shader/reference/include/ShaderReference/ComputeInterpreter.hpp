@@ -34,6 +34,7 @@ struct ComputeDispatch {
     std::uint32_t scratchBytesPerThread = 0;
     std::uint32_t firstSharedVectorRegister = 256;
     std::uint32_t sharedVectorRegisters = 0;
+    std::uint64_t borderColorTable = 0;
 };
 
 struct ExecutionLimits {
@@ -57,6 +58,16 @@ enum class UnmeasuredRule : std::uint8_t {
     MisalignedBufferElement,
     PartialBufferElementRange,
     FlatInstructionOffset,
+    BlockAlphaInterpolation,
+    ThreeChannelStoreOrder,
+    SampleIndexPastCount,
+    FilteredLastBits,
+    QuadLevel,
+    AnisotropicFootprint,
+    CubeCornerBlend,
+    GatherLevel,
+    CompareReferenceTie,
+    CompressionKeys,
     Count,
 };
 

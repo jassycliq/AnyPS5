@@ -39,12 +39,6 @@ std::uint32_t lowBits(std::uint32_t width) { return width >= 32u ? 0xffffffffu :
 
 std::int32_t extend(std::uint32_t field, std::uint32_t width) { return static_cast<std::int32_t>(field << (32u - width)) >> (32u - width); }
 
-template <typename F> std::uint32_t quotient(bool negative, std::uint32_t value, std::uint32_t largest) {
-    if (value == 0) return 0;
-    const auto scaled = static_cast<std::uint64_t>(value) << 40u;
-    return Round<F>(Real<std::uint64_t>{negative, -41, ((scaled / largest) << 1u) | (scaled % largest != 0 ? 1u : 0u)}, {});
-}
-
 template <typename F> std::uint32_t decodeNumber(NumberKind kind, std::uint32_t field, std::uint32_t width) {
     FloatControls controls;
     controls.saturateOverflow = true;
@@ -54,7 +48,7 @@ template <typename F> std::uint32_t decodeNumber(NumberKind kind, std::uint32_t 
     const auto magnitude = isSigned ? static_cast<std::uint32_t>(negative ? -static_cast<std::int64_t>(value) : value) : field;
     if (kind == NumberKind::UnsignedScaled || kind == NumberKind::SignedScaled) return FromInteger<F>(negative, magnitude, controls);
     const auto largest = lowBits(isSigned ? width - 1u : width);
-    return quotient<F>(negative, std::min(magnitude, largest), largest);
+    return Quotient<F>(negative, std::min(magnitude, largest), largest);
 }
 
 std::uint32_t halfBits(std::uint32_t field, std::uint32_t width) { return width == 16u ? field : field << (width == 11u ? 4u : 5u); }

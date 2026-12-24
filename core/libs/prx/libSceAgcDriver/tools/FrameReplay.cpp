@@ -1413,7 +1413,8 @@ struct Replay {
     }
 
     bool leavesOut(const FrameCall& call) const {
-        return call.ordinal > options.until && (paced(call.kind) || call.kind == FrameCallKind::Memory);
+        if (!paced(call.kind) && call.kind != FrameCallKind::Memory) return false;
+        return call.ordinal > options.until || (passes != nullptr && passes->Stopped());
     }
 
     void runWindow(std::span<const FrameCall> calls) {
@@ -1589,10 +1590,11 @@ int usage() {
                          "                      as opaque previews; pixels_identical and max_channel_diff compare all four bytes\n"
                          "                      of each pixel, alpha included\n"
                          "  --passes <dir>      runs one GPU pass at a time and writes which 4 KiB pages each pass and each captured CPU\n"
-                         "                      write changed, with a digest of each page; not for timing\n"
+                         "                      write changed, with a digest of each page; not for timing; with --frames it also writes\n"
+                         "                      each display buffer whose picture a flip finds changed as flip-<flip>-<n>.bmp\n"
                          "  --pass-size         targets, the default, joins consecutive draws to the same targets into one pass; draw makes each\n"
                          "                      draw a pass; replay runs nothing on its own and writes one entry for the whole replay\n"
-                         "  --pass-frames <n>   records the first n frames\n"
+                         "  --pass-frames <n>   records the first n frames and ends the replay there\n"
                          "  --pass-content      stores the memory before and after each named pass, or every pass\n"
                          "  --pass-reference    starts each pass from the memory that a record made with --pass-content all holds, so that a\n"
                          "                      difference shows only at the pass that makes it; takes that record's pass size and frames\n");
@@ -1660,21 +1662,76 @@ void writeFrame(const std::filesystem::path& path, const AgcDriver::DisplayBuffe
     if (failure) std::fprintf(stderr, "[frame-replay] cannot write %s (%s failed)\n", path.string().c_str(), failure.operation);
 }
 
+AgcDriver::DisplayBuffer displayBuffer(const FrameCall& call) {
+    AgcDriver::DisplayBuffer buffer{};
+    buffer.address = call.address;
+    buffer.pixelFormat = call.values[1];
+    buffer.width = static_cast<std::uint32_t>(call.values[2]);
+    buffer.height = static_cast<std::uint32_t>(call.values[3]);
+    buffer.tilingMode = static_cast<std::uint32_t>(call.values[4]);
+    buffer.pitchInPixel = static_cast<std::uint32_t>(call.values[5]);
+    buffer.dccAddress = call.values[6];
+    buffer.dccClearColor = call.values[7];
+    buffer.alignment = static_cast<std::uint32_t>(call.values[8]);
+    return buffer;
+}
+
+std::string meanDifference(std::span<const std::byte> left, std::span<const std::byte> right) {
+    if (left.size() != right.size() || left.size() < 4) return "null";
+    std::uint64_t sum = 0;
+    for (std::size_t at = 0; at < left.size(); ++at) {
+        if (at % 4 != 3) sum += static_cast<std::uint64_t>(std::abs(static_cast<int>(left[at]) - static_cast<int>(right[at])));
+    }
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.3f", static_cast<double>(sum) / static_cast<double>(left.size() / 4 * 3));
+    return text;
+}
+
+class FlipPictures {
+public:
+    FlipPictures(const FrameCaptureReader& reader, std::filesystem::path directory) : directory(std::move(directory)) {
+        for (const auto& call : reader.Calls()) {
+            if (call.kind == FrameCallKind::DisplayBuffer && call.values.size() >= 9) shown.push_back({displayBuffer(call), call.values[0], {}});
+        }
+    }
+
+    void Write(std::size_t flip) {
+        std::filesystem::create_directories(directory);
+        for (auto& picture : shown) {
+            auto pixels = AgcDriver::ReadDisplayBuffer(picture.buffer);
+            if (pixels == picture.pixels) continue;
+            picture.pixels = std::move(pixels);
+            writeFrame(directory / ("flip-" + std::to_string(flip) + "-" + std::to_string(picture.index) + ".bmp"), picture.buffer, picture.pixels);
+            if (flip == 0) continue;
+            if (first.empty()) first = picture.pixels;
+            const std::vector<std::byte> black(picture.pixels.size());
+            listed += (listed.empty() ? "{\"flip\":" : ",{\"flip\":") + std::to_string(flip) + ",\"buffer\":" + std::to_string(picture.index) + ",\"mean\":" + meanDifference(picture.pixels, black) + ",\"from_first\":" + meanDifference(picture.pixels, first) + ",\"from_previous\":" + (previous.empty() ? "null" : meanDifference(picture.pixels, previous)) + "}";
+            previous = picture.pixels;
+        }
+    }
+
+    std::string Json() const { return ",\"pictures\":[" + listed + "]"; }
+
+private:
+    struct Shown {
+        AgcDriver::DisplayBuffer buffer;
+        std::uint64_t index;
+        std::vector<std::byte> pixels;
+    };
+
+    std::filesystem::path directory;
+    std::vector<Shown> shown;
+    std::vector<std::byte> first;
+    std::vector<std::byte> previous;
+    std::string listed;
+};
+
 FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& options, bool whole) {
     FrameCheck check;
     if (!options.frames.empty()) std::filesystem::create_directories(options.frames);
     for (const auto& call : reader.Calls()) {
         if (call.kind != FrameCallKind::DisplayBuffer || call.values.size() < 9) continue;
-        AgcDriver::DisplayBuffer buffer{};
-        buffer.address = call.address;
-        buffer.pixelFormat = call.values[1];
-        buffer.width = static_cast<std::uint32_t>(call.values[2]);
-        buffer.height = static_cast<std::uint32_t>(call.values[3]);
-        buffer.tilingMode = static_cast<std::uint32_t>(call.values[4]);
-        buffer.pitchInPixel = static_cast<std::uint32_t>(call.values[5]);
-        buffer.dccAddress = call.values[6];
-        buffer.dccClearColor = call.values[7];
-        buffer.alignment = static_cast<std::uint32_t>(call.values[8]);
+        const auto buffer = displayBuffer(call);
         const auto name = std::to_string(call.values[0]) + ".bmp";
         if (!whole) {
             if (!options.frames.empty()) writeFrame(options.frames / ("replay-" + name), buffer, AgcDriver::ReadDisplayBuffer(buffer));
@@ -1988,7 +2045,15 @@ int run(const Options& options) {
     const auto loaded = Clock::now();
     Replay replay{options, reader};
     replay.skipped = std::move(skipped);
-    if (!options.passes.directory.empty()) replay.passes = new AgcDriver::PassRecorder(options.passes, gpuRanges(reader, replay.skipped), reader);
+    std::shared_ptr<FlipPictures> pictures;
+    if (!options.passes.directory.empty()) {
+        auto recorder = options.passes;
+        if (!options.frames.empty() && recorder.size != AgcDriver::PassSize::Replay) {
+            pictures = std::make_shared<FlipPictures>(reader, options.frames);
+            recorder.flipped = [pictures](std::size_t flip) { pictures->Write(flip); };
+        }
+        replay.passes = new AgcDriver::PassRecorder(std::move(recorder), gpuRanges(reader, replay.skipped), reader);
+    }
     for (const auto& chunk : reader.Chunks()) {
         if (chunk.kind == FrameMemoryKind::Delta) replay.groups[chunk.group].push_back(&chunk);
     }
@@ -2003,6 +2068,7 @@ int run(const Options& options) {
     if (replay.passes != nullptr) {
         replay.drain();
         replay.passes->Start();
+        if (pictures != nullptr) pictures->Write(0);
         observePackets(replay.passes);
     }
     std::set<std::uint32_t> initialOutputs;
@@ -2062,6 +2128,7 @@ int run(const Options& options) {
         recorded = ",\"recorded\":{\"frames\":" + std::to_string(totals.frames) + ",\"entries\":" + std::to_string(totals.entries) + ",\"changed_pages\":" + std::to_string(totals.changedPages) + ",\"skipped\":" + std::to_string(totals.skipped) + ",\"unattributed_pages\":" + std::to_string(totals.unattributedPages);
         if (!options.passes.reference.empty()) recorded += ",\"differing_passes\":" + std::to_string(totals.differingPasses) + ",\"differing_pages\":" + std::to_string(totals.differingPages) + ",\"out_of_step_pages\":" + std::to_string(totals.outOfStepPages) + ",\"unmatched_passes\":" + std::to_string(totals.unmatchedPasses);
         recorded += "}";
+        if (pictures != nullptr) recorded += pictures->Json();
     }
     if (replay.unfinished == 0) {
         for (const auto& dump : options.dumps) writeDump(dump);

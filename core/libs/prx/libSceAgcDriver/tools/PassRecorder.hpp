@@ -37,6 +37,7 @@ struct PassRecorderOptions {
     std::set<std::string> content;
     bool everyContent = false;
     std::size_t frames = std::numeric_limits<std::size_t>::max();
+    std::function<void(std::size_t)> flipped;
 };
 
 struct PassRecorderTotals {
@@ -60,6 +61,7 @@ public:
 
     void RegisterProgram(std::uint64_t header);
     void Start();
+    bool Stopped() const { return stopped.load(std::memory_order_acquire); }
     void BeforePacket(const ObservedPacket& packet) override;
     void AfterWork(std::uint32_t queue, WorkOutcome outcome) override;
     void EndSubmission(std::uint32_t queue, std::uint64_t serial) override;

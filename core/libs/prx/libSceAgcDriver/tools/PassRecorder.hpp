@@ -81,7 +81,8 @@ private:
 
     struct PageChange {
         std::uint64_t address;
-        std::uint64_t digest;
+        std::uint64_t before;
+        std::uint64_t after;
     };
 
     struct Program {

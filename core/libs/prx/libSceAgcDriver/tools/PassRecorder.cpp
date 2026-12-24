@@ -494,8 +494,8 @@ std::vector<PassRecorder::PageChange> PassRecorder::compare(std::vector<MemoryRu
             const auto digest = digestOf(first, last);
             auto& known = digests[piece.range->firstPage + static_cast<std::size_t>(page)];
             if (known == digest) continue;
+            found[index].push_back({first, known, digest});
             known = digest;
-            found[index].push_back({first, digest});
         }
     });
     std::vector<PageChange> changes;
@@ -535,7 +535,7 @@ std::uint64_t PassRecorder::storeContent() {
 }
 
 void PassRecorder::writeEntry(std::string entry, const std::vector<PageChange>& changes) {
-    static_assert(sizeof(PageChange) == 16);
+    static_assert(sizeof(PageChange) == 24);
     const auto bytes = std::as_bytes(std::span(changes));
     entry += ",\"pages\":" + std::to_string(changes.size()) + ",\"pages_at\":" + std::to_string(pagesWritten) + ",\"digest\":\"" + hexadecimal(GuestMemory::PageDigest(bytes.data(), bytes.size())) + "\"}\n";
     passes << entry;

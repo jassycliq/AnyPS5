@@ -1417,7 +1417,8 @@ struct Replay {
                         turn.notify_all();
                     };
                     const auto kind = calls[index].kind;
-                    const bool ordered = kind == FrameCallKind::Memory || kind == FrameCallKind::RegisterVideoOutput || kind == FrameCallKind::UnregisterVideoOutput;
+                    const bool queued = kind == FrameCallKind::Submit || kind == FrameCallKind::Flip;
+                    const bool ordered = kind == FrameCallKind::Memory || kind == FrameCallKind::RegisterVideoOutput || kind == FrameCallKind::UnregisterVideoOutput || (queued && passes != nullptr);
                     if (!ordered) advance();
                     try {
                         execute(calls[index]);

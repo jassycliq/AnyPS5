@@ -1809,6 +1809,16 @@ PassRecord recordPasses(const std::filesystem::path& tool, const std::filesystem
     return record;
 }
 
+void testConcurrentRecords(const std::filesystem::path& tool) {
+    const std::filesystem::path capture(std::getenv("APS5_FRAME_CAPTURE"));
+    const auto first = recordPasses(tool, capture, "first record");
+    for (const std::string name : {"second record", "third record"}) {
+        const auto again = recordPasses(tool, capture, name);
+        for (std::size_t index = 0; index < std::min(first.lines.size(), again.lines.size()); ++index) check(again.lines[index] == first.lines[index], "the " + name + " of two threads' submissions differs from the first: " + again.lines[index] + " instead of " + first.lines[index]);
+        check(again.lines.size() == first.lines.size() && again.pages == first.pages, "the " + name + " of two threads' submissions holds other entries or pages than the first");
+    }
+}
+
 std::map<std::uint64_t, std::uint64_t> changedPages(const PassRecord& record, const std::string& pass, bool before = false) {
     const auto count = passValues(pass, "pages").at(0);
     const auto first = passValues(pass, "pages_at").at(0);
@@ -2102,8 +2112,10 @@ int main(int argc, char** argv) {
                 throw Inconclusive(std::string("no usable Vulkan device: ") + error.what());
             }
             test->second(argv[1]);
-        } else if (mode == "concurrent") testConcurrentCopies(argv[1]);
-        else if (mode == "subpage") testSubpageRanges(argv[1]);
+        } else if (mode == "concurrent") {
+            testConcurrentCopies(argv[1]);
+            testConcurrentRecords(argv[1]);
+        } else if (mode == "subpage") testSubpageRanges(argv[1]);
         else if (mode == "reservation_error") testReservationError(argv[1]);
         else if (mode == "rewind") testParkedRewindReplays(argv[1]);
         else if (mode == "rewind_reuse") testRewindTargetReuse(argv[1]);

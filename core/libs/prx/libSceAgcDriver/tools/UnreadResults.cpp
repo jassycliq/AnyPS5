@@ -1,5 +1,6 @@
 #include "CaptureSlots.hpp"
 #include "CapturedMemory.hpp"
+#include "CommandBuffers.hpp"
 #include "ComparisonReport.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4Opcodes.hpp"
@@ -166,7 +167,8 @@ struct PacketResults {
     std::uint64_t submissions = 0;
     std::map<std::string, std::uint64_t> counts;
     std::vector<MemoryPiece> copied;
-    std::set<std::uint64_t> counters;
+    std::map<std::uint64_t, std::uint64_t> drawsBefore;
+    std::map<std::uint64_t, std::uint64_t> drawsCounted;
     std::set<std::uint64_t> tested;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> levelReports;
 };
@@ -191,22 +193,8 @@ public:
 private:
     void walk(const AgcDriver::FrameCall& call) {
         ++results.submissions;
-        const auto bytes = call.size <= std::numeric_limits<std::uint64_t>::max() / sizeof(std::uint32_t) ? memory.Read(call.address, call.size * sizeof(std::uint32_t)) : std::nullopt;
-        if (!bytes) {
-            ++results.counts["unreadable submission"];
-            return;
-        }
-        std::vector<std::uint32_t> words(bytes->size() / sizeof(std::uint32_t));
-        if (!words.empty()) std::memcpy(words.data(), bytes->data(), words.size() * sizeof(std::uint32_t));
-        for (std::span<const std::uint32_t> rest(words); !rest.empty();) {
-            const auto length = AgcDriver::Pm4::PacketWords(rest.front());
-            if (length > rest.size()) {
-                ++results.counts["truncated packet"];
-                return;
-            }
-            if (!AgcDriver::Pm4::FillerPacket(rest.front()) && (rest.front() >> 30u) == 3u) note(rest.first(length));
-            rest = rest.subspan(length);
-        }
+        const auto problem = AgcDriver::WalkCommands(call.address, call.size, [this](std::uint64_t address, std::size_t bytes) { return memory.Read(address, bytes); }, [this](std::span<const std::uint32_t> packet, const AgcDriver::CommandPlace&) { note(packet); });
+        if (!problem.empty()) ++results.counts[std::string(problem)];
     }
 
     void note(std::span<const std::uint32_t> packet) {
@@ -222,13 +210,20 @@ private:
             if (((packet[1] >> 16u) & 7u) == 1u) results.tested.insert(addressAt(2));
         } else if (opcode == 0x8e && packet.size() == 5) {
             ++results.levelReports[{addressAt(2), packet[1]}];
-        } else if (AgcDriver::Pm4::SampleDump(packet) && packet.size() == 4) results.counters.insert(AgcDriver::Pm4::SampleDumpAddress(packet));
+        } else if (AgcDriver::Pm4::SampleDump(packet) && packet.size() == 4) noteCounter(AgcDriver::Pm4::SampleDumpAddress(packet));
+        else if (AgcDriver::Pm4::DrawOpcode(opcode)) ++draws;
+    }
+
+    void noteCounter(std::uint64_t address) {
+        if (const auto begin = results.drawsBefore.find(address - EndOfPair); address % (2 * EndOfPair) != 0 && begin != results.drawsBefore.end()) results.drawsCounted[begin->first] += draws - begin->second;
+        results.drawsBefore[address] = draws;
     }
 
     const AgcDriver::FrameCaptureReader& capture;
     AgcDriver::CapturedMemory memory;
     std::map<std::uint64_t, std::vector<const AgcDriver::FrameMemoryChunk*>> changes;
     PacketResults results;
+    std::uint64_t draws = 0;
 };
 
 class UnreadResults {
@@ -411,33 +406,29 @@ private:
     }
 
     void printCounters() {
-        std::uint64_t pairs = 0;
         std::uint64_t passed = 0;
         std::uint64_t unready = 0;
-        std::uint64_t tested = 0;
+        std::uint64_t testedPairs = 0;
         const auto read = side.ReaderAt(*lastPass->contentAfter);
-        for (const auto begin : packets.counters) {
-            if (begin % (2 * EndOfPair) != 0 || !packets.counters.contains(begin + EndOfPair)) continue;
-            ++pairs;
-            tested += packets.tested.contains(begin) ? 1u : 0u;
-            const auto bytes = read(begin, static_cast<std::size_t>(AgcDriver::Pm4::SampleDumpBlocks * AgcDriver::Pm4::SampleDumpStride));
-            if (!bytes) {
-                ++unready;
-                continue;
-            }
-            std::array<std::uint64_t, 2 * AgcDriver::Pm4::SampleDumpBlocks> values{};
-            std::memcpy(values.data(), bytes->data(), sizeof(values));
+        for (const auto& [begin, draws] : packets.drawsCounted) {
+            const bool tested = packets.tested.contains(begin);
+            testedPairs += tested ? 1u : 0u;
             std::uint64_t samples = 0;
-            bool ready = false;
-            for (std::size_t block = 0; block < values.size(); block += 2) {
-                if ((values[block] & values[block + 1] & CounterReady) == 0) continue;
-                ready = true;
-                samples += values[block + 1] - values[block];
+            std::uint32_t ready = 0;
+            if (const auto bytes = read(begin, static_cast<std::size_t>(AgcDriver::Pm4::SampleDumpBlocks * AgcDriver::Pm4::SampleDumpStride))) {
+                std::array<std::uint64_t, 2 * AgcDriver::Pm4::SampleDumpBlocks> values{};
+                std::memcpy(values.data(), bytes->data(), sizeof(values));
+                for (std::size_t block = 0; block < AgcDriver::Pm4::SampleDumpBlocks; ++block) {
+                    if ((values[2 * block] & values[2 * block + 1] & CounterReady) == 0) continue;
+                    ready |= 1u << block;
+                    samples += values[2 * block + 1] - values[2 * block];
+                }
             }
-            unready += ready ? 0u : 1u;
+            unready += ready == 0 ? 1u : 0u;
             passed += samples != 0 ? 1u : 0u;
+            std::printf("{\"kind\":\"sample_count\",\"address\":%llu,\"draws\":%llu,\"samples\":%llu,\"ready_blocks\":%u,\"tested_by_the_card\":%s}\n", number(begin), number(draws), number(samples), ready, tested ? "true" : "false");
         }
-        if (!packets.counters.empty()) std::printf("{\"kind\":\"sample_counts\",\"places\":%zu,\"pairs\":%llu,\"with_samples\":%llu,\"not_ready\":%llu,\"tested_by_the_card\":%llu}\n", packets.counters.size(), number(pairs), number(passed), number(unready), number(tested));
+        if (!packets.drawsBefore.empty()) std::printf("{\"kind\":\"sample_counts\",\"places\":%zu,\"pairs\":%zu,\"with_samples\":%llu,\"not_ready\":%llu,\"tested_by_the_card\":%llu}\n", packets.drawsBefore.size(), packets.drawsCounted.size(), number(passed), number(unready), number(testedPairs));
     }
 
     static unsigned long long number(std::uint64_t value) { return value; }

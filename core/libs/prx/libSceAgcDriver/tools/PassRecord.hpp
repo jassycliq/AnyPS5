@@ -35,6 +35,7 @@ struct RecordedPass {
     std::optional<std::uint64_t> contentBefore;
     std::optional<std::uint64_t> contentAfter;
     std::optional<std::uint64_t> contentDiffering;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> outOfStep;
     std::vector<RecordedPage> pages;
 };
 
@@ -51,6 +52,7 @@ public:
     const std::string& StartDigest() const { return startDigest; }
     const std::string& EndDigest() const { return endDigest; }
     const std::string& PassSize() const { return passSize; }
+    std::optional<std::uint64_t> FrameLimit() const { return frameLimit; }
     const std::string& SteppedFrom() const { return steppedFrom; }
 
 private:
@@ -68,6 +70,7 @@ private:
     std::string startDigest;
     std::string endDigest;
     std::string passSize;
+    std::optional<std::uint64_t> frameLimit;
     std::string steppedFrom;
 };
 

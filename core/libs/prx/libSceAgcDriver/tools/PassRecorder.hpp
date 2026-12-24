@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PASSRECORDER_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PASSRECORDER_HPP
 
+#include "PassRecord.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -31,6 +32,7 @@ enum class PassSize : std::uint8_t { Draw, Targets, Replay };
 
 struct PassRecorderOptions {
     std::filesystem::path directory;
+    std::filesystem::path reference;
     PassSize size = PassSize::Targets;
     std::set<std::string> content;
     bool everyContent = false;
@@ -42,12 +44,16 @@ struct PassRecorderTotals {
     std::uint64_t changedPages = 0;
     std::uint64_t unattributedPages = 0;
     std::uint64_t skipped = 0;
+    std::uint64_t differingPasses = 0;
+    std::uint64_t differingPages = 0;
+    std::uint64_t outOfStepPages = 0;
+    std::uint64_t unmatchedPasses = 0;
     std::size_t frames = 0;
 };
 
 class PassRecorder final : public IPacketObserver {
 public:
-    PassRecorder(PassRecorderOptions options, MemoryRuns captured);
+    PassRecorder(PassRecorderOptions options, MemoryRuns captured, const FrameCaptureReader& capture);
     ~PassRecorder() override;
     PassRecorder(const PassRecorder&) = delete;
     PassRecorder& operator=(const PassRecorder&) = delete;
@@ -139,6 +145,8 @@ private:
     void noteStore(std::uint64_t address, std::uint64_t bytes, bool clock);
     std::string gpuOnly();
     std::uint64_t storeContent();
+    std::string followReference(const std::string& id, const std::vector<PageChange>& changes);
+    std::size_t digestIndex(std::uint64_t page) const;
     StagePrograms graphicsPrograms(const Registers& shader, const Registers& context);
     std::string programList(const Pass& pass);
     std::string dispatchGroups(const ObservedPacket& packet) const;
@@ -162,6 +170,9 @@ private:
     std::ofstream pages;
     std::ofstream timings;
     std::unique_ptr<FrameCaptureWriter> content;
+    std::unique_ptr<PassRecord> reference;
+    std::unique_ptr<RecordedMemory> referenceMemory;
+    std::vector<std::uint64_t> startDigests;
     std::uint64_t contentGroup = 0;
     std::uint64_t pagesWritten = 0;
     std::uint64_t writes = 0;

@@ -1534,6 +1534,7 @@ int usage() {
     std::fprintf(stderr, "usage: agc_frame_replay <capture directory> [--no-pace] [--pace-timeout-ms <n>] [--no-release] [--release-after-ms <n>] [--strict]\n"
                          "                        [--repeat <n>] [--cold-pipelines] [--gpu-time] [--dump <address>:<bytes>:<file>]...\n"
                          "                        [--passes <directory> [--pass-size draw|targets|replay] [--pass-frames <n>] [--pass-content all|<pass>[,<pass>]...]]\n"
+                         "                        [--passes <directory> --pass-reference <directory>]\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
                          "  build's AGC driver with no title running, and prints one JSON line with the frame times\n"
                          "  --no-pace           issues calls without waiting for the in-flight depth the title had\n"
@@ -1568,7 +1569,9 @@ int usage() {
                          "  --pass-size         targets, the default, joins consecutive draws to the same targets into one pass; draw makes each\n"
                          "                      draw a pass; replay runs nothing on its own and writes one entry for the whole replay\n"
                          "  --pass-frames <n>   records the first n frames\n"
-                         "  --pass-content      stores the memory before and after each named pass, or every pass\n");
+                         "  --pass-content      stores the memory before and after each named pass, or every pass\n"
+                         "  --pass-reference    starts each pass from the memory that a record made with --pass-content all holds, so that a\n"
+                         "                      difference shows only at the pass that makes it; takes that record's pass size and frames\n");
     return 2;
 }
 
@@ -1930,7 +1933,7 @@ int run(const Options& options) {
     const auto loaded = Clock::now();
     Replay replay{options, reader};
     replay.skipped = std::move(skipped);
-    if (!options.passes.directory.empty()) replay.passes = new AgcDriver::PassRecorder(options.passes, gpuRanges(reader, replay.skipped));
+    if (!options.passes.directory.empty()) replay.passes = new AgcDriver::PassRecorder(options.passes, gpuRanges(reader, replay.skipped), reader);
     for (const auto& chunk : reader.Chunks()) {
         if (chunk.kind == FrameMemoryKind::Delta) replay.groups[chunk.group].push_back(&chunk);
     }
@@ -2001,7 +2004,9 @@ int run(const Options& options) {
     if (replay.passes != nullptr) {
         const auto totals = replay.passes->Finish();
         observePackets(nullptr);
-        recorded = ",\"recorded\":{\"frames\":" + std::to_string(totals.frames) + ",\"entries\":" + std::to_string(totals.entries) + ",\"changed_pages\":" + std::to_string(totals.changedPages) + ",\"skipped\":" + std::to_string(totals.skipped) + ",\"unattributed_pages\":" + std::to_string(totals.unattributedPages) + "}";
+        recorded = ",\"recorded\":{\"frames\":" + std::to_string(totals.frames) + ",\"entries\":" + std::to_string(totals.entries) + ",\"changed_pages\":" + std::to_string(totals.changedPages) + ",\"skipped\":" + std::to_string(totals.skipped) + ",\"unattributed_pages\":" + std::to_string(totals.unattributedPages);
+        if (!options.passes.reference.empty()) recorded += ",\"differing_passes\":" + std::to_string(totals.differingPasses) + ",\"differing_pages\":" + std::to_string(totals.differingPages) + ",\"out_of_step_pages\":" + std::to_string(totals.outOfStepPages) + ",\"unmatched_passes\":" + std::to_string(totals.unmatchedPasses);
+        recorded += "}";
     }
     if (replay.unfinished == 0) {
         for (const auto& dump : options.dumps) writeDump(dump);
@@ -2151,6 +2156,7 @@ int main(int argc, char** argv) {
         else if (argument == "--dump" && index + 1 < count) options.dumps.push_back(parseDump(paths[++index]));
         else if (argument == "--frames" && index + 1 < count) options.frames = paths[++index];
         else if (argument == "--passes" && index + 1 < count) options.passes.directory = paths[++index];
+        else if (argument == "--pass-reference" && index + 1 < count) options.passes.reference = paths[++index];
         else if (argument == "--pass-size" && index + 1 < count) {
             const std::string_view value = arguments[++index];
             if (value == "draw") options.passes.size = AgcDriver::PassSize::Draw;
@@ -2175,7 +2181,8 @@ int main(int argc, char** argv) {
     if (options.directory.empty()) return usage();
     const auto& passes = options.passes;
     const bool stepping = passes.everyContent || !passes.content.empty() || passes.frames != AgcDriver::PassRecorderOptions{}.frames;
-    if (passes.directory.empty() && (stepping || passes.size != AgcDriver::PassSize::Targets)) return usage();
+    const bool chosen = stepping || passes.size != AgcDriver::PassSize::Targets;
+    if (passes.directory.empty() ? chosen || !passes.reference.empty() : chosen && !passes.reference.empty()) return usage();
     if (passes.size == AgcDriver::PassSize::Replay && stepping) return usage();
     if (!passes.directory.empty() && (options.repeat != 1 || !options.pace)) return usage();
     int code = 2;

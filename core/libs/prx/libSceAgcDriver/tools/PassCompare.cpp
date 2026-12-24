@@ -131,7 +131,8 @@ Verdict judge(const PassRecord& reference, const RecordedPass& expected, const P
         left += wanted ? 1 : 0;
         right += written ? 1 : 0;
         if (wantedAfter == foundAfter) continue;
-        if (wantedBefore != foundBefore) {
+        const bool outOfStep = std::ranges::any_of(found.outOfStep, [&](const auto& run) { return address >= run.first && address - run.first < run.second; });
+        if (wantedBefore != foundBefore || outOfStep) {
             ++verdict.inherited;
             continue;
         }

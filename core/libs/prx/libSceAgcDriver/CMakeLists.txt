@@ -1178,6 +1178,7 @@ configure_windows_unwind(agc_shader_replay)
 
 add_executable(agc_frame_replay EXCLUDE_FROM_ALL
         tools/FrameReplay.cpp
+        tools/PassRecord.cpp
         tools/PassRecorder.cpp
         Execution/src/FrameCapture.cpp
 )

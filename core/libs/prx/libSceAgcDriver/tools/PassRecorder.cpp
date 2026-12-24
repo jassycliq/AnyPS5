@@ -47,6 +47,13 @@ std::string_view nameOf(PassSize size) {
     throw std::runtime_error("pass record: unknown pass size");
 }
 
+PassSize sizeNamed(std::string_view name) {
+    for (const auto size : {PassSize::Draw, PassSize::Targets}) {
+        if (nameOf(size) == name) return size;
+    }
+    throw std::runtime_error("pass record: the reference record has no passes");
+}
+
 double milliseconds(Clock::duration duration) {
     return std::chrono::duration<double, std::milli>(duration).count();
 }
@@ -188,19 +195,27 @@ void PassRecorder::Step::Release() {
     freed.notify_all();
 }
 
-PassRecorder::PassRecorder(PassRecorderOptions requested, MemoryRuns captured) : options(std::move(requested)) {
+PassRecorder::PassRecorder(PassRecorderOptions requested, MemoryRuns captured, const FrameCaptureReader& capture) : options(std::move(requested)) {
     std::size_t firstPage = 0;
     for (const auto& [first, last] : merged(std::move(captured))) {
         ranges.push_back({first, last, firstPage});
         firstPage += GuestMemory::DigestPages(first, static_cast<std::size_t>(last - first));
     }
     digests.resize(firstPage);
+    if (!options.reference.empty()) {
+        reference = std::make_unique<PassRecord>(options.reference);
+        const bool complete = std::ranges::all_of(reference->Passes(), [](const RecordedPass& pass) { return pass.kind == "cpu" || pass.contentAfter; });
+        if (!complete || !reference->SteppedFrom().empty()) throw std::runtime_error("pass record: " + options.reference.string() + " does not hold the memory of every pass; record it with --pass-content all");
+        referenceMemory = std::make_unique<RecordedMemory>(capture, options.reference);
+        options.size = sizeNamed(reference->PassSize());
+        if (const auto limit = reference->FrameLimit()) options.frames = static_cast<std::size_t>(*limit);
+    }
     std::filesystem::create_directories(options.directory);
     passes = create(options.directory / "passes.jsonl");
     packets = create(options.directory / "packets.jsonl");
     pages = create(options.directory / "pages.bin", std::ios::out | std::ios::binary);
     timings = create(options.directory / "timings.jsonl");
-    if (options.everyContent || !options.content.empty()) content = std::make_unique<FrameCaptureWriter>(options.directory / "content");
+    if (options.everyContent || !options.content.empty() || reference != nullptr) content = std::make_unique<FrameCaptureWriter>(options.directory / "content");
 }
 
 PassRecorder::~PassRecorder() = default;
@@ -235,8 +250,15 @@ void PassRecorder::Start() {
     Timing timing;
     static_cast<void>(scan(timing, true));
     if (content != nullptr) stored = digests;
-    passes << "{\"kind\":\"start\",\"version\":1,\"page_bytes\":" << PageBytes << ",\"ranges\":" << ranges.size() << ",\"range_bytes\":" << bytes << ",\"range_pages\":" << digests.size() << ",\"size\":\"" << nameOf(options.size)
-           << "\",\"digest\":\"" << hexadecimal(GuestMemory::PageDigest(reinterpret_cast<const std::byte*>(digests.data()), digests.size() * sizeof(std::uint64_t))) << "\"}\n";
+    const auto digest = hexadecimal(GuestMemory::PageDigest(reinterpret_cast<const std::byte*>(digests.data()), digests.size() * sizeof(std::uint64_t)));
+    passes << "{\"kind\":\"start\",\"version\":" << PassRecord::Version << ",\"page_bytes\":" << PageBytes << ",\"ranges\":" << ranges.size() << ",\"range_bytes\":" << bytes << ",\"range_pages\":" << digests.size() << ",\"size\":\"" << nameOf(options.size) << "\"";
+    if (options.frames != PassRecorderOptions{}.frames) passes << ",\"pass_frames\":" << options.frames;
+    if (reference != nullptr) {
+        if (reference->StartDigest() != digest) throw std::runtime_error("pass record: " + options.reference.string() + " starts from different memory; it must record the same capture");
+        startDigests = digests;
+        passes << ",\"reference\":\"" << reference->EndDigest() << "\"";
+    }
+    passes << ",\"digest\":\"" << digest << "\"}\n";
     requireWritten(passes, "passes.jsonl");
     stopped.store(false, std::memory_order_release);
 }
@@ -534,6 +556,55 @@ std::uint64_t PassRecorder::storeContent() {
     return contentGroup;
 }
 
+std::size_t PassRecorder::digestIndex(std::uint64_t page) const {
+    const auto* const range = rangeOf(page, 1);
+    if (range == nullptr) throw std::runtime_error("pass record: the reference record lists a page outside the captured memory");
+    return range->firstPage + static_cast<std::size_t>((page - (range->begin & ~(PageBytes - 1))) / PageBytes);
+}
+
+std::string PassRecorder::followReference(const std::string& id, const std::vector<PageChange>& changes) {
+    const auto* const expected = reference->Find(id);
+    if (expected == nullptr) {
+        ++totals.unmatchedPasses;
+        return {};
+    }
+    std::map<std::uint64_t, std::uint64_t> held;
+    for (const auto& change : changes) held.emplace(change.address, change.before);
+    for (const auto& page : expected->pages) held.emplace(page.address, digests[digestIndex(page.address)]);
+    const auto pageEnd = [&](std::uint64_t page) { return std::min((page & ~(PageBytes - 1)) + PageBytes, rangeOf(page, 1)->end); };
+    const auto owned = [&](std::uint64_t page) { return std::ranges::any_of(ownedByGpu, [&](const auto& run) { return page < run.second && run.first < pageEnd(page); }); };
+    MemoryRuns differing;
+    MemoryRuns outOfStep;
+    for (const auto& [page, before] : held) {
+        const auto index = digestIndex(page);
+        const auto listed = std::ranges::lower_bound(expected->pages, page, {}, &RecordedPage::address);
+        const bool written = listed != expected->pages.end() && listed->address == page;
+        const auto wantedBefore = written ? listed->before : reference->DigestBefore(*expected, page).value_or(startDigests[index]);
+        if (digests[index] == (written ? listed->after : wantedBefore)) continue;
+        const bool compared = before == wantedBefore && !owned(page);
+        ++(compared ? totals.differingPages : totals.outOfStepPages);
+        auto& runs = compared ? differing : outOfStep;
+        if (!runs.empty() && runs.back().second == page) runs.back().second = pageEnd(page);
+        else runs.emplace_back(page, pageEnd(page));
+    }
+    std::string text;
+    if (!outOfStep.empty()) {
+        for (auto& [first, last] : outOfStep) last -= first;
+        text = ",\"out_of_step\":" + pairList(outOfStep);
+    }
+    if (differing.empty()) return text;
+    ++totals.differingPasses;
+    ++contentGroup;
+    for (const auto& [first, last] : differing) {
+        const std::span memory(reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(first)), static_cast<std::size_t>(last - first));
+        content->WriteDelta(contentGroup, 0, first, memory);
+        const auto wanted = referenceMemory->Read(*expected->contentAfter, first, memory.size());
+        std::memcpy(memory.data(), wanted.data(), wanted.size());
+        for (auto page = first; page < last; page = pageEnd(page)) digests[digestIndex(page)] = digestOf(page, pageEnd(page));
+    }
+    return text + ",\"content_differing\":" + std::to_string(contentGroup);
+}
+
 void PassRecorder::writeEntry(std::string entry, const std::vector<PageChange>& changes) {
     static_assert(sizeof(PageChange) == 24);
     const auto bytes = std::as_bytes(std::span(changes));
@@ -568,6 +639,7 @@ void PassRecorder::end(std::uint32_t queue, Lane& lane) {
     if (!pass.stores.empty()) entry += ",\"stores\":" + pairList(pass.stores);
     entry += gpuOnly();
     if (pass.contentBefore) entry += ",\"content_before\":" + std::to_string(*pass.contentBefore) + ",\"content_after\":" + std::to_string(storeContent());
+    if (reference != nullptr) entry += followReference(pass.id, changes);
     writeEntry(std::move(entry), changes);
     totals.skipped += pass.skipped;
     char text[256];

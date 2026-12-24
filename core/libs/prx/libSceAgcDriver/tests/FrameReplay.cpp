@@ -2062,6 +2062,16 @@ std::vector<std::byte> recordedBytes(const FrameCaptureReader& capture, const Fr
     return result;
 }
 
+void setProgramToSkip(std::uint64_t address) {
+    char text[17];
+    std::snprintf(text, sizeof(text), "%llx", static_cast<unsigned long long>(address));
+#ifdef _WIN32
+    _putenv_s("APS5_SKIP_SHADER", text);
+#else
+    setenv("APS5_SKIP_SHADER", text, 1);
+#endif
+}
+
 void testPassRecord(const std::filesystem::path& tool) {
     constexpr std::uint32_t ComputeQueue = 0x20;
     constexpr std::size_t FillAt = 256 * 1024;
@@ -2072,6 +2082,7 @@ void testPassRecord(const std::filesystem::path& tool) {
     const auto* const fill = registerShader(work.base, FillCode, 0);
     const auto* const vertex = registerShader(work.base + 1024, DepthVertexCode, 2);
     const auto* const pixel = registerShader(work.base + 2048, DepthPixelCode, 1);
+    const auto* const drawing = registerShader(work.base + 3072, DepthVertexCode, 2);
     auto* const filled = reinterpret_cast<std::uint32_t*>(work.base + FillAt);
     auto* const depthCopy = work.base + DepthCopyAt;
     auto* const later = reinterpret_cast<std::uint32_t*>(work.base + 64 * 1024);
@@ -2090,7 +2101,7 @@ void testPassRecord(const std::filesystem::path& tool) {
     const std::array<std::uint32_t, 8> clockStore{0xc0064900u, 0x06200504u, 0x60000000u, static_cast<std::uint32_t>(at(clock)), static_cast<std::uint32_t>(at(clock) >> 32u), 0u, 0u, 0u};
     std::vector<std::uint32_t> words(clockStore.begin(), clockStore.end());
     appendFill(words, fill, filled);
-    appendDepthDraw(words, vertex, pixel, reinterpret_cast<const float*>(depthCopy), at(planes.base), at(planes.base + HtileOffset), false, 0, 0);
+    appendDepthDraw(words, drawing, pixel, reinterpret_cast<const float*>(depthCopy), at(planes.base), at(planes.base + HtileOffset), false, 0, 0);
     words.insert(words.end(), {0xc0012d00u, 3u, 2u});
     appendDepthDraw(words, vertex, pixel, reinterpret_cast<const float*>(depthCopy), at(planes.base), at(planes.base + HtileOffset), true, 0, 0);
     buffer.cursor_up = std::copy(words.begin(), words.end(), buffer.cursor_up);
@@ -2169,8 +2180,27 @@ void testPassRecord(const std::filesystem::path& tool) {
     const auto whole = recordPasses(tool, capture, "record of the replay", " --pass-size replay");
     check(whole.passes.size() == 1 && passId(whole.passes[0]) == "replay" && finalDigest(whole) == finalDigest(record), "the replay without stops did not leave the memory that the stepped replay left");
 
+    const auto fromRecord = " --pass-reference \"" + record.directory.string() + "\"";
+    const auto differs = [](const std::string& pass) { return pass.find("\"content_differing\"") != std::string::npos; };
+    const auto stepped = recordPasses(tool, capture, "stepped record", fromRecord);
+    for (std::size_t index = 0; index < Kinds.size(); ++index) {
+        const auto& pass = record.passes[index];
+        const auto stored = pass.find(",\"content_before\"");
+        check(stepped.passes.at(index) == pass.substr(0, stored) + pass.substr(pass.find(",\"pages\"", stored)), "a replay that starts each pass from the record's memory has another pass " + std::to_string(index) + ": " + stepped.passes[index]);
+    }
+    setProgramToSkip(at(drawing));
+    const auto dropped = recordPasses(tool, capture, "record without depth draws");
+    const auto droppedStepped = recordPasses(tool, capture, "stepped record without depth draws", fromRecord);
+    setProgramToSkip(0);
+    check(changedPages(dropped, dropped.passes[2]).empty() && changedPages(dropped, dropped.passes[3]) != depthPages, "the depth copy did not depend on the dropped depth draws: " + dropped.passes[3]);
+    check(changedPages(droppedStepped, droppedStepped.passes[2]).empty() && differs(droppedStepped.passes[2]), "the stepped replay does not name the pass whose draws were dropped: " + droppedStepped.passes[2]);
+    check(changedPages(droppedStepped, droppedStepped.passes[3]) == depthPages && std::ranges::count_if(droppedStepped.passes, differs) == 1, "a pass after the dropped draws did not start from the record's memory: " + droppedStepped.passes[3]);
+    check(finalDigest(droppedStepped) == finalDigest(record), "the stepped replay did not end with the record's memory");
+    const FrameCaptureReader kept(droppedStepped.directory / "content");
+    check(!kept.Chunks().empty() && kept.Chunks().front().address >= at(planes.base) && kept.Read(kept.Chunks().front()) == recordedBytes(original, content, passValues(record.passes[2], "content_before").at(0), reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(kept.Chunks().front().address)), static_cast<std::size_t>(kept.Chunks().front().bytes)), "the stepped replay did not keep the memory that the dropped draws left");
+
     const auto directory = " --passes \"" + (capture / "refused").string() + "\"";
-    for (const auto& options : {std::string(" --pass-size draw"), std::string(" --pass-content all"), directory + " --repeat 2", directory + " --no-pace", directory + " --pass-frames 0", directory + " --pass-size whole", directory + " --pass-size replay --pass-frames 1"}) {
+    for (const auto& options : {fromRecord, directory + fromRecord + " --pass-content all", directory + fromRecord + " --pass-size draw", directory + " --pass-reference \"" + stepped.directory.string() + "\"", directory + " --pass-reference \"" + draws.directory.string() + "\"", std::string(" --pass-size draw"), std::string(" --pass-content all"), directory + " --repeat 2", directory + " --no-pace", directory + " --pass-frames 0", directory + " --pass-size whole", directory + " --pass-size replay --pass-frames 1"}) {
         const auto code = exitCode("\"" + tool.string() + "\" \"" + capture.string() + "\"" + options + " 2> \"" + (capture / "refused.log").string() + "\"");
         check(code == 2, "agc_frame_replay" + options + " exited with " + std::to_string(code) + ", expected the usage error 2");
     }

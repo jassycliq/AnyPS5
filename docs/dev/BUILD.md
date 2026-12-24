@@ -553,13 +553,15 @@ Repeat `--replay-arg` once for each argument. Use the equals form for flags, for
 
 A pass is a dispatch, a DMA copy of at least 4 KiB, a flip, or consecutive draws that bind the same color and depth targets; `--pass-size draw` makes each draw a pass. Labels, smaller copies and other packet stores belong to the pass before them, or to a `stores` entry when none is open. Each write the replay makes for the title's CPU (a memory delta, or a value that releases a wait) is a `cpu` entry. A pass is named `<queue>.<submission>.<offset>`: the submissions of its queue so far and the dword where it starts. Every replay of a capture shares these names, because a recording replay issues the title's submissions and flips one after another in captured order. `--pass-frames <n>` stops the record after n flips and lets the replay run on.
 
+`--passes <dir> --pass-reference <record>` starts each pass from the memory that `<record>`, a record of the same capture made with `--pass-content all`, holds before it. A difference then shows only at the pass that makes it, because later passes do not read it. After each pass the replay stores the pages that the pass left different and puts the reference's bytes in their place. It takes the pass size and the number of frames from `<record>`. It leaves pages alone that already differed before the pass, as when the queues take turns in another order, or whose newest contents stayed on the GPU. `recorded` in the JSON line counts the `differing_passes` and `differing_pages`, the pages left alone (`out_of_step_pages`) and the passes that `<record>` does not hold (`unmatched_passes`).
+
 The directory holds:
 
 - `passes.jsonl`: a `start` line, one line per entry in the order they ran, and an `end` line. An entry has its kind and frame, the draws or dispatches in it (`work`) with those that drew nothing (`empty`) or that the driver did not run (`skipped`), its shaders with the content hash that `--shaders` prints, the group counts, the target registers, the packet stores, the ranges whose newest contents stayed on the GPU, as with native multisample targets (`gpu_only`, only when they changed), and the count, position in `pages.bin` and digest of its changed pages.
 - `pages.bin`: the changed pages, each as three 64-bit words: its address and its digests before and after the entry.
 - `packets.jsonl`: each draw and dispatch packet with the registers that changed since the previous one of its queue.
 - `timings.jsonl`: the milliseconds each pass took to finish, to write back, to list its written pages and to hash them.
-- `content/`, with `--pass-content`: guest memory before and after the named passes, or after every pass with `all`, in the capture's chunk format. The groups up to an entry's `content_before` or `content_after`, applied in order over the capture's snapshot, give the memory at that point.
+- `content/`, with `--pass-content`: guest memory before and after the named passes, or after every pass with `all`, in the capture's chunk format. The groups up to an entry's `content_before` or `content_after`, applied in order over the capture's snapshot, give the memory at that point. With `--pass-reference`, an entry's `content_differing` group holds what the pass left in the pages that differ, and its `out_of_step` lists the address and size of the pages left alone.
 
 Words that receive a GPU clock count as zero, and the `end` line lists them (`clocks`). The `end` line also counts the pages that changed outside every entry (`unattributed_pages`, 0 in a complete record) and gives a digest of all recorded memory. Because results are written back after every pass, a fault that needs them to stay on the GPU does not show. To look for one, compare that final digest with the one of `--pass-size replay`, which steps nothing and writes one entry for the whole replay.
 
@@ -568,6 +570,16 @@ Words that receive a GPU clock count as zero, and the `end` line lists them (`cl
 `agc_pass_compare <reference record> <tested record> [--capture <dir>] [--images <dir>] [--limit <n>]` compares two records of one capture, made with two builds, drivers or GPUs at the same `--pass-size`. It exits with 0 when every pass left the same memory, 1 when one did not and 2 on an error. Build it with `ninja -C build agc_pass_compare`; it needs no GPU.
 
 It prints one JSON line for each pass that introduces a difference, in the order of the reference record. A page is `introduced` when both records held the same bytes before the pass and other bytes after it; `unwritten` counts those that only the reference changed and `unexpected` those that only the tested record changed. Pages that differed before the pass are `inherited`. A pass also introduces a difference when it reads one, so start with the first line. The last line is a summary: the passes compared, how many were the same, introduced a difference or only inherited one, the passes only one record has, the entry at which the two orders first differ (`first_out_of_order`; the queues of a capture can take turns differently), and in `content` the passes to name in `--pass-content`.
+
+To check one GPU or driver against another, keep each pass's difference to itself with `--pass-reference`:
+
+```sh
+agc_frame_replay <capture> --passes reference --pass-content all
+ANYPS5_GPU=<name> agc_frame_replay <capture> --passes tested --pass-reference reference
+agc_pass_compare reference tested --capture <capture> --images images
+```
+
+`ANYPS5_GPU` picks another GPU by a part of its name, and `VK_DRIVER_FILES` makes the Vulkan loader use another driver. Step the same GPU and driver once as well: passes that differ there too depend on timing, not on the GPU.
 
 With `--capture` and records that hold the content of the pass, each line also says how far apart the results are:
 

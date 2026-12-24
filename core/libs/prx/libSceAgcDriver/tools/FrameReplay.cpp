@@ -951,6 +951,9 @@ struct Replay {
     std::uint64_t depthPlaneGroup = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> depthPlanes;
     std::atomic<std::int64_t> paceWaitedNs{0};
+    std::atomic<std::size_t> registrationsUnderWay{0};
+    std::atomic<std::size_t> submissionsUnderWay{0};
+    std::atomic<std::uint64_t> entryWaits{0};
     std::atomic<bool> stalled{false};
     std::atomic<std::uint64_t> stalledAt{0};
     std::atomic<std::uint64_t> earlyReleases{0};
@@ -972,6 +975,14 @@ struct Replay {
         ~SettledHold() {
             if (held) AgcDriverReleaseSettled_nid_postfix();
         }
+    };
+
+    struct UnderWay {
+        std::atomic<std::size_t>& calls;
+        explicit UnderWay(std::atomic<std::size_t>& calls) : calls(calls) { calls.fetch_add(1, std::memory_order_acq_rel); }
+        UnderWay(const UnderWay&) = delete;
+        UnderWay& operator=(const UnderWay&) = delete;
+        ~UnderWay() { calls.fetch_sub(1, std::memory_order_acq_rel); }
     };
 
     double paceWaitedSeconds() const {
@@ -1102,6 +1113,27 @@ struct Replay {
             }
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
+    }
+
+    void awaitEarlierCalls(const FrameCall& call) {
+        if (!options.pace) return;
+        const auto entering = [&] {
+            return registrationsUnderWay.load(std::memory_order_acquire) != 0 || (submissionsUnderWay.load(std::memory_order_acquire) != 0 && progress().first < call.accepted - serialShift);
+        };
+        if (!entering()) return;
+        ++entryWaits;
+        const auto began = Clock::now();
+        while (entering()) {
+            if (Clock::now() - began >= options.busyTimeout) {
+                std::fprintf(stderr, "[frame-replay] call %llu (%s) gave up on an earlier call that has not entered the driver, blocked on%s\n", static_cast<unsigned long long>(call.ordinal),
+                             std::string(AgcDriver::FrameCallName(call.kind)).c_str(), describeBlocked().c_str());
+                ++paceTimeouts;
+                if (options.strict) throw std::runtime_error("frame replay: an earlier call did not enter the driver before call " + std::to_string(call.ordinal));
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        paceWaitedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count();
     }
 
     void execute(const FrameCall& call) {
@@ -1572,8 +1604,14 @@ struct Replay {
                     const auto kind = calls[index].kind;
                     const bool queued = kind == FrameCallKind::Submit || kind == FrameCallKind::Flip;
                     const bool ordered = kind == FrameCallKind::Memory || kind == FrameCallKind::RegisterVideoOutput || kind == FrameCallKind::UnregisterVideoOutput || (queued && passes != nullptr);
-                    if (!ordered) advance();
                     try {
+                        std::optional<UnderWay> underWay;
+                        if (ordered) {
+                            awaitEarlierCalls(calls[index]);
+                        } else {
+                            underWay.emplace(paced(kind) ? submissionsUnderWay : registrationsUnderWay);
+                            advance();
+                        }
                         execute(calls[index]);
                         if (ordered) advance();
                     } catch (...) {
@@ -2276,10 +2314,10 @@ int run(const Options& options) {
     }
     const auto slowest = frameMs.empty() ? 0.0 : *std::max_element(frameMs.begin(), frameMs.end());
     const auto ended = replay.endedBefore ? ",\"ended_before\":" + std::to_string(*replay.endedBefore) : std::string();
-    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"kept_labels\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_own_stores\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"depth_planes_held\":%zu,\"depth_planes_loaded\":%llu%s}\n",
+    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"kept_labels\":%llu,\"park_restores\":%llu,\"entry_waits\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_own_stores\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"depth_planes_held\":%zu,\"depth_planes_loaded\":%llu%s}\n",
                 frames, seconds, seconds > 0 ? static_cast<double>(frames) / seconds : 0.0, percentile(frameMs, 0.5), percentile(frameMs, 0.9), slowest, frameList.c_str(), passList.c_str(),
                 static_cast<unsigned long long>(replay.keptReservations.load()),
-                static_cast<unsigned long long>(replay.submits.load()), static_cast<double>(replay.deltaBytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.keptWords.load()), static_cast<unsigned long long>(replay.keptLabels.load()), static_cast<unsigned long long>(replay.parkRestores.load()), static_cast<unsigned long long>(replay.paceTimeouts.load()),
+                static_cast<unsigned long long>(replay.submits.load()), static_cast<double>(replay.deltaBytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.keptWords.load()), static_cast<unsigned long long>(replay.keptLabels.load()), static_cast<unsigned long long>(replay.parkRestores.load()), static_cast<unsigned long long>(replay.entryWaits.load()), static_cast<unsigned long long>(replay.paceTimeouts.load()),
                 replay.paceWaitedSeconds(), static_cast<unsigned long long>(replay.staleRegistrations.load()), static_cast<unsigned long long>(replay.failedRegistrations.load()),
                 static_cast<double>(replay.skipped.bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.skipped.bytes), replay.threads, static_cast<unsigned long long>(replay.earlyReleases.load()), static_cast<unsigned long long>(replay.lateReleases.load()), static_cast<unsigned long long>(replay.ownReleases.load()),
                 static_cast<unsigned long long>(replay.syntheticReleases.load()),

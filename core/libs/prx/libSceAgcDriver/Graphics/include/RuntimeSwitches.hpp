@@ -66,6 +66,7 @@ enum class RuntimeSwitch : std::size_t {
     NoWatcherBusyCheck,
     NoTopologyCacheKeep,
     NoImportRoomFailure,
+    NoBatchedUnmapWaits,
     Count,
 };
 

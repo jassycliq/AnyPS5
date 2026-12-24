@@ -500,6 +500,10 @@ void DestroyDeferred(std::vector<DeferredBatch> releasing, bool onThread) {
 struct ReleaseQueue {
     std::mutex mutex;
     std::condition_variable wake;
+    std::condition_variable released;
+    std::uint64_t handedOff = 0;
+    std::uint64_t destroyed = 0;
+    unsigned waiting = 0;
     std::vector<DeferredBatch> items;
     std::thread thread;
     bool started = false;
@@ -523,9 +527,12 @@ void ReleaseThreadMain() {
         if (queue.items.empty()) return;
         auto items = std::move(queue.items);
         queue.items.clear();
+        const auto taken = items.size();
         lock.unlock();
         DestroyDeferred(std::move(items), true);
         lock.lock();
+        queue.destroyed += taken;
+        if (queue.waiting != 0) queue.released.notify_all();
     }
 }
 
@@ -579,6 +586,7 @@ void ReleaseDeferredKeeps() {
             // fallback below, and the moves cannot throw.
             queue.items.reserve(queue.items.size() + releasing.size());
             for (auto& batch : releasing) queue.items.push_back(std::move(batch));
+            queue.handedOff += releasing.size();
             handedOff = true;
             if (profile) {
                 const auto queued = static_cast<std::uint64_t>(queue.items.size());
@@ -6451,6 +6459,15 @@ bool Recorder::FinishUpToUnlockedIfOutermost(std::uint64_t serial) {
 void Recorder::FlushDeferredReleases() {
     holdKept.clear();
     ReleaseDeferredKeeps();
+}
+
+void Recorder::WaitForHandedOffReleases() {
+    constexpr std::chrono::milliseconds Longest{100};
+    auto& queue = ReleaseThreadQueue();
+    std::unique_lock lock(queue.mutex);
+    ++queue.waiting;
+    static_cast<void>(queue.released.wait_for(lock, Longest, [&queue, target = queue.handedOff] { return queue.destroyed >= target; }));
+    --queue.waiting;
 }
 
 void Recorder::ReleaseFinishedKeeps() {

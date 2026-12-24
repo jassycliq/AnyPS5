@@ -7,6 +7,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -2049,6 +2050,88 @@ void TestAmmPrt() {
     Require(sceAmprAmmMeasureAmmCommandSizeAllocatePaForPrt(prt + 8, page, 0, cpuReadWrite) == ammRejected);
 }
 
+struct UnmapWaits {
+    GuestAllocations::Lease job;
+    std::vector<std::uint64_t> watched;
+    std::vector<std::size_t> visible;
+    bool takeRun = false;
+};
+
+UnmapWaits unmapWaits;
+
+bool Leased(const GuestAllocations::Lease& lease, std::uint64_t address) {
+    return std::any_of(lease.begin(), lease.end(), [&](const auto& range) { return range->address <= address && address < range->address + range->bytes; });
+}
+
+bool FinishJobBeforeUnmap(std::uintptr_t address, std::size_t bytes) {
+    if (unmapWaits.takeRun) static_cast<void>(GuestAllocations::GuestAllocationsTakeExpectedUnmaps_nid_no_patch(address, bytes));
+    unmapWaits.job = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    unmapWaits.visible.push_back(static_cast<std::size_t>(std::count_if(unmapWaits.watched.begin(), unmapWaits.watched.end(), [](std::uint64_t watched) { return Leased(unmapWaits.job, watched); })));
+    return true;
+}
+
+void TestAmmUnmapRuns() {
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+    std::int64_t pool = -1;
+    constexpr std::uint64_t blocks = 8;
+    Require(sceAmprAmmGiveDirectMemory(0, static_cast<std::int64_t>(sceKernelGetDirectMemorySize()), 2 * blocks * page, page, 1, &pool) == 0);
+    const std::uint64_t prt = start + 0x400000;
+    const auto block = [&](std::uint64_t index) { return prt + 2 * index * page; };
+    const auto neighbour = [&](std::uint64_t index) { return block(index) + page; };
+    Recorder reserve;
+    Require(sceAmprAmmCommandBufferMapAsPrt(&reserve.buffer, prt, 2 * blocks * page) == 0);
+    SubmitAmm(reserve);
+    Recorder neighbours;
+    for (std::uint64_t index = 0; index < blocks; ++index) Require(sceAmprAmmCommandBufferAllocatePaForPrt(&neighbours.buffer, neighbour(index), page, 0, cpuGpuReadWrite) == 0);
+    SubmitAmm(neighbours);
+
+    enum class Between { Nothing, Wait, Allocation };
+    const auto waits = [&](bool takeRun, Between between) {
+        Recorder allocate;
+        for (std::uint64_t index = 0; index < blocks; ++index) Require(sceAmprAmmCommandBufferAllocatePaForPrt(&allocate.buffer, block(index), page, 0, cpuGpuReadWrite) == 0);
+        SubmitAmm(allocate);
+        unmapWaits = {GuestAllocations::GuestAllocationsAcquire_nid_postfix(), {}, {}, takeRun};
+        for (std::uint64_t index = 0; index < blocks; ++index) unmapWaits.watched.push_back(neighbour(index));
+        alignas(8) std::uint64_t ready = 1;
+        alignas(8) std::uint64_t done = 0;
+        Recorder release;
+        for (std::uint64_t index = 0; index < blocks; ++index) {
+            if (index == blocks / 2) {
+                if (between == Between::Wait) Require(sceAmprCommandBufferWaitOnAddress(&release.buffer, &ready, 1, 0, 0) == 0);
+                if (between == Between::Allocation) Require(sceAmprAmmCommandBufferAllocatePaForPrt(&release.buffer, block(0), page, 0, cpuGpuReadWrite) == 0);
+            }
+            Require(sceAmprAmmCommandBufferUnmapToPrt(&release.buffer, block(index), page) == 0);
+        }
+        Require(sceAmprCommandBufferWriteAddressOnCompletion(&release.buffer, &done, 1) == 0);
+        GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&FinishJobBeforeUnmap);
+        SubmitAmm(release);
+        GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+        Require(done == 1);
+        for (const auto visible : unmapWaits.visible) Require(visible == blocks);
+        unmapWaits.job = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        for (std::uint64_t index = 0; index < blocks; ++index) {
+            const bool again = index == 0 && between == Between::Allocation;
+            Require(Leased(unmapWaits.job, block(index)) == again && Leased(unmapWaits.job, neighbour(index)));
+            Require(At(block(index)) == 0 && Protection(block(index)) == (again ? cpuGpuReadWrite : 0x10));
+        }
+        unmapWaits.job.clear();
+        if (between == Between::Allocation) {
+            Recorder again;
+            Require(sceAmprAmmCommandBufferUnmapToPrt(&again.buffer, block(0), page) == 0);
+            SubmitAmm(again);
+        }
+        return unmapWaits.visible.size();
+    };
+    Require(waits(false, Between::Nothing) == blocks);
+    Require(waits(true, Between::Nothing) == 1);
+    Require(waits(true, Between::Wait) == 2);
+    Require(waits(true, Between::Allocation) == 1);
+}
+
 void TestWriteAddressCommand() {
     Recorder recorder;
     alignas(8) std::uint64_t target = 0;
@@ -2604,6 +2687,7 @@ int main() try {
         TestAmmOnQueueWorker();
         TestAmmRemapAndProtect();
         TestAmmPrt();
+        TestAmmUnmapRuns();
         TestAmmPrtAllocationFailureKeepsZeros();
         TestKernelWriteCommands();
         TestAmmSubmitAfterGrowth();

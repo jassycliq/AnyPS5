@@ -14,6 +14,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
@@ -1562,9 +1563,13 @@ std::uintptr_t _ammBase(AmmState& state) {
     return state.base;
 }
 
+bool _ammHolds(const AmmState& state, std::uint64_t address, std::uint64_t size) {
+    return state.base != 0 && address >= state.base && size <= AmmReservedBytes && address - state.base <= AmmReservedBytes - size;
+}
+
 void _ammCheckRange(AmmState& state, std::uint64_t address, std::uint64_t size) {
-    const auto base = _ammBase(state);
-    if (address < base || size > AmmReservedBytes || address - base > AmmReservedBytes - size) throw std::runtime_error("AMM: range outside the AMM virtual address range");
+    static_cast<void>(_ammBase(state));
+    if (!_ammHolds(state, address, size)) throw std::runtime_error("AMM: range outside the AMM virtual address range");
 }
 
 void _pushPhysicalInterval(std::vector<PhysicalInterval>& out, std::uint64_t start, std::uint64_t end) {
@@ -1932,14 +1937,87 @@ struct Deferred {
     int status = 0;
 };
 
+using AddressSpans = std::vector<std::pair<std::uintptr_t, std::size_t>>;
+
+template<class TCommand>
+std::optional<TCommand> _peek(const Apr::CommandBufferObject& buffer, std::uint32_t cursor, std::uint32_t bytes) {
+    if (bytes < sizeof(TCommand)) return std::nullopt;
+    TCommand command;
+    std::memcpy(&command, buffer.base + cursor, sizeof(command));
+    return command;
+}
+
+bool _continuesUnmapRun(const Apr::CommandBufferObject& buffer, std::uint32_t cursor, const Apr::CommandHeader& header, AddressSpans& unmaps) {
+    switch (header.opcode) {
+    case Apr::Opcode::AmmUnmap:
+    case Apr::Opcode::AmmMapAsPrt:
+    case Apr::Opcode::AmmUnmapToPrt: {
+        const auto command = _peek<Apr::AmmUnmapCommand>(buffer, cursor, header.bytes);
+        if (command) unmaps.emplace_back(command->address, command->size);
+        return command.has_value();
+    }
+    case Apr::Opcode::AmmMap:
+    case Apr::Opcode::AmmMapDirect: {
+        const auto command = _peek<Apr::AmmMapCommand>(buffer, cursor, header.bytes);
+        if (command) unmaps.emplace_back(command->address, command->size);
+        return command.has_value();
+    }
+    case Apr::Opcode::AmmRemap:
+    case Apr::Opcode::AmmRemapIntoPrt:
+    case Apr::Opcode::AmmMultiMap: {
+        const auto command = _peek<Apr::AmmRemapCommand>(buffer, cursor, header.bytes);
+        if (command) unmaps.emplace_back(command->address, command->size);
+        if (command && header.opcode != Apr::Opcode::AmmMultiMap) unmaps.emplace_back(command->source, command->size);
+        return command.has_value();
+    }
+    case Apr::Opcode::AmmModifyProtect:
+    case Apr::Opcode::AmmModifyMtypeProtect:
+    case Apr::Opcode::AmmAllocatePaForPrt:
+    case Apr::Opcode::MapEnd:
+    case Apr::Opcode::PushMarker:
+    case Apr::Opcode::PopMarker:
+    case Apr::Opcode::SetMarker:
+        return true;
+    default:
+        return false;
+    }
+}
+
+AddressSpans _unmapRun(const Apr::CommandBufferObject& buffer, std::uint32_t& cursor) {
+    AddressSpans unmaps;
+    while (buffer.offset - cursor >= Apr::NopHeaderBytes) {
+        const auto left = buffer.offset - cursor;
+        std::uint32_t first;
+        std::memcpy(&first, buffer.base + cursor, sizeof(first));
+        if (Apr::IsNopHeader(first)) {
+            const auto bytes = Apr::NopDwords(first) * Apr::NopHeaderBytes;
+            if (bytes > left) break;
+            cursor += bytes;
+            continue;
+        }
+        Apr::CommandHeader header;
+        if (left < sizeof(header)) break;
+        std::memcpy(&header, buffer.base + cursor, sizeof(header));
+        if (header.bytes < sizeof(header) || header.bytes > left || !_continuesUnmapRun(buffer, cursor, header, unmaps)) break;
+        cursor += header.bytes;
+    }
+    auto& state = _amm();
+    const std::lock_guard lock(state.lock);
+    std::erase_if(unmaps, [&](const auto& unmap) { return !_ammHolds(state, unmap.first, unmap.second); });
+    return unmaps;
+}
+
 std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::uintptr_t origin, int& status, std::uint32_t start = 0, ReadCursor read = {}, bool defer = false) {
     std::uint32_t cursor = start;
+    std::uint32_t runEnd = start;
+    std::optional<GuestAllocations::ExpectedUnmaps> expected;
     std::vector<Apr::ReadFileCommand> pendingReads;
     const auto reject = [&](std::string_view reason) {
         _flushReads(pendingReads, status);
         _reject(buffer, origin, cursor, reason);
     };
     while (cursor < buffer.offset) {
+        if (cursor >= runEnd) expected.reset();
         if (buffer.offset - cursor < Apr::NopHeaderBytes) reject("APR: truncated command buffer");
         std::uint32_t first;
         std::memcpy(&first, buffer.base + cursor, sizeof(first));
@@ -1993,6 +2071,11 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
             continue;
         }
         if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) reject("APR: malformed command");
+        if (AddressSpans unmaps; cursor >= runEnd && _continuesUnmapRun(buffer, cursor, header, unmaps) && !unmaps.empty()) {
+            _flushReads(pendingReads, status);
+            runEnd = cursor;
+            expected.emplace(_unmapRun(buffer, runEnd));
+        }
         switch (header.opcode) {
         case Apr::Opcode::PushMarker:
         case Apr::Opcode::PopMarker:

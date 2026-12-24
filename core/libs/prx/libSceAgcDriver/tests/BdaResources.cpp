@@ -25,6 +25,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -6600,6 +6601,57 @@ void RunHostImportIdleTests(const Context& context) {
     std::cout << "host imports unused for the idle time are released and imported again when used\n";
 }
 
+namespace {
+
+std::uint64_t addressSpaceDropsOfUnmapRun(const Context& context, bool separately) {
+    constexpr std::size_t PieceBytes = 64;
+    constexpr std::size_t UnmapCount = 4;
+    struct RestoreSwitch {
+        bool previous = RuntimeSwitches::Set(RuntimeSwitch::NoBatchedUnmapWaits);
+        ~RestoreSwitch() { RuntimeSwitches::Assign(RuntimeSwitch::NoBatchedUnmapWaits, previous); }
+    } restoreSwitch;
+    RuntimeSwitches::Assign(RuntimeSwitch::NoBatchedUnmapWaits, separately);
+    alignas(PieceBytes) std::array<std::array<std::byte, PieceBytes>, UnmapCount + 1> pieces{};
+    std::vector<std::pair<std::uintptr_t, std::size_t>> unmaps;
+    {
+        GuestAllocations::Mutation mutation;
+        for (auto& piece : pieces) mutation.Add(piece.data(), piece.size(), true, true, true);
+    }
+    for (std::size_t index = 0; index < UnmapCount; ++index) unmaps.emplace_back(reinterpret_cast<std::uintptr_t>(pieces[index].data()), PieceBytes);
+    const auto build = [&] {
+        GuestBufferMemory memory(context);
+        memory.AcquireRegistered();
+        memory.Upload(true);
+        const auto kept = reinterpret_cast<std::uintptr_t>(pieces.back().data());
+        const auto ranges = memory.AddressRanges();
+        Require(std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= kept && kept + PieceBytes <= range.end; }), "an address-based build inside a run of unmaps misses memory that stays mapped");
+        memory.WriteBack();
+    };
+    build();
+    const auto before = LeaseCounters().cacheDrops;
+    {
+        const GuestAllocations::ExpectedUnmaps expected(unmaps);
+        for (std::size_t index = 0; index < UnmapCount; ++index) {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Unmap(pieces[index].data(), PieceBytes, [](const void*, std::size_t, const void*, bool) {});
+            }
+            build();
+        }
+    }
+    const auto drops = LeaseCounters().cacheDrops - before;
+    GuestAllocations::Mutation mutation;
+    mutation.Remove(pieces.back().data());
+    return drops;
+}
+
+void unmapRunAddressSpaceTests(const Context& context) {
+    Require(addressSpaceDropsOfUnmapRun(context, true) == 4, "separately awaited unmaps did not each drop the cached address space");
+    Require(addressSpaceDropsOfUnmapRun(context, false) == 1, "a run of unmaps dropped the cached address space more than once");
+}
+
+}
+
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     faultSlotTests(context, access);
     alignas(64) std::array<std::uint32_t, 16> guest{};
@@ -6800,6 +6852,11 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
             return std::any_of(lease.begin(), lease.end(), [&](const auto& range) { return range->address == blockAddress; });
         };
         Require(registered(), "guest heap block is not registered");
+        std::array<std::byte, 64> hidden{};
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(hidden.data(), hidden.size(), false, false, false);
+        }
         const auto before = AddressSpaceCounters();
         for (int build = 0; build < 2; ++build) {
             GuestBufferMemory leased(context);
@@ -6816,11 +6873,36 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         }
         const auto after = AddressSpaceCounters();
         if (after.enabled) Require(after.hits == before.hits + 1 && after.rebuiltFirst + after.rebuiltGeneration + after.rebuiltWaiterDrop + after.rebuiltEpoch + after.rebuiltDevice == before.rebuiltFirst + before.rebuiltGeneration + before.rebuiltWaiterDrop + before.rebuiltEpoch + before.rebuiltDevice + 1, "second build did not take the cached address space");
+        if (after.enabled) {
+            const auto waits = LeaseCounters().contentionWaits;
+            std::future<void> waiting;
+            {
+                const auto pin = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+                waiting = std::async(std::launch::async, [&] {
+                    GuestAllocations::Mutation mutation;
+                    mutation.RequireUnpinned(hidden.data() + 16, 8);
+                });
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (LeaseCounters().contentionWaits == waits && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+                Require(LeaseCounters().contentionWaits > waits, "an unreadable range did not reach the lease waiter");
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                Require(AddressSpaceCounters().waiterDrops == after.waiterDrops, "a wait outside the cached lease dropped the address space");
+                GuestBufferMemory next(context);
+                next.AcquireRegistered();
+                next.Upload(true);
+                next.WriteBack();
+                Require(AddressSpaceCounters().hits == after.hits + 1, "an address-based build during an unrelated wait missed the cache");
+            }
+            waiting.get();
+        }
         GuestHeap::GuestHeapFree_nid_postfix(block);
         Require(!registered(), "freed guest heap block remains registered");
         const auto dropped = AddressSpaceCounters();
         if (dropped.enabled) Require(dropped.waiterDrops == after.waiterDrops + 1 && LeaseCounters().cacheDrops == dropped.waiterDrops, "the free did not drop the cached address space");
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(hidden.data());
     }
+    unmapRunAddressSpaceTests(context);
     importCrossingTests(context, access);
     readTrappableImportTests(context);
 #if defined(__linux__)

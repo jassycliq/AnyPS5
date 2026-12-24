@@ -346,6 +346,12 @@ struct LeaseStats {
     double contentionMs = 0;
     std::uint64_t retireSnapshots = 0;
     std::uint64_t retireSnapshotsSkipped = 0;
+    std::uint64_t contentionLocks = 0;
+    double contentionLockMs = 0;
+    std::uint64_t unmapRunWaits = 0;
+    std::uint64_t unmapsInRuns = 0;
+    std::uint64_t longestUnmapRun = 0;
+    std::uint64_t unmapRunRepeats = 0;
 };
 LeaseStats LeaseCounters();
 

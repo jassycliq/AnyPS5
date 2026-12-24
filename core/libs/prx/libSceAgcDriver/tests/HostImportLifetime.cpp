@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -701,6 +703,77 @@ void completedLeaseUnderLock(Fixture& fixture) {
 }
 
 
+struct UnmapRunWaits {
+    std::uint64_t locks = 0;
+    std::uint64_t runs = 0;
+    std::uint64_t unmaps = 0;
+    std::uint64_t longest = 0;
+    std::uint64_t repeats = 0;
+};
+
+UnmapRunWaits unmapRunWithJobsBetween(Fixture& fixture, bool separately) {
+    constexpr std::size_t UnmapCount = 8;
+    struct RestoreSwitch {
+        bool previous = RuntimeSwitches::Set(RuntimeSwitch::NoBatchedUnmapWaits);
+        ~RestoreSwitch() { RuntimeSwitches::Assign(RuntimeSwitch::NoBatchedUnmapWaits, previous); }
+    } restoreSwitch;
+    RuntimeSwitches::Assign(RuntimeSwitch::NoBatchedUnmapWaits, separately);
+    std::vector<std::unique_ptr<Allocation>> run;
+    std::vector<std::shared_ptr<ImportState>> imports;
+    std::vector<std::pair<std::uintptr_t, std::size_t>> unmaps;
+    for (std::size_t index = 0; index < UnmapCount; ++index) {
+        run.push_back(std::make_unique<Allocation>(fixture));
+        imports.push_back(fixture.Import(run.back()->Address(), run.back()->bytes));
+        unmaps.emplace_back(run.back()->Address(), run.back()->bytes);
+    }
+    Allocation neighbour(fixture);
+    Allocation partlyUnmapped(fixture, 2);
+    const auto neighbourImport = fixture.Import(neighbour.Address(), neighbour.bytes);
+    unmaps.emplace_back(partlyUnmapped.Address(), partlyUnmapped.alignment);
+    std::atomic<unsigned> finished{0};
+    const auto recordJob = [&] {
+        std::lock_guard gpu(GpuMutex());
+        auto lease = std::make_shared<GuestAllocations::Lease>(GuestAllocations::GuestAllocationsAcquire_nid_postfix());
+        const auto leased = [&](const Allocation& allocation) {
+            return std::any_of(lease->begin(), lease->end(), [&](const auto& range) { return range->address == allocation.Address() && range->bytes == allocation.bytes; });
+        };
+        Require(leased(neighbour) && leased(partlyUnmapped), "a job recorded inside a run of unmaps misses memory that stays mapped");
+        static_cast<void>(fixture.recorder->Commands());
+        fixture.recorder->Keep(std::move(lease));
+        fixture.recorder->OnComplete([&] { finished.fetch_add(1); });
+        CountLeaseOutcome(false, fixture.recorder->OpenSerial(), false);
+    };
+    struct Finish {
+        Fixture& fixture;
+        ~Finish() { fixture.Cleanup(); }
+    } finish{fixture};
+    const auto before = LeaseCounters();
+    {
+        const GuestAllocations::ExpectedUnmaps expected(unmaps);
+        for (std::size_t index = 0; index < UnmapCount; ++index) {
+            recordJob();
+            auto& allocation = *run[index];
+            GuestAllocations::Mutation mutation;
+            mutation.Unmap(allocation.data, allocation.bytes, [&](const void*, std::size_t, const void*, bool) {
+                requireFreed(imports[index]);
+                Require(finished.load() >= (separately ? index + 1 : 1), "an unmap passed the jobs recorded before its run");
+                allocation.Release();
+            });
+            allocation.registered = false;
+        }
+        Require(!neighbourImport->freed.load(), "a run of unmaps retired the import of memory that stays mapped");
+    }
+    const auto after = LeaseCounters();
+    return {after.contentionLocks - before.contentionLocks, after.unmapRunWaits - before.unmapRunWaits, after.unmapsInRuns - before.unmapsInRuns, after.longestUnmapRun, after.unmapRunRepeats - before.unmapRunRepeats};
+}
+
+void unmapRun(Fixture& fixture) {
+    const auto separately = unmapRunWithJobsBetween(fixture, true);
+    Require(separately.locks >= 8 && separately.runs == 0 && separately.repeats == 0, "separately awaited unmaps did not each take the GPU lock");
+    const auto together = unmapRunWithJobsBetween(fixture, false);
+    Require(together.locks == 1 && together.runs == 1 && together.unmaps == 9 && together.longest >= 9 && together.repeats == 0, "a run of unmaps took the GPU lock more than once");
+}
+
 struct MutationRace {
     Fixture* fixture;
     Allocation* allocation;
@@ -793,6 +866,7 @@ int RunHostImportLifetimeTests(const Context& context) {
     partialUnmap(fixture);
     protectRollback(fixture);
     completedLeaseUnderLock(fixture);
+    unmapRun(fixture);
     mutationDuringCompletion(fixture);
     blockedFree(fixture);
     failedConstruction(fixture);

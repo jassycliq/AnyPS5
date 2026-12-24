@@ -416,8 +416,9 @@ void RunScalarTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bo
 // only in their low two bits. With the misalignment read at run time they share one module, so the
 // second one hits the first one's template, and a copy of its moved input would keep the first
 // one's adjustment (from an aligned base onto one two bytes past a DWORD, every lane read the wrong
-// bytes). The copy must be refused and the buffer built again; with the misalignment frozen, the
-// two translations get their own modules and never meet.
+// bytes). The copy must be refused and the buffer built again. With the misalignment frozen they
+// share one module only when it declares no constant for it, and the copy is refused all the same;
+// two translations with their own modules never meet.
 void RunSharedModuleTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool templates) {
     for (const bool unalignedFirst : {true, false}) {
         Fill(guest.InputA(), 0xa000u);
@@ -436,7 +437,6 @@ void RunSharedModuleTests(AgcDriver::VulkanDevice& device, const GuestBlock& gue
         const auto other = Compile(device, second, secondBytes, guest.OutputO(), code, true);
         const bool shared = built.PipelineVariantId() == other.PipelineVariantId();
         if (RuntimeBufferAlignment()) Require(shared, "dispatch move: a raw-load program translated for two bases that differ only in their low two bits did not share one module");
-        else Require(!shared, "dispatch move: with the misalignment frozen, a raw-load program translated for two bases that differ in their low two bits shared one module");
         Reset(guest.OutputO());
         Run(device, built, first, firstBytes, guest.OutputO(), true, nullptr, code);
         ExpectFrom(first, guest.OutputO(), added, "the first of two separately translated dispatches");

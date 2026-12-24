@@ -13,11 +13,14 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -225,7 +228,8 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
             }
         }
         if (drained && opcode == 0x50) {
-            if (copy.has_value() && copy->bytes > gpuStoreLimit && GuestMemory::Accessible(reinterpret_cast<const void*>(copy->source), copy->bytes) && GuestMemory::Accessible(reinterpret_cast<const void*>(copy->destination), copy->bytes, true)) {
+            const bool unaligned = copy.has_value() && copy->bytes <= gpuStoreLimit && (copy->destination % 4 != 0 || copy->bytes % 4 != 0);
+            if (copy.has_value() && (copy->bytes > gpuStoreLimit || (unaligned && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoUnalignedCopyOnDevice))) && GuestMemory::Accessible(reinterpret_cast<const void*>(copy->source), copy->bytes) && GuestMemory::Accessible(reinterpret_cast<const void*>(copy->destination), copy->bytes, true)) {
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
                 std::lock_guard gpuLock(GuestMemory::GpuMutex());
                 if (const auto localDevice = device.Load()) {
@@ -244,6 +248,10 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                             orderedAlready = true;
                             drained = false;
                         }
+                    }
+                    if (unaligned) {
+                        static std::atomic<std::uint64_t> unalignedCopies{0};
+                        if (const auto count = ++unalignedCopies; (count & (count - 1u)) == 0u) std::fprintf(stderr, "[dma-unaligned] copy %llu of %zu bytes on queue %u took the device copy: path %d (1 or 3: on the card, 2: into host memory), %s\n", static_cast<unsigned long long>(count), copy->bytes, submission.queue, static_cast<int>(outcome.path), drained ? "the device still drains" : "no device drain");
                     }
                 }
             }

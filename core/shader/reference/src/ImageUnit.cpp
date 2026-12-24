@@ -376,6 +376,7 @@ bool ExecuteImage(Context& context, const Operation& operation) {
     const ImageAccess access(context, operation.instruction);
     const bool rows = opcode == 66u || opcode == 67u || opcode == 74u || opcode == 75u || opcode == 82u || opcode == 83u || opcode == 90u || opcode == 91u;
     const bool rowBits = opcode >= 112u && opcode <= 122u;
+    if (opcode == 230u || opcode == 231u) return ExecuteRayTest(access, operation.address);
     return opcode < 32u || opcode == 128u || rows || rowBits ? ExecuteTexelAccess(access) : ExecuteImageSample(access);
 }
 

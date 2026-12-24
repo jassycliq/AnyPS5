@@ -242,6 +242,7 @@ struct Context {
     ImageViews& images;
     const ComputeDispatch& dispatch;
     ExecutionReport& report;
+    RayObserver* rays;
 };
 
 [[nodiscard]] std::uint32_t ReadScalar32(const Context& context, std::uint32_t code, std::uint32_t literal);

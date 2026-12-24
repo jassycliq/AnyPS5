@@ -68,6 +68,7 @@ enum class UnmeasuredRule : std::uint8_t {
     GatherLevel,
     CompareReferenceTie,
     CompressionKeys,
+    RayTriangleLastBits,
     Count,
 };
 
@@ -91,7 +92,26 @@ struct ExecutionReport {
     std::array<UnmeasuredUse, static_cast<std::size_t>(UnmeasuredRule::Count)> unmeasured{};
 };
 
-[[nodiscard]] ExecutionReport RunCompute(const ComputeDispatch& dispatch, GuestMemory& memory, const ExecutionLimits& limits = {});
+struct RayTest {
+    std::uint64_t instructionAddress = 0;
+    std::uint32_t thread = 0;
+    std::array<std::uint32_t, 4> descriptor{};
+    std::uint64_t node = 0;
+    std::uint64_t address = 0;
+    float extent = 0.0f;
+    std::array<float, 3> origin{};
+    std::array<float, 3> direction{};
+    std::array<float, 3> inverse{};
+    std::array<std::uint32_t, 4> result{};
+};
+
+class RayObserver {
+public:
+    virtual ~RayObserver() = default;
+    virtual void Tested(const RayTest& test) = 0;
+};
+
+[[nodiscard]] ExecutionReport RunCompute(const ComputeDispatch& dispatch, GuestMemory& memory, const ExecutionLimits& limits = {}, RayObserver* rays = nullptr);
 
 }
 

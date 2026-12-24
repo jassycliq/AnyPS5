@@ -57,6 +57,7 @@ private:
 
 [[nodiscard]] bool ExecuteTexelAccess(const ImageAccess& access);
 [[nodiscard]] bool ExecuteImageSample(const ImageAccess& access);
+[[nodiscard]] bool ExecuteRayTest(const ImageAccess& access, std::uint64_t instructionAddress);
 
 }
 

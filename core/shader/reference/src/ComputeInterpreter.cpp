@@ -75,7 +75,7 @@ private:
 
 class GroupRunner {
 public:
-    GroupRunner(const ComputeDispatch& dispatch, GuestMemory& guest, const ExecutionLimits& limits, ExecutionReport& report) : dispatch(dispatch), limits(limits), report(report), memory(guest, report), program(memory, report) {}
+    GroupRunner(const ComputeDispatch& dispatch, GuestMemory& guest, const ExecutionLimits& limits, ExecutionReport& report, RayObserver* rays) : dispatch(dispatch), limits(limits), report(report), rays(rays), memory(guest, report), program(memory, report) {}
 
     bool Run(const std::array<std::uint32_t, 3>& group, const std::array<std::uint32_t, 3>& threads) {
         start(group, threads);
@@ -175,7 +175,7 @@ private:
     }
 
     bool runSlice(Wave& wave) {
-        Context context{wave, memory, share, images, dispatch, report};
+        Context context{wave, memory, share, images, dispatch, report, rays};
         const auto* operation = program.At(wave.pc);
         for (std::uint64_t count = 0; count < SliceInstructions; ++count) {
             if (operation == nullptr) return false;
@@ -197,6 +197,7 @@ private:
     const ComputeDispatch& dispatch;
     const ExecutionLimits& limits;
     ExecutionReport& report;
+    RayObserver* rays;
     MemoryPort memory;
     Program program;
     std::vector<std::byte> share;
@@ -226,14 +227,15 @@ std::string_view NameOf(UnmeasuredRule rule) {
     case UnmeasuredRule::GatherLevel: return "level of a level-zero gather whose sampler asks for another";
     case UnmeasuredRule::CompareReferenceTie: return "code of a 16-bit comparison reference halfway between two codes";
     case UnmeasuredRule::CompressionKeys: return "texel of a compressed image, whose compression keys are not read";
+    case UnmeasuredRule::RayTriangleLastBits: return "last bits of a ray's distance to a triangle";
     case UnmeasuredRule::Count: break;
     }
     return "unknown rule";
 }
 
-ExecutionReport RunCompute(const ComputeDispatch& dispatch, GuestMemory& memory, const ExecutionLimits& limits) {
+ExecutionReport RunCompute(const ComputeDispatch& dispatch, GuestMemory& memory, const ExecutionLimits& limits, RayObserver* rays) {
     ExecutionReport report;
-    GroupRunner runner(dispatch, memory, limits, report);
+    GroupRunner runner(dispatch, memory, limits, report, rays);
     const auto threadsAt = [&](std::size_t axis, std::uint32_t group) {
         const bool last = group + 1u == dispatch.firstGroup[axis] + dispatch.groupCount[axis];
         return last && dispatch.partialThreads[axis] != 0 ? dispatch.partialThreads[axis] : dispatch.groupThreads[axis];

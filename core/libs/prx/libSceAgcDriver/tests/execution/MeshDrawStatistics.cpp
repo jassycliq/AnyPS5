@@ -28,6 +28,8 @@ constexpr std::uint32_t OneTriangle = 0x1003u;
 constexpr std::uint32_t TriangleIndices = 0x00200400u;
 constexpr std::uint32_t NullTriangle = 0x80000000u | TriangleIndices;
 
+constexpr std::array<AgcDriver::DrawProbe, 4> Probes{{{0.02f, 0.02f}, {0.98f, 0.02f}, {0.02f, 0.98f}, {0.98f, 0.98f}}};
+
 using MeshCode = std::array<std::uint32_t, 64>;
 
 constexpr MeshCode MeshProgram(std::uint32_t triangle) {
@@ -127,6 +129,15 @@ std::uint64_t Covered() {
     return covered;
 }
 
+std::vector<std::optional<std::uint64_t>> CoveredProbes() {
+    std::vector<std::optional<std::uint64_t>> covered;
+    for (const auto& probe : Probes) {
+        const auto pixel = static_cast<std::size_t>(probe.y * Height) * Width + static_cast<std::size_t>(probe.x * Width);
+        covered.emplace_back(std::to_integer<unsigned>(Pixels[pixel * 4]) > 200u ? 1 : 0);
+    }
+    return covered;
+}
+
 std::string Text(const std::optional<std::uint64_t>& count) {
     return count ? std::to_string(*count) : "unknown";
 }
@@ -136,11 +147,16 @@ void CountsMeshDraws() {
     constexpr std::uint32_t DrawsNoFace = 0x243;
     const auto visible = Count(MeshPrograms[0], DrawsBothFaces);
     const auto covered = Covered();
+    const auto probed = CoveredProbes();
+    const std::vector<std::optional<std::uint64_t>> nowhere(Probes.size(), 0);
+    Require(probed != nowhere && visible.covers == probed && visible.passes == probed, "the probes of a visible mesh draw do not match its picture");
     Require(covered != 0 && covered != Width * Height && visible.samples == covered && *visible.pixels >= covered, "the visible triangle covers " + std::to_string(covered) + " pixels, but its counts are " + Text(visible.pixels) + " pixels and " + Text(visible.samples) + " samples");
     Require(visible.primitives.has_value() == visible.invocations.has_value() && visible.primitives.value_or(1) == 1 && visible.invocations.value_or(1) != 0, "a visible triangle counts " + Text(visible.primitives) + " primitives and " + Text(visible.invocations) + " invocations");
     const auto culled = Count(MeshPrograms[0], DrawsNoFace);
     Require(Covered() == 0 && culled.samples == 0u && culled.pixels == 0u, "a culled mesh draw counts " + Text(culled.pixels) + " pixels and " + Text(culled.samples) + " samples");
+    Require(culled.covers == probed && culled.passes == nowhere, "the probes of a culled mesh draw do not show the places it would cover");
     const auto null = Count(MeshPrograms[1], DrawsBothFaces);
+    Require(null.covers == nowhere && null.passes == nowhere, "the probes of a null primitive cover something");
     Require(Covered() == 0 && null.samples == 0u && null.pixels == 0u && null.invocations.value_or(1) != 0, "a null primitive counts " + Text(null.pixels) + " pixels and " + Text(null.samples) + " samples");
     std::cout << "Primitives counted on this device: visible " << Text(visible.primitives) << ", culled " << Text(culled.primitives) << ", null " << Text(null.primitives) << '\n';
 }
@@ -149,7 +165,7 @@ void CountsMeshDraws() {
 
 int main() {
     try {
-        AgcDriverCountDraws_nid_no_patch();
+        AgcDriverCountDraws_nid_no_patch(Probes);
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;

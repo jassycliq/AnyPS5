@@ -2575,6 +2575,16 @@ void testCountedDraws(const std::filesystem::path& tool) {
     const auto sampleCount = at(shaders) + 4096;
     commands.insert(commands.end(), {0xc0024600u, 0x139u, static_cast<std::uint32_t>(sampleCount), static_cast<std::uint32_t>(sampleCount >> 32u)});
     draw(vertex, {Colored});
+    auto* const records = reinterpret_cast<std::uint32_t*>(shaders + 4096 + 256);
+    const auto drawIndirect = [&](std::size_t record, const std::array<std::uint32_t, 4>& words) {
+        std::ranges::copy(words, records + record * words.size());
+        draw(vertex, {Colored});
+        commands.resize(commands.size() - 3);
+        commands.insert(commands.end(), {0xc0021100u, 1u, static_cast<std::uint32_t>(at(records)), static_cast<std::uint32_t>(at(records) >> 32u)});
+        commands.insert(commands.end(), {0xc0032400u, static_cast<std::uint32_t>(record * sizeof(words)), 0u, 0u, 2u});
+    };
+    drawIndirect(0, {3, 1, 0, 0});
+    drawIndirect(1, {3, 0, 0, 0});
     std::copy(commands.begin(), commands.end(), layout.firstCommands);
     Packet packet{layout.firstCommands, static_cast<std::uint32_t>(commands.size()), 0, {}};
     check(sceAgcDriverSubmitDcb(&packet) == 0, "the draws were not submitted");
@@ -2587,29 +2597,40 @@ void testCountedDraws(const std::filesystem::path& tool) {
 
     const auto plain = recordPasses(tool, capture, "record");
     check(!std::filesystem::exists(plain.directory / "draws.jsonl"), "a record without --count-draws holds counts");
-    const auto counted = recordPasses(tool, capture, "record with counts", " --count-draws");
+    const auto placed = [&](float value) {
+        const auto texel = static_cast<std::size_t>(std::find(target, target + CopyTexels, value) - target);
+        char place[64];
+        std::snprintf(place, sizeof(place), "%.6f,%.6f", (static_cast<double>(texel % DepthWidth) + 0.5) / DepthWidth, (static_cast<double>(texel / DepthWidth) + 0.5) / DepthHeight);
+        return std::string(place);
+    };
+    const auto counted = recordPasses(tool, capture, "record with counts", " --count-draws --probe " + placed(1.0f) + " --probe " + placed(Untouched));
     check(counted.lines == plain.lines && counted.pages == plain.pages && counted.inputs == plain.inputs, "counting the draws changed the record");
     std::vector<std::string> draws;
     std::ifstream file(counted.directory / "draws.jsonl");
     for (std::string line; std::getline(file, line);) draws.push_back(line);
     std::vector<std::string> works;
     std::ranges::copy_if(counted.inputs, std::back_inserter(works), [](const std::string& line) { return line.find("\"draw\":[") != std::string::npos; });
-    check(works.size() == 5 && draws.size() == works.size(), "the record holds " + std::to_string(draws.size()) + " counted draws for " + std::to_string(works.size()) + " draws, expected 5 of each");
-    for (std::size_t index = 0; index < draws.size(); ++index) {
+    check(works.size() == 6 && draws.size() == 7, "the record holds " + std::to_string(draws.size()) + " counted draws and the inputs of " + std::to_string(works.size()) + ", expected 7 and 6");
+    const auto shows = [&](std::size_t index, const std::string& text) { check(draws[index].find(text) != std::string::npos, "expected " + text + " in " + draws[index]); };
+    for (std::size_t index = 0; index < works.size(); ++index) {
         check(passId(draws[index]) == passId(works[index]) && passValues(draws[index], "offset") == passValues(works[index], "offset"), "the counts name another draw than the inputs: " + draws[index] + " beside " + works[index]);
-        const bool titleCounts = index == 4;
-        check(draws[index].find("\"stage\":\"vertex\",\"host_draws\":1,") != std::string::npos && draws[index].find("null") == (titleCounts ? draws[index].find("null}") : std::string::npos) && draws[index].ends_with("\"samples\":null}") == titleCounts, "a vertex draw lacks a count or has one that the title's own count excludes: " + draws[index]);
+        shows(index, "\"stage\":\"vertex\",\"host_draws\":1,");
         check(passValues(draws[index], "invocations").at(0) >= 3 && passValues(draws[index], "primitives").at(0) == 1, "a draw of one triangle counts other vertices or primitives: " + draws[index]);
+        shows(index, "\"records\":1,\"arguments\":[[3,1,0,0]],\"arguments_at\":" + (index == 5 ? std::to_string(at(records)) : "null") + ",");
+        shows(index, "\"state\":{\"extent\":[128,64],\"viewport\":[0,64,128,-64,0.25,1.25],\"scissor\":[0,0,128,64],\"depth_test\":\"" + std::string(index == 3 ? "never" : "always") + "\",\"depth_write\":true,\"depth_bounds\":null,\"stencil_test\":null,\"cull\":\"" + (index == 2 ? "both" : "none") + "\",\"front_face\":\"counter_clockwise\",\"write_masks\":[1]}}");
+        shows(index, std::string("\"covers\":[") + (index == 1 ? "0" : "1") + ",0],\"passes\":[" + (index >= 1 && index <= 3 ? "0" : "1") + ",0],");
+        check((draws[index].find("\"samples\":null") != std::string::npos) == (index >= 4), "only the draws after the title's own sample count lack samples: " + draws[index]);
     }
     const auto count = [&](std::size_t index, const char* name) { return passValues(draws[index], name).at(0); };
     check(count(0, "after_clipping") == 1 && count(0, "pixels") >= covered && count(0, "samples") == covered, "the visible triangle covers " + std::to_string(covered) + " texels, but its counts say otherwise: " + draws[0]);
     check(count(1, "after_clipping") == 0 && count(1, "pixels") == 0 && count(1, "samples") == 0, "the triangle beside the picture still counts something after clipping: " + draws[1]);
     check(count(2, "pixels") == 0 && count(2, "samples") == 0, "the culled triangle still counts pixels: " + draws[2]);
     check(count(3, "after_clipping") == 1 && count(3, "samples") == 0, "the triangle that the depth test refuses counts samples: " + draws[3]);
-    check(count(4, "after_clipping") == 1 && count(4, "pixels") >= covered, "the draw after the title's sample count lost its other counts: " + draws[4]);
+    for (const std::size_t index : {4, 5}) check(count(index, "after_clipping") == 1 && count(index, "pixels") >= covered, "the draw after the title's sample count lost its other counts: " + draws[index]);
+    shows(6, "\"host_draws\":0,\"invocations\":null,\"primitives\":null,\"after_clipping\":null,\"pixels\":null,\"samples\":null,\"covers\":[null,null],\"passes\":[null,null],\"records\":1,\"arguments\":[[3,0,0,0]],\"arguments_at\":" + std::to_string(at(records) + 16) + ",\"state\":{");
 
     const auto refused = " --passes \"" + (capture / "refused").string() + "\"";
-    for (const auto& options : {std::string(" --count-draws"), refused + " --pass-size replay --count-draws"}) {
+    for (const auto& options : {std::string(" --count-draws"), refused + " --pass-size replay --count-draws", refused + " --probe 0.5,0.5", refused + " --count-draws --probe 0.5", refused + " --count-draws --probe 0.5,1"}) {
         const auto code = exitCode("\"" + tool.string() + "\" \"" + capture.string() + "\"" + options + " 2> \"" + (capture / "refused.log").string() + "\"");
         check(code == 2, "agc_frame_replay" + options + " exited with " + std::to_string(code) + ", expected the usage error 2");
     }

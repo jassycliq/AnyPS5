@@ -77,6 +77,10 @@ struct Counters {
     std::uint64_t renumberedPipelines = 0;
     std::uint64_t filledPipelines = 0;
     std::uint64_t filledIds = 0;
+    // SPIR-V words of the modules built here and of the modules their pipelines were recorded with, and the time the builds took.
+    std::uint64_t builtWords = 0;
+    std::uint64_t recordedWords = 0;
+    std::uint64_t buildNanoseconds = 0;
 };
 
 [[nodiscard]] Counters Totals();

@@ -216,6 +216,9 @@ struct Atomics {
     std::atomic<std::uint64_t> renumberedPipelines{0};
     std::atomic<std::uint64_t> filledPipelines{0};
     std::atomic<std::uint64_t> filledIds{0};
+    std::atomic<std::uint64_t> builtWords{0};
+    std::atomic<std::uint64_t> recordedWords{0};
+    std::atomic<std::uint64_t> buildNanoseconds{0};
     std::atomic<std::uint64_t> refusedShape{0};
     std::atomic<std::uint64_t> refusedPush{0};
     std::atomic<std::uint64_t> refusedClasses{0};
@@ -418,6 +421,9 @@ public:
         totals.renumberedPipelines = counters.renumberedPipelines.load(std::memory_order_relaxed);
         totals.filledPipelines = counters.filledPipelines.load(std::memory_order_relaxed);
         totals.filledIds = counters.filledIds.load(std::memory_order_relaxed);
+        totals.builtWords = counters.builtWords.load(std::memory_order_relaxed);
+        totals.recordedWords = counters.recordedWords.load(std::memory_order_relaxed);
+        totals.buildNanoseconds = counters.buildNanoseconds.load(std::memory_order_relaxed);
         totals.refusedShape = counters.refusedShape.load(std::memory_order_relaxed);
         totals.refusedPush = counters.refusedPush.load(std::memory_order_relaxed);
         totals.refusedClasses = counters.refusedClasses.load(std::memory_order_relaxed);
@@ -816,8 +822,12 @@ private:
                 return device.PrewarmComputePipeline(shader, job.program->codeAddress, boost);
             }();
             if (outcome == VulkanDevice::PrewarmOutcome::Built) {
+                const auto elapsed = std::chrono::steady_clock::now() - started;
                 counters.built.fetch_add(1, std::memory_order_relaxed);
-                if (shader.spirv.size() > GiantWords) std::fprintf(stderr, "[prewarm] built %zu SPIR-V words in %.0f ms (program 0x%llx, sequence %llu)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), static_cast<unsigned long long>(job.program->codeAddress), static_cast<unsigned long long>(record.sequence));
+                counters.builtWords.fetch_add(shader.spirv.size(), std::memory_order_relaxed);
+                counters.recordedWords.fetch_add(record.spirvWords, std::memory_order_relaxed);
+                counters.buildNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()), std::memory_order_relaxed);
+                if (shader.spirv.size() > GiantWords) std::fprintf(stderr, "[prewarm] built %zu SPIR-V words in %.0f ms (program 0x%llx, sequence %llu, %llu words when recorded)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(elapsed).count(), static_cast<unsigned long long>(job.program->codeAddress), static_cast<unsigned long long>(record.sequence), static_cast<unsigned long long>(record.spirvWords));
                 return true;
             }
             if (outcome == VulkanDevice::PrewarmOutcome::Present) counters.present.fetch_add(1, std::memory_order_relaxed);
@@ -1120,6 +1130,8 @@ PrecompileSummary Precompile(VulkanDevice& device, const PrecompileOptions& opti
     summary.counters = Totals();
     std::fprintf(stderr, "[prewarm] records of an earlier build: %llu predicted pipelines renumbered, %llu of them without a value for some constant of this build (%llu constants given 0)\n",
                  static_cast<unsigned long long>(summary.counters.renumberedPipelines), static_cast<unsigned long long>(summary.counters.filledPipelines), static_cast<unsigned long long>(summary.counters.filledIds));
+    if (summary.counters.built != 0u) std::fprintf(stderr, "[prewarm] built modules: %llu SPIR-V words, %llu when their pipelines were recorded; %.1f s of pipeline builds over all workers\n",
+                                                   static_cast<unsigned long long>(summary.counters.builtWords), static_cast<unsigned long long>(summary.counters.recordedWords), static_cast<double>(summary.counters.buildNanoseconds) / 1e9);
     return summary;
 }
 

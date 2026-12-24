@@ -666,6 +666,7 @@ void PrecompileTest() {
         const auto summary = AgcDriver::ComputePrewarm::Precompile(device, {2u, std::numeric_limits<std::uint64_t>::max() >> 21u, false});
         Require(summary.programsPrepared == 1u && summary.programsFailed == 0u && summary.programsOtherTarget == 0u, "the recorded program was not prepared from its request");
         Require(summary.counters.built == 1u && summary.counters.failed == 0u && summary.counters.refusedIds + summary.counters.refusedShape + summary.counters.refusedPush + summary.counters.refusedClasses == 0u && device.ComputePipelinesCreated() == 1u, "the precompile did not build the recorded pipeline while it kept more memory free than any machine has, which only the one worker it always admits can: " + std::to_string(summary.counters.built) + " built, " + std::to_string(summary.counters.failed) + " failed");
+        Require(summary.counters.builtWords == atUse.spirv.size() && summary.counters.recordedWords == atUse.spirv.size(), "the precompile counted other module sizes than the recorded pipeline's " + std::to_string(atUse.spirv.size()) + " words: built " + std::to_string(summary.counters.builtWords) + ", recorded " + std::to_string(summary.counters.recordedWords));
         AgcDriver::ComputePrewarm::Flush();
         Require(std::ranges::none_of(Manifest::Read(Manifest::DefaultPath()).pipelines, [](const Manifest::PipelineRecord& record) { return record.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(); }), "the precompile recorded a pipeline no dispatch used");
     }

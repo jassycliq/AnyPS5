@@ -5102,6 +5102,24 @@ std::uint64_t Recorder::PendingLeaseSerial(std::uint64_t address, std::size_t by
     return 0;
 }
 
+std::uint64_t Recorder::PendingReaderSerial(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    if (ranges.empty()) return 0;
+    const auto touched = [&](std::uint64_t begin, std::uint64_t end) {
+        const auto found = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& range) { return range.second <= begin; });
+        return found != ranges.end() && found->first < end;
+    };
+    const auto reads = [&](const Batch& batch) {
+        if (!ReadTrackingEnabled() || batch.gpuCopyWithUnknownAliases || (batch.gpuCopyAliasSerial != 0 && batch.gpuCopyAliasSerial != GuestAliasSerial())) return true;
+        return std::ranges::any_of(batch.reads, [&](const auto& read) { return touched(read.begin, read.end); })
+            || std::ranges::any_of(batch.readLists, [&](const auto& note) { return std::ranges::any_of(*note.ranges, [&](const auto& range) { return touched(range.first, range.second); }); });
+    };
+    if (open != nullptr && reads(*open)) return OpenSerial();
+    for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it) {
+        if (!signaled(**it) && reads(**it)) return (*it)->serial;
+    }
+    return 0;
+}
+
 bool Recorder::signaled(const Batch& batch) const {
     return batch.submitted && gpuDone(batch);
 }

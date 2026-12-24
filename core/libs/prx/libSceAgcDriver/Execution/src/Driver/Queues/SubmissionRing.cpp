@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -305,6 +306,13 @@ constexpr std::uint32_t SubmitOpen = 2;
 
 std::array<OpenSubmit, MaximumUnacceptedSubmits> openSubmits;
 
+struct AcceptanceObserver {
+    void (*accepted)(void* context) = nullptr;
+    void* context = nullptr;
+};
+
+thread_local AcceptanceObserver acceptanceObserver;
+
 std::int64_t steadyNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -436,7 +444,12 @@ void SubmitCall::Enter(SubmitStage stage) {
     entry.stage.store(stage, std::memory_order_release);
 }
 
+void SubmitCall::Observe(void (*accepted)(void* context), void* context) {
+    acceptanceObserver = {accepted, context};
+}
+
 void SubmitCall::Accepted() {
+    if (const auto observer = std::exchange(acceptanceObserver, {}); observer.accepted != nullptr) observer.accepted(observer.context);
     if (slot < 0) return;
     openSubmits[static_cast<std::size_t>(slot)].state.store(SubmitFree, std::memory_order_release);
     slot = -1;

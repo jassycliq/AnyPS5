@@ -3960,6 +3960,10 @@ bool VulkanDevice::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) c
     return state->recorder && state->recorder->OpenWriteOverlaps(address, bytes);
 }
 
+std::uint64_t VulkanDevice::PendingReaderSerial(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    return state->recorder ? state->recorder->PendingReaderSerial(ranges) : 0;
+}
+
 void VulkanDevice::SealPassWriteOnly() {
     if (state->recorder) state->recorder->SealPassWriteOnly();
 }

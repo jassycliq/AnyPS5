@@ -96,6 +96,7 @@ public:
     std::uint64_t FlipSubmissions() const;
     std::uint64_t RewindTailFlips() const;
     std::vector<AwaitedWait> AwaitedWaits();
+    bool FinishReadsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     bool AwaitedStorePending(const AwaitedWait& wait);
     void TrackLabelStores();
     std::vector<StoredLabel> TakeLabelStores();

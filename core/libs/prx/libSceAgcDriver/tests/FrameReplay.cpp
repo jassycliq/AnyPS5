@@ -862,6 +862,83 @@ void testReleaseBehindSubmissionOfAnotherThread(const std::filesystem::path& too
     check(capture.replay(tool, Label) == Done, "the replay applied a queue worker's memory delta before the submission recorded in front of it was accepted");
 }
 
+constexpr std::uint32_t RecordedWord = 0x11111111u;
+constexpr std::uint32_t ChangedWord = 0x22222222u;
+
+std::vector<std::uint32_t> slowCopies(const RewindCapture& capture, std::size_t target, std::size_t source, std::size_t count) {
+    constexpr std::size_t Scratch = 80 * PageWords;
+    constexpr std::size_t ScratchWords = 64 * PageWords;
+    constexpr std::size_t Copies = 2000;
+    std::vector<std::uint32_t> encoded(8 * (Copies + 2));
+    CommandBuffer buffer{encoded.data(), encoded.data() + encoded.size(), encoded.data(), encoded.data() + encoded.size(), nullptr, nullptr, 0};
+    for (std::size_t copy = 0; copy < Copies; ++copy) {
+        const auto from = capture.address(Scratch + copy % 2 * ScratchWords);
+        const auto to = capture.address(Scratch + (copy + 1) % 2 * ScratchWords);
+        sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, to, DmaMemory, 0, from, ScratchWords * sizeof(std::uint32_t), 0, 1, 0);
+    }
+    sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, capture.address(target), DmaMemory, 0, capture.address(source), count * sizeof(std::uint32_t), 0, 1, 0);
+    return {encoded.data(), buffer.cursor_up};
+}
+
+void testSourceReadInFlight(const std::filesystem::path& tool) {
+    RewindCapture capture(rewindCaptureDirectory());
+    constexpr std::size_t Source = PageWords;
+    constexpr std::size_t SourceWords = 32 * PageWords;
+    constexpr std::size_t Target = 40 * PageWords;
+    constexpr std::size_t Commands = 220 * PageWords;
+    const auto commands = slowCopies(capture, Target, Source, SourceWords);
+    capture.place(Commands, commands);
+    capture.place(Source, std::vector<std::uint32_t>(SourceWords, RecordedWord));
+    capture.start();
+    capture.submit(Commands, commands.size());
+    capture.place(Source, std::vector<std::uint32_t>(SourceWords, ChangedWord));
+    capture.delta(0, {{Source / PageWords, (Source + SourceWords) / PageWords}}, {});
+    check(capture.replay(tool, Target + SourceWords - 1) == RecordedWord, "the replay changed the source of a copy that the GPU had not run yet");
+}
+
+void testDeltaBesideReads(const std::filesystem::path& tool) {
+    RewindCapture capture(rewindCaptureDirectory());
+    constexpr std::size_t Source = PageWords;
+    constexpr std::size_t Target = 40 * PageWords;
+    constexpr std::size_t Commands = 220 * PageWords;
+    constexpr std::size_t Unread = 240 * PageWords;
+    const auto commands = slowCopies(capture, Target, Source, PageWords);
+    capture.place(Commands, commands);
+    capture.place(Unread, std::array{RecordedWord});
+    capture.start();
+    capture.submit(Commands, commands.size());
+    capture.place(Unread, std::array{ChangedWord});
+    capture.delta(0, {{Unread / PageWords, Unread / PageWords + 1}}, {});
+    check(capture.replay(tool, Unread) == ChangedWord, "the replay did not apply a memory delta beside running copies");
+    capture.checkReported("read_waits", 0);
+}
+
+void testReleaseBehindEntry(const std::filesystem::path& tool) {
+    RewindCapture capture(rewindCaptureDirectory());
+    constexpr std::uint64_t Worker = 2;
+    constexpr std::uint32_t SlowQueue = 0x20;
+    constexpr std::size_t Marker = 512;
+    constexpr std::size_t Label = 2 * PageWords;
+    constexpr std::size_t Copied = 3 * PageWords;
+    constexpr std::size_t Commands = 4 * PageWords;
+    constexpr std::size_t Padding = 240 * PageWords;
+    const auto write = capture.writeData(Label, Done);
+    const auto copy = capture.compute([&](CommandBuffer& buffer) { capture.copyWord(buffer, Copied, Marker); });
+    capture.place(0, std::array{RewindHeader, 0u});
+    capture.place(2, write);
+    capture.place(Marker, std::array{RecordedWord});
+    for (std::size_t word = 0; word < Padding; word += 2) capture.place(Commands + word, std::array{0xc0001000u, 0u});
+    capture.place(Commands + Padding, copy);
+    capture.start();
+    capture.submit(0, 2 + write.size());
+    capture.submit(Commands, Padding + copy.size(), SlowQueue, 1);
+    capture.place(1, std::array{AgcDriver::Pm4::RewindValid});
+    capture.place(Marker, std::array{ChangedWord});
+    capture.delta(1, {{0, 1}}, {1}, Worker);
+    check(capture.replay(tool, Copied, " --release-after-ms 0") == RecordedWord, "the replay released a wait ahead of its turn while a submission was still on its way into the driver");
+    capture.checkReported("released_waits", 0);
+}
+
 void testEarlyReleaseRestoredInOrder(const std::filesystem::path& tool) {
     RewindCapture capture(rewindCaptureDirectory());
     constexpr std::size_t Label = 3 * PageWords;
@@ -2788,9 +2865,10 @@ int main(int argc, char** argv) {
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_from_worker", testReleaseBehindSubmissionOfAnotherThread}, {"rewind_kept_words", testRewindControlsKeptAnywhere},
         {"label_newer", testNewerLabelKept}, {"label_replaced", testReplacedLabelReleased}, {"label_reset", testResetLabelWritten}, {"label_pending", testPendingStoreAwaited}, {"label_staged", testStagedLabelStoredMeanwhile},
+        {"source_in_flight", testSourceReadInFlight}, {"delta_beside_reads", testDeltaBesideReads}, {"release_behind_entry", testReleaseBehindEntry},
         {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"passes", testPassRecord}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, false); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, true); }}, {"depth16_in_each_pass", testDepth16DrawnInEachPass}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|until|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_from_worker|rewind_kept_words|label_newer|label_replaced|label_reset|label_pending|label_staged|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|depth16_in_each_pass|allocation_ranges|gpu_only|passes|mapper_window|gpu_writable|import_budget|steady_start|store_reach_ceiling|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|until|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_from_worker|rewind_kept_words|label_newer|label_replaced|label_reset|label_pending|label_staged|source_in_flight|delta_beside_reads|release_behind_entry|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|depth16_in_each_pass|allocation_ranges|gpu_only|passes|mapper_window|gpu_writable|import_budget|steady_start|store_reach_ceiling|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
     }
     int status = 0;

@@ -63,6 +63,8 @@ struct DrawProfileTotals {
 
 extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address, std::size_t bytes);
 extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, std::size_t bytes, std::exception_ptr* failure);
+extern "C" void AgcDriverFinishReadsOver_nid_no_patch(const std::pair<std::uint64_t, std::uint64_t>* ranges, std::size_t count, bool* waited, std::exception_ptr* failure);
+extern "C" void AgcDriverObserveAcceptance_nid_no_patch(void (*accepted)(void* context), void* context);
 extern "C" void AgcDriverLoadDepthPlanes_nid_no_patch(const std::pair<std::uint64_t, std::uint64_t>* planes, std::size_t count, std::exception_ptr* failure);
 extern "C" std::uint64_t AgcDriverDepthPlanesLoaded_nid_no_patch();
 extern "C" void AgcDriverReadDrawnDepth16_nid_no_patch(std::uint64_t* after, const std::function<void(std::uint64_t address, std::span<const std::byte> bytes)>* visit, std::exception_ptr* failure);

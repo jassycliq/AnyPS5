@@ -1,4 +1,5 @@
 #include "OracleCodeObject.hpp"
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,12 @@ constexpr std::uint16_t TypeDyn = 3;
 constexpr std::uint8_t SymbolObject = 1;
 constexpr std::uint8_t SymbolFunc = 2;
 constexpr std::uint32_t MaxGroupBytes = 65536;
+constexpr std::size_t PageBytes = 4096;
+constexpr std::size_t BlockAlignment = 65536;
+constexpr std::uint32_t MaxThreads = 1024;
+constexpr std::uint32_t RowBytes = 16;
+constexpr std::uint32_t OutputRowBytes = 64;
+constexpr int UnwrittenOutput = 0xee;
 
 struct Section {
     std::string name;
@@ -34,6 +41,10 @@ struct Symbol {
 
 void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+std::size_t AlignUp(std::size_t value, std::size_t alignment) {
+    return (value + alignment - 1) / alignment * alignment;
 }
 
 class Reader {
@@ -87,6 +98,29 @@ const Section& SectionOf(const std::vector<Section>& sections, const Symbol& sym
     return section;
 }
 
+}
+
+OracleBlock LayOutOracleBlock(const OracleKernel& kernel, std::uint32_t threads, std::size_t inputBytes) {
+    Require(threads != 0, "threads must be at least 1");
+    Require(threads <= MaxThreads, "threads must not exceed " + std::to_string(MaxThreads));
+    Require(kernel.waveSize != 0 && threads % kernel.waveSize == 0, "threads must be a multiple of the wave size " + std::to_string(kernel.waveSize));
+    const std::size_t rowBytes = static_cast<std::size_t>(threads) * RowBytes;
+    Require(inputBytes >= rowBytes, "input holds " + std::to_string(inputBytes) + " bytes, " + std::to_string(rowBytes) + " are needed");
+    Require(!kernel.text.empty(), "kernel has no instructions");
+    OracleBlock block{};
+    block.inputOffset = PageBytes;
+    block.outputOffset = AlignUp(block.inputOffset + inputBytes, PageBytes);
+    block.outputBytes = static_cast<std::size_t>(threads) * OutputRowBytes;
+    block.size = AlignUp(block.outputOffset + block.outputBytes, BlockAlignment);
+    return block;
+}
+
+void FillOracleBlock(std::span<std::byte> memory, const OracleBlock& block, std::uint64_t address, std::span<const std::byte> input) {
+    std::memset(memory.data(), 0, memory.size());
+    const std::array<std::uint64_t, 2> kernarg{address + block.inputOffset, address + block.outputOffset};
+    std::memcpy(memory.data(), kernarg.data(), sizeof(kernarg));
+    std::memcpy(memory.data() + block.inputOffset, input.data(), input.size());
+    std::memset(memory.data() + block.outputOffset, UnwrittenOutput, block.outputBytes);
 }
 
 std::uint32_t ParseOracleCount(std::string_view text, const char* what) {

@@ -1326,10 +1326,25 @@ target_include_directories(agc_oracle_support PUBLIC
 target_link_libraries(agc_oracle_support PUBLIC libSceAgcDriver libc)
 set_target_properties(agc_oracle_support PROPERTIES CXX_EXTENSIONS OFF)
 
-add_executable(agc_oracle_runner EXCLUDE_FROM_ALL tools/OracleRunner.cpp)
+add_executable(agc_oracle_runner EXCLUDE_FROM_ALL tools/OracleRunner.cpp tools/OracleCommand.cpp)
 target_link_libraries(agc_oracle_runner PRIVATE agc_oracle_support)
 set_target_properties(agc_oracle_runner PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_oracle_runner)
+
+add_library(agc_reference_oracle_support STATIC EXCLUDE_FROM_ALL tools/OracleCodeObject.cpp tools/ReferenceOracleDispatch.cpp)
+target_include_directories(agc_reference_oracle_support PUBLIC
+        $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_reference_oracle_support PUBLIC shader_reference)
+set_target_properties(agc_reference_oracle_support PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(agc_reference_oracle_runner EXCLUDE_FROM_ALL tools/ReferenceOracleRunner.cpp tools/OracleCommand.cpp)
+target_link_libraries(agc_reference_oracle_runner PRIVATE agc_reference_oracle_support)
+set_target_properties(agc_reference_oracle_runner PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_reference_oracle_runner)
 
 if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS)
     add_test(NAME agc_compute_pipeline_inspection COMMAND ${CMAKE_COMMAND}

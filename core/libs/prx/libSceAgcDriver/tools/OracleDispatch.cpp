@@ -14,15 +14,7 @@
 
 namespace {
 
-constexpr std::size_t PageBytes = 4096;
 constexpr std::size_t BlockAlignment = 65536;
-constexpr std::uint32_t MaxThreads = 1024;
-constexpr std::uint32_t RowBytes = 16;
-constexpr std::uint32_t OutputRowBytes = 64;
-
-std::size_t AlignUp(std::size_t value, std::size_t alignment) {
-    return (value + alignment - 1) / alignment * alignment;
-}
 
 class GuestBlock {
 public:
@@ -59,23 +51,10 @@ private:
 }
 
 std::vector<std::byte> RunOracleKernel(AgcDriver::VulkanDevice& device, const OracleKernel& kernel, std::uint32_t threads, std::span<const std::byte> input) {
-    if (threads == 0) throw std::runtime_error("threads must be at least 1");
-    if (threads > MaxThreads) throw std::runtime_error("threads must not exceed " + std::to_string(MaxThreads));
-    if (kernel.waveSize == 0 || threads % kernel.waveSize != 0) throw std::runtime_error("threads must be a multiple of the wave size " + std::to_string(kernel.waveSize));
-    const std::size_t rowBytes = static_cast<std::size_t>(threads) * RowBytes;
-    const std::size_t outputBytes = static_cast<std::size_t>(threads) * OutputRowBytes;
-    if (input.size() < rowBytes) throw std::runtime_error("input holds " + std::to_string(input.size()) + " bytes, " + std::to_string(rowBytes) + " are needed");
-    if (kernel.text.empty()) throw std::runtime_error("kernel has no instructions");
-
-    const std::size_t inputOffset = PageBytes;
-    const std::size_t outputOffset = AlignUp(inputOffset + input.size(), PageBytes);
-    GuestBlock guest(AlignUp(outputOffset + outputBytes, BlockAlignment));
-    std::memset(guest.Data(), 0, guest.Size());
-    std::memcpy(guest.Data() + inputOffset, input.data(), input.size());
-    std::memset(guest.Data() + outputOffset, 0xee, outputBytes);
+    const auto block = LayOutOracleBlock(kernel, threads, input.size());
+    GuestBlock guest(block.size);
     const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(guest.Data()));
-    const std::array<std::uint64_t, 2> kernarg{base + inputOffset, base + outputOffset};
-    std::memcpy(guest.Data(), kernarg.data(), sizeof(kernarg));
+    FillOracleBlock({reinterpret_cast<std::byte*>(guest.Data()), guest.Size()}, block, base, input);
 
     const std::span<const std::uint32_t> code(kernel.text);
     const std::array<ShaderRecompiler::MemoryRegion, 2> regions{{
@@ -94,7 +73,7 @@ std::vector<std::byte> RunOracleKernel(AgcDriver::VulkanDevice& device, const Or
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
-    std::vector<std::byte> output(outputBytes);
-    std::memcpy(output.data(), guest.Data() + outputOffset, outputBytes);
+    std::vector<std::byte> output(block.outputBytes);
+    std::memcpy(output.data(), guest.Data() + block.outputOffset, block.outputBytes);
     return output;
 }

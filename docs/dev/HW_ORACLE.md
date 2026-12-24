@@ -32,7 +32,8 @@ overrides it).
 
 On Windows `oracle_hip.py` replaces `oracle.c`: comgr assembles and links the kernel, and HIP runs it. The CLI, the Python
 interface and the results are the same as on Linux. `HW_ORACLE_RUNTIME` picks the runtime (`hip` on Windows, `hsa`
-elsewhere; `vulkan` is never the default, see [Recompiler comparison](#recompiler-comparison)). `HW_ORACLE_HIP` and `HW_ORACLE_COMGR` name other DLLs. `ROCR_VISIBLE_DEVICES` selects the GPU, through
+elsewhere; `vulkan` and `reference` are never the default, see [Recompiler comparison](#recompiler-comparison) and
+[Reference interpreter](#reference-interpreter)). `HW_ORACLE_HIP` and `HW_ORACLE_COMGR` name other DLLs. `ROCR_VISIBLE_DEVICES` selects the GPU, through
 `HIP_VISIBLE_DEVICES`, unless that variable is already set.
 
 ## Kernel
@@ -194,6 +195,53 @@ and 2 means the reports were invalid or incompatible.
 - No `coarse`.
 - The assembly target comes from the AMD driver on Windows or from `HW_ORACLE_TARGET`; the recompiler has no target of its
   own, and the encoding assembled is the RDNA2 one.
+
+## Reference interpreter
+
+The `reference` runtime runs the same assembled kernel on the CPU, on the interpreter in
+[`core/shader/reference`](../../core/shader/reference). It needs no GPU and no Vulkan device. The interpreter executes the
+gfx1013 program one instruction and one lane at a time in integer arithmetic. It shares no code with the recompiler and does
+not use the host's floating-point unit, so a word that differs between `vulkan` and `reference` comes from the recompiler, the
+host driver or the interpreter, and a hardware run decides which.
+
+```sh
+cmake --build build --target agc_reference_oracle_runner
+HW_ORACLE_RUNTIME=reference \
+HW_ORACLE_REFERENCE_RUNNER=build/core/libs/prx/libSceAgcDriver/agc_reference_oracle_runner \
+  python3 tools/hw-oracle/hw_oracle.py body.s rows.txt --json $SETTINGS > reference.json
+python3 tools/hw-oracle/compare_results.py reference.json recompiler.json
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `HW_ORACLE_RUNTIME=reference` | selects the runtime |
+| `HW_ORACLE_REFERENCE_RUNNER` | path of the built `agc_reference_oracle_runner` executable |
+| `HW_ORACLE_TARGET` | assembly target, `gfx1013` when unset |
+
+**Its results are not measurements.** Never pin them as what the hardware returns. The interpreter follows the ISA documents,
+this page and the rows measured in the [debt notes](debt/shader.md) and the pinned tests, most of them on gfx1010, gfx1031,
+gfx1035 or gfx1036. When a run uses a rule nobody has measured on the console, the runner names the rule on stderr, with the
+number of uses and the offset of the first instruction:
+
+```text
+not measured on the console: misaligned local memory access, 64 uses, first at +0x64
+```
+
+- The limits of the `vulkan` runtime above apply: compute only, whole waves, at most 1024 lanes, no `coarse`.
+- `clang` and `ld.lld` with the AMDGPU target assemble the kernel on every platform, Windows included.
+- Ray query instructions, GDS and an instruction with an encoding gfx1013 reserves stop the run with an error that names the
+  instruction. An access outside the kernel's buffers is an error too.
+- Image instructions work on guest memory through the program's own T# and S#. The interpreter does the tiling, block
+  compression, format, channel selects, sRGB, filtering and border colors itself and never reads an image of the driver, so a
+  mistake in the driver's texture path shows as a difference.
+- It reads no compression metadata (DCC, CMASK, FMASK, HTILE). A texel of an image whose T# turns compression on is taken as
+  the memory holds it, and the run counts it as not measured. A matching run therefore says nothing about fast clears and
+  compressed blocks, nor about inputs that were already wrong in memory when the program started.
+- `v_rcp_f32`, `v_rcp_iflag_f32`, `v_rsq_f32`, `v_sqrt_f32`, `v_exp_f32`, `v_log_f32`, `v_sin_f32` and `v_cos_f32` use the
+  measured tables that [`APS5_EXACT_RCP`](ENVIRONMENT.md) selects in the recompiler. Without that variable the `vulkan`
+  runtime returns the host driver's own functions, which differ in the last bits.
+- Mesa's llvmpipe runs 8 lanes per subgroup, does not fuse `fma` and ignores the f32 rounding mode, so cross-lane
+  instructions, `v_fma_*` and directed rounding differ there whatever the recompiler does.
 
 ## RDNA3 (gfx11) differences
 

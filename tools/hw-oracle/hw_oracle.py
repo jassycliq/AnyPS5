@@ -28,7 +28,12 @@ CACHE = cache_directory(os.environ)
 ROWS_PER_DISPATCH = 1024
 DEFAULT_LDS = 4096
 MAX_LDS = 65536
-RUNTIMES = ("hsa", "hip", "vulkan")
+RUNTIMES = ("hsa", "hip", "vulkan", "reference")
+RUNNERS = {
+    "vulkan": ("HW_ORACLE_VULKAN_RUNNER", "agc_oracle_runner"),
+    "reference": ("HW_ORACLE_REFERENCE_RUNNER", "agc_reference_oracle_runner"),
+}
+REFERENCE_TARGET = "gfx1013"
 HSA_IDENTITY_KEYS = ("name", "vendor", "product", "chip_id", "asic_revision", "compute_units")
 
 
@@ -39,11 +44,12 @@ def runtime():
     return selected
 
 
-def vulkan_runner():
-    path = os.environ.get("HW_ORACLE_VULKAN_RUNNER")
+def software_runner(selected):
+    variable, executable = RUNNERS[selected]
+    path = os.environ.get(variable)
     if not path or not Path(path).is_file():
-        sys.exit("HW_ORACLE_RUNTIME=vulkan needs HW_ORACLE_VULKAN_RUNNER to name the agc_oracle_runner executable "
-                 "(cmake --build build --target agc_oracle_runner)")
+        sys.exit(f"HW_ORACLE_RUNTIME={selected} needs {variable} to name the {executable} executable "
+                 f"(cmake --build build --target {executable})")
     return path
 
 
@@ -150,6 +156,8 @@ def target():
         return os.environ["HW_ORACLE_TARGET"]
     if runtime() == "hip" or (runtime() == "vulkan" and os.name == "nt"):
         return hip_runtime().target()
+    if runtime() == "reference":
+        return REFERENCE_TARGET
     if runtime() == "vulkan":
         sys.exit("HW_ORACLE_TARGET must name the assembly target (for example gfx1036) when HW_ORACLE_RUNTIME=vulkan")
     return detected_target(oracle(), os.environ.get("ROCR_VISIBLE_DEVICES"))
@@ -214,10 +222,10 @@ def validated_rows(rows):
 
 def run(body, rows, extra=b"", wave64=False, coarse=False, *, ieee, denorm32, denorm16, dx10_clamp, round32, round16, fp16_overflow, lds=DEFAULT_LDS):
     rows = validated_rows(rows)
-    if runtime() == "vulkan":
+    if runtime() in RUNNERS:
         if coarse:
-            raise ValueError("coarse has no meaning for the vulkan runtime")
-        runner = vulkan_runner()
+            raise ValueError(f"coarse has no meaning for the {runtime()} runtime")
+        runner = software_runner(runtime())
     wave = 64 if wave64 else 32
     padded = rows + [(0, 0, 0, 0)] * (-len(rows) % wave)
     env = dict(os.environ)
@@ -241,7 +249,7 @@ def run(body, rows, extra=b"", wave64=False, coarse=False, *, ieee, denorm32, de
             else:
                 (work / "in.bin").write_bytes(payload)
                 (work / "out.bin").unlink(missing_ok=True)
-                subprocess.run([runner if runtime() == "vulkan" else oracle(), str(code), str(len(chunk)), str(work / "in.bin"), str(work / "out.bin"), "16"], check=True, env=env, stdout=sys.stderr)
+                subprocess.run([runner if runtime() in RUNNERS else oracle(), str(code), str(len(chunk)), str(work / "in.bin"), str(work / "out.bin"), "16"], check=True, env=env, stdout=sys.stderr)
                 data = (work / "out.bin").read_bytes()
             expected = len(chunk) * 64
             if len(data) != expected:

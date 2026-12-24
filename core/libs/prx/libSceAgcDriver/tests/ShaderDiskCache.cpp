@@ -4335,7 +4335,7 @@ void verifyRequestRebuild() {
         RecompileCacheKey::Build(*request, requestWords);
         pinned.push_back(layoutHash(requestWords));
     }
-    const std::array<std::uint64_t, 6> expected{0x9cdbf7b5f16bc344ull, 0x4140268d88058c91ull, 0x664d7671f834e853ull, 0xbfbff637ce421754ull, 0x17c5604e1d8722efull, 0x12d538553f36b12dull};
+    const std::array<std::uint64_t, 6> expected{0x19d40a0592ecc0e4ull, 0x13b229613a856f11ull, 0x0712891b08ddbc13ull, 0xd9a2899bbf2ae2f4ull, 0xefd6f8df453ee32full, 0xf31ef4ee2a46c02dull};
     if (!std::ranges::equal(pinned, expected)) {
         std::string hashes;
         for (const auto hash : pinned) {

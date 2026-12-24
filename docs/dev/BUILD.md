@@ -547,6 +547,22 @@ Six tests with the driver's Vulkan device set a REWIND control word only after t
 Repeat `--replay-arg` once for each argument. Use the equals form for flags, for example
 `--replay-arg=--frames --replay-arg='{trial_dir}/frames'`. The placeholder keeps replay output in the current trial's directory.
 
+### Record per pass
+
+`agc_frame_replay <capture> --passes <dir> [--pass-size draw|targets|replay] [--pass-frames <n>] [--pass-content all|<pass>[,<pass>]...]` records which 4 KiB guest pages each pass of the replay changes, with a digest of each page, so that two drivers, builds or GPUs can be compared pass by pass. It runs one queue at a time: after each pass the driver finishes the recorded work, waits for the GPU and writes the results it keeps on the GPU back to guest memory. Its times are therefore not frame times, and it takes neither `--repeat` nor `--no-pace`. It sets `APS5_PIPELINED_DRAWS=0` and clears `APS5_ASYNC_DRAW_COMPILE` and `APS5_ASYNC_PIPELINE_WORDS`, so that no draw is left out while its pipeline compiles.
+
+A pass is a dispatch, a DMA copy of at least 4 KiB, a flip, or consecutive draws that bind the same color and depth targets; `--pass-size draw` makes each draw a pass. Labels, smaller copies and other packet stores belong to the pass before them, or to a `stores` entry when none is open. Each write the replay makes for the title's CPU (a memory delta, or a value that releases a wait) is a `cpu` entry. A pass is named `<queue>.<submission>.<offset>`: the submissions of its queue so far and the dword where it starts, which every replay of a capture shares. `--pass-frames <n>` stops the record after n flips and lets the replay run on.
+
+The directory holds:
+
+- `passes.jsonl`: a `start` line, one line per entry in the order they ran, and an `end` line. An entry has its kind and frame, the draws or dispatches in it (`work`) with those that drew nothing (`empty`) or that the driver did not run (`skipped`), its shaders with the content hash that `--shaders` prints, the group counts, the target registers, the packet stores, the ranges whose newest contents stayed on the GPU, as with native multisample targets (`gpu_only`, only when they changed), and the count, position in `pages.bin` and digest of its changed pages.
+- `pages.bin`: the changed pages, each as two 64-bit words, its address and its digest.
+- `packets.jsonl`: each draw and dispatch packet with the registers that changed since the previous one of its queue.
+- `timings.jsonl`: the milliseconds each pass took to finish, to write back, to list its written pages and to hash them.
+- `content/`, with `--pass-content`: guest memory before and after the named passes, or after every pass with `all`, in the capture's chunk format. The groups up to an entry's `content_before` or `content_after`, applied in order over the capture's snapshot, give the memory at that point.
+
+Words that receive a GPU clock count as zero, and the `end` line lists them (`clocks`). The `end` line also counts the pages that changed outside every entry (`unattributed_pages`, 0 in a complete record) and gives a digest of all recorded memory. Because results are written back after every pass, a fault that needs them to stay on the GPU does not show. To look for one, compare that final digest with the one of `--pass-size replay`, which steps nothing and writes one entry for the whole replay.
+
 ## Pipeline statistics
 
 Set `APS5_PIPELINE_STATS=1` to capture and print driver statistics for each newly created graphics or compute pipeline. This requires `VK_KHR_pipeline_executable_properties` and `pipelineExecutableInfo`; an unsupported device fails with an error. Statistic names and units are driver-specific. Capturing statistics can increase pipeline compilation cost. The setting is disabled by default.

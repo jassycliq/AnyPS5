@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -459,6 +460,13 @@ void Driver::execute(Submission& submission) {
             cursor = nextCursor;
             continue;
         }
+        auto* const observer = packetObserver.load(std::memory_order_acquire);
+        if (observer != nullptr) {
+            const bool inUse = deviceUse.owns_lock();
+            if (inUse) deviceUse.unlock();
+            observer->BeforePacket({submission.queue, submission.serial, cursor, packet, queue, header == FlipPacketHeader || submission.flips.contains(cursor)});
+            if (inUse) deviceUse.lock();
+        }
 
         const auto flushStart = profilePackets ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         flushBetweenPackets(submission.queue, header, opcode == 0x49 || opcode == 0x37);
@@ -598,6 +606,7 @@ void Driver::execute(Submission& submission) {
             Pm4::NoteDispatchRegisters(packet, queue);
             Graphics::Recorder::CountRecordedWork();
             finishDispatchPacket(opcode == 0x16);
+            if (observer != nullptr) observer->AfterWork(submission.queue, dispatchSkipped(queue) ? WorkOutcome::Skipped : WorkOutcome::Ran);
         } else if (opcode == 0x3c || opcode == 0x93) {
             static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
             const auto waitStart = traceGpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -621,6 +630,7 @@ void Driver::execute(Submission& submission) {
             packetCounters.CountDraw();
             DrawnSinceSeal::Set(true);
             bool drawn = false;
+            bool empty = false;
             timed(&WorkerProfile::drawMs, [&] {
                 static const bool traceDraws = std::getenv("APS5_TRACE_DRAWS") != nullptr;
                 static const bool profileDraws = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -636,6 +646,7 @@ void Driver::execute(Submission& submission) {
                     auto verdict = draw(queue, packet, submission, cursor, rejected, split);
                     if (verdict == DrawVerdict::Split) verdict = drawLateTestMergeSplit(queue, packet, submission, cursor, split, rejected);
                     drawn = verdict == DrawVerdict::Drawn;
+                    empty = verdict == DrawVerdict::Nothing;
                     CaptureTrace::Log("draw submission=%llu queue=%x offset=%zu target=%llx mask=%x verdict=%d reason=%.256s", static_cast<unsigned long long>(submission.serial), submission.queue, cursor, static_cast<unsigned long long>(color), readRegister(queue.context, 0x8e), static_cast<int>(verdict), rejected.c_str());
                     if (verdict == DrawVerdict::Rejected) {
                         countSkip(Graphics::DrawSkip::Prechecked);
@@ -659,6 +670,7 @@ void Driver::execute(Submission& submission) {
                 }
             });
             finishDrawPacket(drawn);
+            if (observer != nullptr) observer->AfterWork(submission.queue, drawn ? WorkOutcome::Ran : empty ? WorkOutcome::Empty : WorkOutcome::Skipped);
         } else if (opcode == 0x22) {
             landPendingWaits(submission.queue);
             recordQueuedLabelsBeforeRead(submission.queue);
@@ -734,6 +746,7 @@ void Driver::execute(Submission& submission) {
         else timing.Finish();
         cursor = nextCursor;
     }
+    if (auto* const observer = packetObserver.load(std::memory_order_acquire)) observer->EndSubmission(submission.queue, submission.serial);
 
     stateCount.Flush();
     if (submission.queue == 0) {

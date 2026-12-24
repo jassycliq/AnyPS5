@@ -19,6 +19,9 @@ constexpr std::uint64_t History = 0x30008e000ull;
 constexpr std::uint64_t Heap = 0x3000a0000ull;
 constexpr std::uint64_t HeapStore = 0x3000a4000ull;
 constexpr std::uint64_t Commands = 0x3000f0000ull;
+constexpr std::uint64_t CalledCommands = 0x3000f1000ull;
+constexpr std::uint64_t ChainedCommands = 0x3000f2000ull;
+constexpr std::uint32_t ChainedBuffer = 1u << 20u;
 constexpr std::uint32_t HeapBytes = 32u << 20u;
 constexpr std::uint32_t LevelReportBytes = 0x840;
 constexpr std::uint64_t CounterReady = 1ull << 63u;
@@ -26,18 +29,33 @@ constexpr std::uint64_t CounterReady = 1ull << 63u;
 std::uint32_t low(std::uint64_t address) { return static_cast<std::uint32_t>(address); }
 std::uint32_t high(std::uint64_t address) { return static_cast<std::uint32_t>(address >> 32u); }
 
-std::vector<std::uint32_t> commandWords() {
-    std::vector<std::uint32_t> words;
-    const auto packet = [&](std::uint32_t opcode, std::initializer_list<std::uint32_t> body) {
-        words.push_back(0xc0000000u | (static_cast<std::uint32_t>(body.size() - 1u) << 16u) | (opcode << 8u));
-        words.insert(words.end(), body);
-    };
-    packet(0x50, {0, low(Copied), high(Copied), low(Copy), high(Copy), 512});
-    packet(0x46, {0x139, low(Counters), high(Counters)});
-    packet(0x46, {0x139, low(Counters + 8), high(Counters + 8)});
-    packet(0x20, {1u << 16u, low(Counters), high(Counters)});
-    packet(0x8e, {LevelReportBytes, low(LevelReport), high(LevelReport), 1u << 19u});
-    packet(0x8e, {LevelReportBytes, low(LevelReport), high(LevelReport), 1u << 19u});
+using Words = std::vector<std::uint32_t>;
+
+void addPacket(Words& words, std::uint32_t opcode, std::initializer_list<std::uint32_t> body) {
+    words.push_back(0xc0000000u | (static_cast<std::uint32_t>(body.size() - 1u) << 16u) | (opcode << 8u));
+    words.insert(words.end(), body);
+}
+
+Words calledWords() {
+    Words words;
+    for (int report = 0; report < 2; ++report) addPacket(words, 0x8e, {LevelReportBytes, low(LevelReport), high(LevelReport), 1u << 19u});
+    return words;
+}
+
+Words chainedWords() {
+    Words words;
+    addPacket(words, 0x20, {1u << 16u, low(Counters), high(Counters)});
+    return words;
+}
+
+Words commandWords() {
+    Words words;
+    addPacket(words, 0x50, {0, low(Copied), high(Copied), low(Copy), high(Copy), 512});
+    addPacket(words, 0x3f, {low(CalledCommands), high(CalledCommands), static_cast<std::uint32_t>(calledWords().size())});
+    addPacket(words, 0x46, {0x139, low(Counters), high(Counters)});
+    addPacket(words, 0x2d, {3, 2});
+    addPacket(words, 0x46, {0x139, low(Counters + 8), high(Counters + 8)});
+    addPacket(words, 0x3f, {low(ChainedCommands), high(ChainedCommands), static_cast<std::uint32_t>(chainedWords().size()) | ChainedBuffer});
     return words;
 }
 
@@ -55,8 +73,7 @@ void writeCapture(const std::filesystem::path& directory, std::span<const std::b
 
 void writeRun(const std::filesystem::path& root) {
     std::vector<std::byte> snapshot(SceneLayout::Bytes);
-    const auto words = commandWords();
-    std::memcpy(snapshot.data() + (Commands - Memory.base), words.data(), words.size() * sizeof(std::uint32_t));
+    for (const auto& [address, words] : {std::pair(Commands, commandWords()), std::pair(CalledCommands, calledWords()), std::pair(ChainedCommands, chainedWords())}) std::memcpy(snapshot.data() + (address - Memory.base), words.data(), words.size() * sizeof(std::uint32_t));
     writeCapture(root / "capture", snapshot);
     std::filesystem::create_directories(root / "record");
     RecordWriter record(root / "record", Memory.base, snapshot);
@@ -124,8 +141,9 @@ void testResults(const std::filesystem::path& tool, const std::filesystem::path&
     Expect(lineOf(output, {at(History)}), {"\"read\":\"only_before\"", "\"frame\":1,"});
     Expect(lineOf(output, {"\"kind\":\"total\",\"read\":\"read\",\"hand_over\":\"at_label\""}), {"\"results\":1}"});
     Expect(lineOf(output, {"\"kind\":\"passes\""}), {"\"passes\":6,\"reading_through_pointers\":1"});
-    Expect(lineOf(output, {"\"kind\":\"packets\""}), {"\"submissions\":1", "\"DMA_DATA\":1", "\"EVENT_WRITE\":2", "\"GET_LOD_STATS\":2", "\"SET_PREDICATION\":1"});
+    Expect(lineOf(output, {"\"kind\":\"packets\""}), {"\"submissions\":1", "\"DMA_DATA\":1", "\"EVENT_WRITE\":2", "\"GET_LOD_STATS\":2", "\"INDIRECT_BUFFER\":2", "\"SET_PREDICATION\":1"});
     Expect(lineOf(output, {"\"kind\":\"level_report\""}), {at(LevelReport), "\"bytes\":2112,\"packets\":2,\"written_by\":null"});
+    Expect(lineOf(output, {"\"kind\":\"sample_count\""}), {at(Counters), "\"draws\":1,\"samples\":15,\"ready_blocks\":1,\"tested_by_the_card\":true"});
     Expect(lineOf(output, {"\"kind\":\"sample_counts\""}), {"\"places\":2,\"pairs\":1,\"with_samples\":1,\"not_ready\":0,\"tested_by_the_card\":1"});
 
     const auto all = RunTool(tool, root, arguments + " --all");

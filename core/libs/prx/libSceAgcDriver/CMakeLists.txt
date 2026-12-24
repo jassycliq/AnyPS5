@@ -1333,6 +1333,7 @@ add_executable(agc_unread_results EXCLUDE_FROM_ALL
         tools/UnreadResults.cpp
         tools/CaptureSide.cpp
         tools/CaptureSlots.cpp
+        tools/CommandBuffers.cpp
         tools/ComparisonReport.cpp
         tools/PassInputs.cpp
         tools/PassRecord.cpp

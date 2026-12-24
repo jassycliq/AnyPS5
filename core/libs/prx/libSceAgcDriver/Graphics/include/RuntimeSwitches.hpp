@@ -64,6 +64,7 @@ enum class RuntimeSwitch : std::size_t {
     NoJoinReleasesRetiredImports,
     NoTopologyCacheKeep,
     NoImportRoomFailure,
+    NoUnalignedCopyOnDevice,
     Count,
 };
 

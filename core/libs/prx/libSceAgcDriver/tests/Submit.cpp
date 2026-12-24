@@ -765,6 +765,26 @@ void testGpuClockCopyBehindGpuWork() {
     GuestHeap::GuestHeapFree_nid_postfix(source);
 }
 
+void testUnalignedSizeCopy() {
+    alignas(64) static volatile std::uint32_t copied = 0;
+    constexpr std::uint32_t bytes = 4098;
+    constexpr std::size_t blockBytes = 8192;
+    auto* source = static_cast<std::uint8_t*>(GuestHeap::GuestHeapAlignForGpu_nid_postfix(65536, blockBytes));
+    auto* destination = static_cast<std::uint8_t*>(GuestHeap::GuestHeapAlignForGpu_nid_postfix(65536, blockBytes));
+    for (std::size_t i = 0; i < blockBytes; ++i) {
+        source[i] = static_cast<std::uint8_t>(i * 7u + 1u);
+        destination[i] = 0xeeu;
+    }
+    const auto drainsBefore = AgcDriver::DriverDetail::storesDrained.load();
+    submit(0, commands(memoryCopy(destination, source, bytes), writeData(&copied, 1)));
+    waitFor(&copied, 1, "the label after a DMA_DATA copy of 4098 bytes never landed");
+    AgcDriverWaitIdle_nid_postfix();
+    check(std::equal(source, source + bytes, destination) && std::all_of(destination + bytes, destination + blockBytes, [](std::uint8_t value) { return value == 0xeeu; }), "a DMA_DATA copy of 4098 bytes did not store exactly its bytes");
+    check(AgcDriver::DriverDetail::storesDrained.load() == drainsBefore, "a DMA_DATA copy of 4098 bytes, not a multiple of four, drained the device");
+    GuestHeap::GuestHeapFree_nid_postfix(destination);
+    GuestHeap::GuestHeapFree_nid_postfix(source);
+}
+
 void labelResetByItsQueueBeforeItLanded(bool wide, std::size_t resetWord) {
     alignas(64) static volatile std::uint32_t gate = 0, second = 0;
     gate = 0;
@@ -1426,6 +1446,7 @@ int main(int argc, char** argv) {
         testWideLabelPartlyResetByItsQueueBeforeItLanded();
         testSmallCopyBehindPendingSource();
         testGpuClockCopyBehindGpuWork();
+        testUnalignedSizeCopy();
         testRegisterList();
         testRegisteredFloatMode();
         testDispatchFloatMode();

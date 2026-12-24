@@ -71,6 +71,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_JOIN_RELEASES_RETIRED_IMPORTS",
     "APS5_NO_TOPOLOGY_CACHE_KEEP",
     "APS5_NO_IMPORT_ROOM_FAILURE",
+    "APS5_NO_UNALIGNED_COPY_ON_DEVICE",
 };
 
 struct SwitchValues {
@@ -130,6 +131,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_JOIN_RELEASES_RETIRED_IMPORTS") != nullptr,
             std::getenv("APS5_NO_TOPOLOGY_CACHE_KEEP") != nullptr,
             std::getenv("APS5_NO_IMPORT_ROOM_FAILURE") != nullptr,
+            std::getenv("APS5_NO_UNALIGNED_COPY_ON_DEVICE") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

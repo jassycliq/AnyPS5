@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DrawStatistics.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -195,6 +196,18 @@ extern "C" std::size_t AgcDriverAwaitedWaits_nid_postfix(AgcDriver::AwaitedWait*
     return count;
 }
 
+extern "C" bool AgcDriverAwaitedStorePending_nid_no_patch(const AgcDriver::AwaitedWait& wait) {
+    return AgcDriver::DriverDetail::Driver::Get().AwaitedStorePending(wait);
+}
+
+extern "C" void AgcDriverTrackLabelStores_nid_no_patch() {
+    AgcDriver::DriverDetail::Driver::Get().TrackLabelStores();
+}
+
+extern "C" void AgcDriverTakeLabelStores_nid_no_patch(std::vector<AgcDriver::StoredLabel>& stores) {
+    stores = AgcDriver::DriverDetail::Driver::Get().TakeLabelStores();
+}
+
 extern "C" void AgcDriverTrackRewindTails_nid_postfix() {
     AgcDriver::DriverDetail::Driver::Get().TrackRewindTails();
 }
@@ -358,12 +371,48 @@ void captureFailure(std::exception_ptr* failure, Work&& work) noexcept {
 
 }
 
+extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserver* observer, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().SetPacketObserver(observer); });
+}
+
+extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().FinishObservedWork(queue); });
+}
+
+extern "C" void AgcDriverCountDraws_nid_no_patch(std::span<const AgcDriver::DrawProbe> probes) {
+    AgcDriver::Graphics::DrawStatistics::Request(probes);
+}
+
+extern "C" void AgcDriverTakeDrawCounts_nid_no_patch(std::vector<AgcDriver::DrawCounts>& counts, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { counts = AgcDriver::DriverDetail::Driver::Get().TakeDrawCounts(); });
+}
+
 extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, std::size_t bytes, std::exception_ptr* failure) {
     captureFailure(failure, [&] {
         AgcDriver::GuestMemory::FlushGpuWrites(address, bytes);
         static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, bytes));
         AgcDriver::GuestMemory::FlushGpuWrites(address, bytes);
     });
+}
+
+extern "C" void AgcDriverFinishReadsOver_nid_no_patch(const std::pair<std::uint64_t, std::uint64_t>* ranges, std::size_t count, bool* waited, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { *waited = AgcDriver::DriverDetail::Driver::Get().FinishReadsOver(std::span(ranges, count)); });
+}
+
+extern "C" void AgcDriverObserveAcceptance_nid_no_patch(void (*accepted)(void* context), void* context) {
+    AgcDriver::DriverDetail::SubmitCall::Observe(accepted, context);
+}
+
+extern "C" void AgcDriverLoadDepthPlanes_nid_no_patch(const std::pair<std::uint64_t, std::uint64_t>* planes, std::size_t count, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::Graphics::LoadDepthPlanes(std::span(planes, count)); });
+}
+
+extern "C" std::uint64_t AgcDriverDepthPlanesLoaded_nid_no_patch() {
+    return AgcDriver::Graphics::DepthPlanesLoaded();
+}
+
+extern "C" void AgcDriverReadDrawnDepth16_nid_no_patch(std::uint64_t* after, const std::function<void(std::uint64_t address, std::span<const std::byte> bytes)>* visit, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { *after = AgcDriver::Graphics::ReadDrawnDepth16(*after, *visit); });
 }
 
 extern "C" void AgcDriverGpuOwnedRanges_nid_no_patch(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::exception_ptr* failure) {

@@ -533,6 +533,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PadStatusOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Screenshot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Draw.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DrawStatistics.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DepthSurface.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DeviceImageKeys.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DescriptorHeap.cpp
@@ -1220,9 +1221,12 @@ configure_windows_unwind(agc_shader_replay)
 
 add_executable(agc_frame_replay EXCLUDE_FROM_ALL
         tools/FrameReplay.cpp
+        tools/PassInputWriter.cpp
+        tools/PassRecord.cpp
+        tools/PassRecorder.cpp
         Execution/src/FrameCapture.cpp
 )
-target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR} $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>)
 target_link_libraries(agc_frame_replay PRIVATE libSceAgcDriver libkernel libc libzstd_static)
 if(WIN32)
     target_link_options(agc_frame_replay PRIVATE LINKER:--image-base=0x500000000000)
@@ -1231,6 +1235,157 @@ elseif(APPLE)
 endif()
 set_target_properties(agc_frame_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_frame_replay)
+
+add_executable(agc_shader_census EXCLUDE_FROM_ALL
+        tools/ShaderCensus.cpp
+        Execution/src/FrameCapture.cpp
+)
+target_include_directories(agc_shader_census PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_shader_census PRIVATE shader_reference libc libzstd_static)
+set_target_properties(agc_shader_census PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_shader_census)
+
+add_executable(agc_pass_compare EXCLUDE_FROM_ALL
+        tools/PassCompare.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_pass_compare PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_pass_compare PRIVATE shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_pass_compare PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pass_compare)
+
+add_executable(agc_frame_compare EXCLUDE_FROM_ALL
+        tools/FrameCompare.cpp
+        tools/CaptureSide.cpp
+        tools/CaptureSlots.cpp
+        tools/ComparisonReport.cpp
+        tools/FrameAlignment.cpp
+        tools/PassInputs.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        tools/SurfaceSummary.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_frame_compare PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_frame_compare PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_frame_compare PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_frame_compare)
+
+add_executable(agc_live_compare EXCLUDE_FROM_ALL
+        tools/LiveCompare.cpp
+        tools/CaptureSide.cpp
+        tools/CaptureSlots.cpp
+        tools/ComparisonReport.cpp
+        tools/PassInputs.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        tools/SurfaceSummary.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_live_compare PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_live_compare PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_live_compare PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_live_compare)
+
+add_executable(agc_pixel_history EXCLUDE_FROM_ALL
+        tools/PixelHistory.cpp
+        tools/CaptureSide.cpp
+        tools/CaptureSlots.cpp
+        tools/ComparisonReport.cpp
+        tools/PassInputs.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        tools/SurfaceSummary.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_pixel_history PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_pixel_history PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_pixel_history PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pixel_history)
+
+add_executable(agc_empty_inputs EXCLUDE_FROM_ALL
+        tools/EmptyInputs.cpp
+        tools/CaptureSide.cpp
+        tools/CaptureSlots.cpp
+        tools/ComparisonReport.cpp
+        tools/PassInputs.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        tools/SurfaceSummary.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_empty_inputs PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_empty_inputs PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_empty_inputs PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_empty_inputs)
+add_executable(agc_pass_census EXCLUDE_FROM_ALL
+        tools/PassCensus.cpp
+        tools/CaptureSide.cpp
+        tools/CaptureSlots.cpp
+        tools/ComparisonReport.cpp
+        tools/PassInputs.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        tools/SurfaceSummary.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_pass_census PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_pass_census PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_pass_census PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pass_census)
+add_executable(agc_unread_results EXCLUDE_FROM_ALL
+        tools/UnreadResults.cpp
+        tools/CaptureSide.cpp
+        tools/CaptureSlots.cpp
+        tools/CommandBuffers.cpp
+        tools/ComparisonReport.cpp
+        tools/PassInputs.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        tools/SurfaceSummary.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_unread_results PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_unread_results PRIVATE shader_reference shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_unread_results PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_unread_results)
 
 add_executable(agc_pm4_replay EXCLUDE_FROM_ALL
         tools/Pm4Replay.cpp
@@ -1243,6 +1398,17 @@ if(MINGW)
     target_link_options(agc_pm4_replay PRIVATE -municode)
 endif()
 configure_windows_unwind(agc_pm4_replay)
+
+add_executable(agc_memory_census EXCLUDE_FROM_ALL
+        tools/CaptureClocks.cpp
+        tools/MemoryCensus.cpp
+        tools/MemoryCensusMain.cpp
+        Execution/src/FrameCapture.cpp
+)
+target_include_directories(agc_memory_census PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(agc_memory_census PRIVATE libc libzstd_static)
+set_target_properties(agc_memory_census PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_memory_census)
 
 if(MINGW)
     get_filename_component(replayCompilerDirectory "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -1346,10 +1512,25 @@ target_include_directories(agc_oracle_support PUBLIC
 target_link_libraries(agc_oracle_support PUBLIC libSceAgcDriver libc)
 set_target_properties(agc_oracle_support PROPERTIES CXX_EXTENSIONS OFF)
 
-add_executable(agc_oracle_runner EXCLUDE_FROM_ALL tools/OracleRunner.cpp)
+add_executable(agc_oracle_runner EXCLUDE_FROM_ALL tools/OracleRunner.cpp tools/OracleCommand.cpp)
 target_link_libraries(agc_oracle_runner PRIVATE agc_oracle_support)
 set_target_properties(agc_oracle_runner PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_oracle_runner)
+
+add_library(agc_reference_oracle_support STATIC EXCLUDE_FROM_ALL tools/OracleCodeObject.cpp tools/ReferenceOracleDispatch.cpp)
+target_include_directories(agc_reference_oracle_support PUBLIC
+        $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_reference_oracle_support PUBLIC shader_reference)
+set_target_properties(agc_reference_oracle_support PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(agc_reference_oracle_runner EXCLUDE_FROM_ALL tools/ReferenceOracleRunner.cpp tools/OracleCommand.cpp)
+target_link_libraries(agc_reference_oracle_runner PRIVATE agc_reference_oracle_support)
+set_target_properties(agc_reference_oracle_runner PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_reference_oracle_runner)
 
 if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS)
     add_test(NAME agc_compute_pipeline_inspection COMMAND ${CMAKE_COMMAND}

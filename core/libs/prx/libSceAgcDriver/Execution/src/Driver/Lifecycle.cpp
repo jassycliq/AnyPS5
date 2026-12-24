@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -555,12 +556,28 @@ void Driver::ReleaseSettled() {
     changed.notify_all();
 }
 
+bool Driver::FinishReadsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    std::uint64_t serial = 0;
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        const auto localDevice = device.Load();
+        if (localDevice == nullptr) return false;
+        serial = localDevice->PendingReaderSerial(ranges);
+        if (serial > localDevice->SubmittedEpoch()) localDevice->SubmitRecorded(false);
+    }
+    waitFlipWork(serial);
+    return serial != 0;
+}
+
 std::vector<AwaitedWait> Driver::AwaitedWaits() {
     std::vector<AwaitedWait> result;
-    for (const auto& slot : awaitedSlots) {
+    for (std::uint32_t index = 0; index < awaitedSlots.size(); ++index) {
+        const auto& slot = awaitedSlots[index];
         const auto fields = readAwaited(slot, 0);
         if (!fields) continue;
         AwaitedWait wait;
+        wait.queue = index == 0 ? 0 : 0x20 + index - 1;
         wait.address = fields->address;
         wait.reference = fields->reference;
         wait.mask = fields->mask;
@@ -586,6 +603,30 @@ void Driver::ResetReplayQueueState() {
     require(completed == accepted, "cannot reset replay queue state with submissions in flight");
     queues.clear();
     resetGraphics = false;
+}
+
+void Driver::SetPacketObserver(IPacketObserver* observer) {
+    packetObserver.store(observer, std::memory_order_release);
+}
+
+void Driver::observeWork(std::uint32_t queue, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> walked, const Pm4::DrawParameters* draw) const {
+    if (auto* const observer = packetObserver.load(std::memory_order_acquire)) observer->WorkInputs(queue, {stages, walked, draw});
+}
+
+void Driver::FinishObservedWork(std::uint32_t queue) {
+    require(onWorkerThread(), "observed work is finished on the worker of its queue");
+    require(DrawPipeline::Depth() == 0, "observed work finishes on its queue's worker only with APS5_PIPELINED_DRAWS=0");
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        recordDeferredLabels(device.Load().get(), queue);
+    }
+    waitVulkanIdle();
+}
+
+std::vector<DrawCounts> Driver::TakeDrawCounts() {
+    const auto counted = device.Load();
+    return counted != nullptr ? counted->TakeDrawCounts() : std::vector<DrawCounts>{};
 }
 
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {

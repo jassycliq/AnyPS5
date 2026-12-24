@@ -19,7 +19,18 @@ struct OracleKernel {
     std::uint32_t threadIdComponentCount;
 };
 
+struct OracleBlock {
+    std::size_t inputOffset;
+    std::size_t outputOffset;
+    std::size_t outputBytes;
+    std::size_t size;
+};
+
 OracleKernel ParseOracleCodeObject(std::span<const std::byte> bytes);
+
+OracleBlock LayOutOracleBlock(const OracleKernel& kernel, std::uint32_t threads, std::size_t inputBytes);
+
+void FillOracleBlock(std::span<std::byte> memory, const OracleBlock& block, std::uint64_t address, std::span<const std::byte> input);
 
 std::uint32_t ParseOracleCount(std::string_view text, const char* what);
 

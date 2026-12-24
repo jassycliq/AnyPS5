@@ -51,6 +51,7 @@ public:
     SubmitCall& operator=(const SubmitCall&) = delete;
     void Enter(SubmitStage stage);
     void Accepted();
+    static void Observe(void (*accepted)(void* context), void* context);
 
 private:
     int slot = -1;

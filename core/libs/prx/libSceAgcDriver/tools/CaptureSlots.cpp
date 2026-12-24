@@ -94,7 +94,7 @@ void SlotCollector::addRegistered(const BindingSet& first, const BindingSet& sec
     const auto shapeOf = [](const ImageWords& words) { return std::tuple(words[1] >> 20u, words[2], words[3] >> 28u); };
     std::vector<bool> taken(second.registered.size());
     for (std::size_t element = 0; element < first.registered.size(); ++element) {
-        for (std::size_t other = 0; other < second.registered.size(); ++other) {
+        for (std::size_t other = &first == &second ? element : 0; other < second.registered.size(); ++other) {
             if (taken[other] || shapeOf(first.registered[element].words) != shapeOf(second.registered[other].words)) continue;
             taken[other] = true;
             add(first.stage + " table image " + std::to_string(element), first.registered[element].words, second.registered[other].words, false);

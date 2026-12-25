@@ -1,6 +1,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "GcnOpcodeTables.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -15,6 +16,16 @@ namespace ShaderRecompiler {
 namespace {
 
 std::atomic<bool> g_gcnGuestShaders{false};
+
+enum class GcnOverride : std::uint8_t {
+    None,
+    Rdna,
+    Gcn
+};
+
+struct GcnOverrideSlot {};
+
+using ThreadGcnOverride = HostThreadSlot<GcnOverride, GcnOverrideSlot>;
 
 constexpr std::uint32_t LiteralSource = 0xffu;
 constexpr std::uint32_t SdwaSource = 0xf9u;
@@ -403,20 +414,18 @@ Encoded encodeGcn(std::span<const std::uint32_t> code, std::uint32_t index, std:
 
 }
 
-thread_local int t_gcnGuestShadersOverride = -1;
-
 void SetGcnGuestShaders(bool enabled) {
     g_gcnGuestShaders.store(enabled, std::memory_order_release);
 }
 
 std::optional<bool> ExchangeThreadGcnGuestShadersOverride(std::optional<bool> value) {
-    const std::optional<bool> previous = t_gcnGuestShadersOverride < 0 ? std::nullopt : std::optional<bool>(t_gcnGuestShadersOverride != 0);
-    t_gcnGuestShadersOverride = value ? (*value ? 1 : 0) : -1;
-    return previous;
+    const auto previous = ThreadGcnOverride::Get();
+    ThreadGcnOverride::Set(!value ? GcnOverride::None : *value ? GcnOverride::Gcn : GcnOverride::Rdna);
+    return previous == GcnOverride::None ? std::nullopt : std::optional<bool>(previous == GcnOverride::Gcn);
 }
 
 bool GcnGuestShaders() {
-    if (t_gcnGuestShadersOverride >= 0) return t_gcnGuestShadersOverride != 0;
+    if (const auto forced = ThreadGcnOverride::Get(); forced != GcnOverride::None) return forced == GcnOverride::Gcn;
     return g_gcnGuestShaders.load(std::memory_order_acquire);
 }
 

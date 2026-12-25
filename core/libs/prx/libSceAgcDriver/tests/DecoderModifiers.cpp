@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ShaderRecompiler;
@@ -238,10 +239,37 @@ bool SelectorWordsAreBuiltAndAccepted() {
     return ok;
 }
 
+bool OverrideStaysOnItsThread() {
+    SetGcnGuestShaders(false);
+    bool held = !GcnGuestShaders();
+    {
+        const ScopedGcnGuestShadersOverride gcn(true);
+        held = held && GcnGuestShaders();
+        std::thread([&] { held = held && !GcnGuestShaders(); }).join();
+        {
+            const ScopedGcnGuestShadersOverride rdna(false);
+            held = held && !GcnGuestShaders();
+        }
+        held = held && GcnGuestShaders();
+    }
+    held = held && !GcnGuestShaders();
+    SetGcnGuestShaders(true);
+    {
+        const ScopedGcnGuestShadersOverride rdna(false);
+        held = held && !GcnGuestShaders();
+        std::thread([&] { held = held && GcnGuestShaders(); }).join();
+    }
+    held = held && GcnGuestShaders();
+    SetGcnGuestShaders(false);
+    if (!held) std::fputs("a thread's GCN override reaches another thread or does not restore what it replaced\n", stderr);
+    return held;
+}
+
 }
 
 int main(int argc, char** argv) {
     int failures = SelectorWordsAreBuiltAndAccepted() ? 0 : 1;
+    if (!OverrideStaysOnItsThread()) ++failures;
     std::map<std::string, Baseline> baselines;
     std::map<std::string, std::vector<std::uint32_t>> accepted;
     for (const auto& variant : Variants) {

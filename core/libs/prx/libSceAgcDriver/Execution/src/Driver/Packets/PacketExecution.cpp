@@ -398,7 +398,12 @@ void Driver::execute(Submission& submission) {
         PerformanceTimer timing("Driver.Packet");
         if (!predicated) noteLabelIssue(packet, submission.queue);
         if (!predicated && LabelLedgerEnabled()) LedgerReached(submission.queue, submission.serial, cursor, packet);
+        auto* const observer = packetObserver.load(std::memory_order_acquire);
+        const auto observePacket = [&] {
+            if (observer != nullptr) observer->BeforePacket({submission.queue, submission.serial, cursor, packet, queue, header == FlipPacketHeader || submission.flips.contains(cursor)});
+        };
         if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false)) || enqueueDmaPacket(packet, opcode, submission.queue, queue) || enqueueConstantRamDump(packet, opcode, submission.queue, queue) || enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks))) {
+            observePacket();
             traceLabel(packet, submission.queue);
             recent.Record(cursor);
             cursor = nextCursor;
@@ -454,11 +459,10 @@ void Driver::execute(Submission& submission) {
             cursor = nextCursor;
             continue;
         }
-        auto* const observer = packetObserver.load(std::memory_order_acquire);
         if (observer != nullptr) {
             const bool inUse = deviceUse.owns_lock();
             if (inUse) deviceUse.unlock();
-            observer->BeforePacket({submission.queue, submission.serial, cursor, packet, queue, header == FlipPacketHeader || submission.flips.contains(cursor)});
+            observePacket();
             if (inUse) deviceUse.lock();
         }
 

@@ -1122,7 +1122,18 @@ std::uint64_t TextureService::currentBudget() {
     if (options.budgetSource) {
         if (const auto live = options.budgetSource(); live != 0) budgetBytes = live;
     }
-    return budgetBytes;
+    if (!options.textureBytesSource || budgetBytes == 0u) return budgetBytes;
+    const auto textures = options.textureBytesSource();
+    const auto others = textures - std::min(textures, pinnedBytes);
+    const auto room = std::max(budgetBytes - std::min(budgetBytes, others), PageBytes);
+    if (pinnedBytes > room) {
+        ++roomShortReports;
+        if (roomShortReports <= 5u || (roomShortReports & (roomShortReports - 1u)) == 0u) {
+            std::fprintf(stderr, "[bindless] textures fill their budget: %.1f MiB live, %.1f MiB of them not held by the table, budget %.1f MiB; the table keeps %.1f MiB of its %.1f MiB and drops idle entries over that (%llu times)\n",
+                static_cast<double>(textures) / static_cast<double>(1u << 20u), static_cast<double>(others) / static_cast<double>(1u << 20u), static_cast<double>(budgetBytes) / static_cast<double>(1u << 20u), static_cast<double>(room) / static_cast<double>(1u << 20u), static_cast<double>(pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(roomShortReports));
+        }
+    }
+    return room;
 }
 
 bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots) {

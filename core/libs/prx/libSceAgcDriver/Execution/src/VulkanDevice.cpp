@@ -3201,13 +3201,16 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     state->context = buildContext();
     state->contextReady = true;
     if (state->bindlessTable) {
-        auto options = Graphics::TextureService::OptionsFromEnvironment(Graphics::SampledTextureCacheBudget(state->context) / 2u);
+        auto options = Graphics::TextureService::OptionsFromEnvironment(Graphics::SampledTextureCacheBudget(state->context));
         const bool liveBudget = std::getenv("APS5_BINDLESS_BUDGET_MIB") == nullptr;
-        if (liveBudget) options.budgetSource = [context = &state->context] { return Graphics::SampledTextureCacheBudget(*context) / 2u; };
+        if (liveBudget) {
+            options.budgetSource = [context = &state->context] { return Graphics::SampledTextureCacheBudget(*context); };
+            options.textureBytesSource = [] { return Graphics::SampledTextureMemory(); };
+        }
         state->textureService = std::make_unique<Graphics::TextureService>(*state->bindlessTable, std::make_shared<Graphics::DriverBindlessResolver>(state->context), std::make_shared<Graphics::GuestBindlessMemory>(), options);
         state->context.textureService = state->textureService.get();
-        const auto budget = liveBudget ? Graphics::SampledTextureCacheBudget(state->context) / 2u : options.budgetBytes;
-        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (half the sampled texture budget, read at each present)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
+        const auto budget = liveBudget ? Graphics::SampledTextureCacheBudget(state->context) : options.budgetBytes;
+        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (the sampled texture budget less the textures the table does not hold, read at each present)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
     }
     if (window != nullptr) {
         require(window->getDrawableSize != nullptr, "missing window drawable size query");

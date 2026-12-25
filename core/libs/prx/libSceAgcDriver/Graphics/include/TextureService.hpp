@@ -105,6 +105,7 @@ public:
         std::uint32_t commitChunk = 256u;
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
+        std::function<std::uint64_t()> textureBytesSource;
         std::uint64_t idleSubmits = 64u;
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
@@ -316,6 +317,7 @@ private:
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;
+    std::uint64_t roomShortReports = 0;
     std::uint64_t lastRings = 0;
     std::uint64_t lastDropped = 0;
     std::uint64_t lastRecords = 0;

@@ -1275,6 +1275,43 @@ void liveBudgetTests(const Device& device) {
     std::cout << "live budget: nothing evicted under 64 surfaces, " << counts.evicted << " idle entries evicted when it fell to 16\n";
 }
 
+void textureRoomTests(const Device& device) {
+    Fixture fixture(device);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    std::uint64_t others = 8u * page;
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetSource = [page] { return 64u * page; };
+    options.textureBytesSource = [&others, page] { return others + 40u * page; };
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    service.Revalidate(recorder);
+    auto counts = service.Totals();
+    Require(counts.evicted == 0u && counts.pinnedBytes == 40u * page, "idle entries were dropped while the textures fit their budget: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes / page) + " surfaces pinned");
+    others = 40u * page;
+    service.Revalidate(recorder);
+    counts = service.Totals();
+    Require(counts.evicted == 22u && counts.pinnedBytes == 18u * page, "textures over their budget did not drop the oldest idle entries down to three quarters of the room the other textures leave: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes / page) + " surfaces pinned");
+    std::uint32_t keptOlder = 0;
+    for (std::uint32_t record = 0; record < 28u; ++record) keptOlder += service.Find(fixture.Key(record)).has_value() ? 1u : 0u;
+    for (std::uint32_t record = 28u; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "textures over their budget dropped a more recently served entry before the older ones");
+    Require(keptOlder == 6u, "textures over their budget kept " + std::to_string(keptOlder) + " of the 28 older entries instead of 6");
+    recorder.Sync();
+    service.Publish(recorder);
+    recorder.Sync();
+    std::cout << "texture room: nothing dropped with 40 of 64 surfaces pinned beside 8 others, " << counts.evicted << " idle entries dropped when the others took 40\n";
+}
+
 void sharedBudgetTests(const Device& device) {
     Fixture fixture(device);
     fixture.records[7].image = 0u;
@@ -2429,6 +2466,7 @@ int main(int argc, char** argv) {
         descriptorReuseTests(*device);
         budgetTests(*device);
         liveBudgetTests(*device);
+        textureRoomTests(*device);
         keepRecentTests(*device);
         sharedBudgetTests(*device);
         rejectionCapTests(*device);

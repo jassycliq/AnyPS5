@@ -1881,7 +1881,8 @@ int usage() {
                          "  --dump              writes guest memory to a file after the replay (hexadecimal or decimal)\n"
                          "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp,\n"
                          "                      as opaque previews; pixels_identical and max_channel_diff compare all four bytes\n"
-                         "                      of each pixel, alpha included\n"
+                         "                      of each pixel, alpha included; with --repeat also what each pass left in them, as\n"
+                         "                      pass-<pass>-<n>.bmp, with the mean brightness and distance from the first pass\n"
                          "  --passes <dir>      runs one GPU pass at a time and writes which 4 KiB pages each pass and each captured CPU\n"
                          "                      write changed, with a digest of each page; not for timing; with --frames it also writes\n"
                          "                      each display buffer whose picture a flip finds changed as flip-<flip>-<n>.bmp\n"
@@ -2023,6 +2024,19 @@ public:
     }
 
     std::string Json() const { return ",\"pictures\":[" + listed + "]"; }
+
+    std::string WritePass(std::size_t pass) {
+        std::filesystem::create_directories(directory);
+        std::string entries;
+        for (auto& picture : shown) {
+            const auto pixels = AgcDriver::ReadDisplayBuffer(picture.buffer);
+            writeFrame(directory / ("pass-" + std::to_string(pass) + "-" + std::to_string(picture.index) + ".bmp"), picture.buffer, pixels);
+            if (picture.pixels.empty()) picture.pixels = pixels;
+            const std::vector<std::byte> black(pixels.size());
+            entries += (entries.empty() ? "{\"buffer\":" : ",{\"buffer\":") + std::to_string(picture.index) + ",\"mean\":" + meanDifference(pixels, black) + ",\"from_first\":" + meanDifference(pixels, picture.pixels) + "}";
+        }
+        return ",\"pictures\":[" + entries + "]";
+    }
 
 private:
     struct Shown {
@@ -2278,6 +2292,7 @@ struct Pass {
     AgcDriver::RetiredOwners retired;
     AgcDriver::WorkCounters work;
     AgcDriver::DrawProfileTotals drawProfile;
+    std::string pictures;
 };
 
 AgcDriver::WorkCounters workCounters() {
@@ -2388,6 +2403,8 @@ int run(const Options& options) {
     }
     std::set<std::uint32_t> initialOutputs;
     for (const auto& [handle, output] : replay.outputs) initialOutputs.insert(handle);
+    std::optional<FlipPictures> passPictures;
+    if (options.repeat > 1 && !options.frames.empty()) passPictures.emplace(reader, options.frames);
     std::vector<Pass> passes;
     for (std::size_t pass = 0; pass < options.repeat && (pass == 0 || replay.unfinished == 0); ++pass) {
         ResetResult reset;
@@ -2436,6 +2453,7 @@ int run(const Options& options) {
         measured.seconds = std::chrono::duration<double>(replay.endedAt - replay.startedAt).count();
         measured.paceTimeouts = replay.paceTimeouts.load() - measured.paceTimeouts;
         measured.synthesized = replay.syntheticReleases.load() - measured.synthesized;
+        if (passPictures && replay.unfinished == 0) measured.pictures = passPictures->WritePass(pass + 1);
         passes.push_back(measured);
     }
     FrameCheck check;
@@ -2472,6 +2490,7 @@ int run(const Options& options) {
         passList += entry;
         passList += workJson(measured.work);
         passList += drawProfileJson(measured.drawProfile);
+        passList += measured.pictures;
         passList += '}';
         if (index < firstMeasured) continue;
         for (const auto value : passMs) frameList += (frameList.empty() ? "" : ",") + std::to_string(static_cast<long long>(value));

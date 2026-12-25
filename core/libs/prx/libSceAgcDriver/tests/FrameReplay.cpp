@@ -1877,6 +1877,12 @@ void testReplayEndedEarly(const std::filesystem::path& tool) {
     const auto recording = [&](const std::string& name) { return " --passes \"" + (capture / name).string() + "\""; };
     const std::vector<std::byte> black(DataBytes);
     const auto change = distance(second, first);
+    replay(" --repeat 3 --verify-reset", second, {"{\"frames\":4,", wholeReplay});
+    const auto passPicture = "\"pictures\":[{\"buffer\":0,\"mean\":" + distance(second, black) + ",\"from_first\":0.000}]}";
+    std::size_t listed = 0;
+    for (auto found = report.find(passPicture); found != std::string::npos; found = report.find(passPicture, found + 1)) ++listed;
+    check(listed == 3, "a replay of three passes listed the picture of " + std::to_string(listed) + " passes: " + report);
+    for (const auto* name : {"pass-1-0.bmp", "pass-2-0.bmp", "pass-3-0.bmp"}) check(std::filesystem::exists(pictures / name) && readFile(pictures / name) == lastPicture, std::string("a repeated replay did not write the picture its pass left as ") + name);
     replay(recording("passes"), second, {"{\"frames\":2,", wholeReplay, "\"pictures\":[{\"flip\":1,\"buffer\":0,\"mean\":" + distance(first, black) + ",\"from_first\":0.000,\"from_previous\":null},{\"flip\":2,\"buffer\":0,\"mean\":" + distance(second, black) + ",\"from_first\":" + change + ",\"from_previous\":" + change + "}]}"});
     check(std::filesystem::exists(pictures / "flip-0-0.bmp") && readFile(pictures / "flip-1-0.bmp") == firstPicture && readFile(pictures / "flip-2-0.bmp") == lastPicture, "a recording replay did not write the picture that each flip shows");
     static_cast<void>(run(recording("passes of one frame") + " --pass-frames 1"));

@@ -215,8 +215,8 @@ void copyFrame(std::uint32_t* words, const Layout& layout, std::byte* target) {
     copy(words, CommandBytes, layout.source, target, layout.label);
 }
 
-void flip() {
-    AgcDriverSubmitFlip_nid_postfix(AgcDriver::FlipInfo{Handle, -1, 1, 0});
+void flip(std::int32_t index = -1) {
+    AgcDriverSubmitFlip_nid_postfix(AgcDriver::FlipInfo{Handle, index, 1, 0});
 }
 
 std::vector<std::byte> readFile(const std::filesystem::path& path) {
@@ -1801,7 +1801,85 @@ void testLabelFromLaterSubmission(const std::filesystem::path& tool) {
     flip();
     flip();
     AgcDriverWaitIdle_nid_postfix();
-    check(replayed(tool, checkCapture(1), layout.label, 4) == std::vector<std::byte>{std::byte{Done}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay did not run the compute queue past the label the later submission wrote");
+    const auto capture = checkCapture(1);
+    for (const std::string options : {"", " --one-by-one"}) check(replayed(tool, capture, layout.label, 4, options) == std::vector<std::byte>{std::byte{Done}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay" + options + " did not run the compute queue past the label the later submission wrote");
+}
+
+void testQueuesInCallOrder(const std::filesystem::path& tool) {
+    constexpr std::uint32_t ComputeQueue = 0x20;
+    constexpr std::uint32_t FromCompute = 1;
+    constexpr std::uint32_t FromGraphics = 2;
+    constexpr std::size_t CopyBytes = 64u << 20;
+    constexpr std::size_t ChunkBytes = CopyBytes / 8;
+    const auto layout = allocate();
+    const auto big = allocate(2 * CopyBytes);
+    auto* const target = big.base + CopyBytes;
+    const auto copied = pattern(29);
+    for (std::size_t offset = 0; offset < CopyBytes; offset += 65536) std::memcpy(big.base + offset, copied.data(), copied.size());
+    const std::uint32_t arrived = 0x600d600d;
+    std::memcpy(target - sizeof(arrived), &arrived, sizeof(arrived));
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    flip();
+    auto* const word = layout.label;
+    auto compute = commands(layout.secondCommands);
+    for (std::size_t offset = 0; offset < CopyBytes; offset += ChunkBytes) sceAgcAcbDmaData(&compute, DmaMemory, 0, at(target + offset), DmaMemory, 0, at(big.base + offset), ChunkBytes, 0, 1);
+    sceAgcAcbWaitRegMem(&compute, 0, 3, 0, reinterpret_cast<std::uint32_t*>(target + CopyBytes) - 1, arrived, 0xffffffffu, 0);
+    sceAgcAcbWriteData(&compute, ComputeMemory, 0, at(word), &FromCompute, 1, 0, 1);
+    Packet slow{layout.secondCommands, static_cast<std::uint32_t>(compute.cursor_up - layout.secondCommands), 0, {}};
+    auto graphics = commands(layout.firstCommands);
+    sceAgcDcbWriteData(&graphics, GraphicsMemory, 0, at(word), &FromGraphics, 1, 0, 1);
+    Packet quick{layout.firstCommands, static_cast<std::uint32_t>(graphics.cursor_up - layout.firstCommands), 0, {}};
+    check(sceAgcDriverSubmitAcb(ComputeQueue, &slow) == 0 && sceAgcDriverSubmitDcb(&quick) == 0, "a submission failed");
+    flip();
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    const std::filesystem::path capture(std::getenv("APS5_FRAME_CAPTURE"));
+    const FrameCaptureReader reader(capture);
+    check(!reader.Truncated() && reader.Header().find("stopped") == std::string::npos, "the capture is not whole: " + reader.Header());
+    const auto left = replayed(tool, capture, word, 4, " --one-by-one");
+    check(left == std::vector<std::byte>{std::byte{FromGraphics}, std::byte{0}, std::byte{0}, std::byte{0}}, "a replay of one submission at a time let the later submission go first: the word holds " + std::to_string(std::to_integer<int>(left[0])));
+}
+
+void testEveryFlipOfTwoBuffers(const std::filesystem::path& tool) {
+    constexpr std::uint64_t PixelFormat = 0x8000000000000000ull;
+    constexpr std::size_t Passes = 3;
+    const auto layout = allocate();
+    auto* const source = layout.base + BlockBytes / 2;
+    const auto first = pattern(17);
+    const auto second = pattern(140);
+    std::memcpy(layout.source, first.data(), first.size());
+    std::memcpy(source, second.data(), second.size());
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    flip(1);
+    copy(layout.firstCommands, CommandBytes, layout.source, layout.firstTarget, layout.label);
+    flip(0);
+    for (const auto* target : {layout.firstTarget, layout.secondTarget}) AgcDriver::FrameRecorder::Active()->PresentBuffer({at(target), PixelFormat, 32, 32, 1, 32, 0, 0, 4096});
+    copy(layout.secondCommands, CommandBytes, source, layout.secondTarget, layout.label + 1);
+    flip(1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(equal(layout.firstTarget, first) && equal(layout.secondTarget, second), "the driver did not run the copies while capturing");
+
+    const std::filesystem::path capture(std::getenv("APS5_FRAME_CAPTURE"));
+    const auto pictures = capture / "pictures";
+    std::filesystem::remove_all(pictures);
+    const auto file = capture / "report.json";
+    check(replayed(tool, capture, layout.secondTarget, DataBytes, " --every-flip --repeat " + std::to_string(Passes) + " --verify-reset --frames \"" + pictures.string() + "\" > \"" + file.string() + "\"") == second, "the replay left other bytes in the second display buffer");
+    const auto bytes = readFile(file);
+    const std::string report(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    for (std::size_t flip = 1; flip <= 2 * Passes; ++flip) {
+        const auto buffer = (flip - 1) % 2;
+        const auto entry = "{\"flip\":" + std::to_string(flip) + ",\"buffer\":" + std::to_string(buffer) + ",";
+        check(report.find(entry) != std::string::npos, "the replay did not list the picture " + entry + ": " + report);
+        const auto shown = pictures / ("flip-" + std::to_string(flip) + "-" + std::to_string(buffer) + ".bmp");
+        const auto last = pictures / ("replay-" + std::to_string(buffer) + ".bmp");
+        check(std::filesystem::exists(shown) && std::filesystem::exists(last) && readFile(shown) == readFile(last), "flip " + std::to_string(flip) + " did not show the picture that its pass drew into display buffer " + std::to_string(buffer));
+        check(!std::filesystem::exists(pictures / ("flip-" + std::to_string(flip) + "-" + std::to_string(1 - buffer) + ".bmp")), "flip " + std::to_string(flip) + " also wrote the display buffer that it doesn't show");
+    }
+    check(readFile(pictures / "replay-0.bmp") != readFile(pictures / "replay-1.bmp") && report.find(",\"late_pictures\":") != std::string::npos, "the replay did not tell the two display buffers apart: " + report);
 }
 
 void testReplayEndedEarly(const std::filesystem::path& tool) {
@@ -1885,6 +1963,13 @@ void testReplayEndedEarly(const std::filesystem::path& tool) {
     for (const auto* name : {"pass-1-0.bmp", "pass-2-0.bmp", "pass-3-0.bmp"}) check(std::filesystem::exists(pictures / name) && readFile(pictures / name) == lastPicture, std::string("a repeated replay did not write the picture its pass left as ") + name);
     replay(recording("passes"), second, {"{\"frames\":2,", wholeReplay, "\"pictures\":[{\"flip\":1,\"buffer\":0,\"mean\":" + distance(first, black) + ",\"from_first\":0.000,\"from_previous\":null},{\"flip\":2,\"buffer\":0,\"mean\":" + distance(second, black) + ",\"from_first\":" + change + ",\"from_previous\":" + change + "}]}"});
     check(std::filesystem::exists(pictures / "flip-0-0.bmp") && readFile(pictures / "flip-1-0.bmp") == firstPicture && readFile(pictures / "flip-2-0.bmp") == lastPicture, "a recording replay did not write the picture that each flip shows");
+    const auto eachFlip = "\"pictures\":[{\"flip\":1,\"buffer\":0,\"mean\":" + distance(first, black) + ",\"from_first\":0.000,\"from_previous\":null},{\"flip\":2,\"buffer\":0,\"mean\":" + distance(second, black) + ",\"from_first\":" + change + ",\"from_previous\":" + change + "}]";
+    for (const std::string options : {" --every-flip", " --every-flip --one-by-one"}) {
+        replay(options, second, {"{\"frames\":2,", wholeReplay, eachFlip + ",\"late_pictures\":0}"});
+        check(readFile(pictures / "flip-1-0.bmp") == firstPicture && readFile(pictures / "flip-2-0.bmp") == lastPicture, "the replay with" + options + " did not write the picture that each flip shows");
+    }
+    replay(" --one-by-one", second, {"{\"frames\":2,", wholeReplay});
+    check(report.find("\"pictures\"") == std::string::npos, "a replay without --every-flip reported pictures of its flips: " + report);
     static_cast<void>(run(recording("passes of one frame") + " --pass-frames 1"));
     check(report.find("{\"frames\":1,") != std::string::npos && report.find("\"ended_before\":") != std::string::npos && std::filesystem::exists(pictures / "flip-1-0.bmp") && !std::filesystem::exists(pictures / "flip-2-0.bmp"), "--pass-frames 1 did not end the replay after the first flip: " + report);
     replay(recording("replay in one pass") + " --pass-size replay", second, {wholeReplay});
@@ -1892,7 +1977,7 @@ void testReplayEndedEarly(const std::filesystem::path& tool) {
     const auto fill = " --fill " + std::to_string(at(source)) + ":" + std::to_string(DataBytes) + ":";
     replay(fill + std::to_string(Filled), std::vector<std::byte>(DataBytes, std::byte{Filled}), {"{\"frames\":2,", "\"frames_compared\":1,\"pixels_identical\":0.0"});
 
-    for (const auto& options : {std::string(" --until"), std::string(" --until 0x10"), std::string(" --until -1"), fill, fill + "256", fill + "1x", " --fill " + std::to_string(at(source)) + ":0:1", fill + "1 --repeat 2", std::string(" --fill 1:1:1")}) {
+    for (const auto& options : {std::string(" --until"), std::string(" --until 0x10"), std::string(" --until -1"), fill, fill + "256", fill + "1x", " --fill " + std::to_string(at(source)) + ":0:1", fill + "1 --repeat 2", std::string(" --fill 1:1:1"), std::string(" --every-flip"), recording("refused") + " --every-flip --frames \"" + pictures.string() + "\"", std::string(" --one-by-one --no-pace")}) {
         auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\"" + options + " 2> \"" + (capture / "refused.log").string() + "\"";
 #ifdef _WIN32
         command = "\"" + command + "\"";
@@ -2760,7 +2845,7 @@ void testSettledBesideReleasedTail() {
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
-        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"until", testReplayEndedEarly}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"unfinished_exit", testUnfinishedReplayExits},
+        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"call_order", testQueuesInCallOrder}, {"every_flip", testEveryFlipOfTwoBuffers}, {"until", testReplayEndedEarly}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"unfinished_exit", testUnfinishedReplayExits},
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
         {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
@@ -2769,7 +2854,7 @@ int main(int argc, char** argv) {
         {"source_in_flight", testSourceReadInFlight}, {"delta_beside_reads", testDeltaBesideReads}, {"release_behind_entry", testReleaseBehindEntry},
         {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"passes", testPassRecord}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, false); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, true); }}, {"depth16_in_each_pass", testDepth16DrawnInEachPass}, {"counted_draws", testCountedDraws}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|until|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_from_worker|rewind_kept_words|label_newer|label_replaced|label_reset|label_pending|label_staged|source_in_flight|delta_beside_reads|release_behind_entry|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|depth16_in_each_pass|counted_draws|allocation_ranges|gpu_only|passes|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|call_order|every_flip|until|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_from_worker|rewind_kept_words|label_newer|label_replaced|label_reset|label_pending|label_staged|source_in_flight|delta_beside_reads|release_behind_entry|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|depth16_in_each_pass|counted_draws|allocation_ranges|gpu_only|passes|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
     }
     int status = 0;

@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -111,6 +112,8 @@ struct Options {
     bool traceSerials = false;
     bool coldPipelines = false;
     bool gpuTime = false;
+    bool everyFlip = false;
+    bool oneByOne = false;
     AgcDriver::PassRecorderOptions passes;
 };
 
@@ -121,10 +124,20 @@ public:
         height = displayHeight;
     }
 
-    void MarkReady() {
-        AgcDriverTracePresent_nid_postfix(width, height);
+    void SetShown(std::function<void(std::int32_t)> callback) {
         std::lock_guard lock(mutex);
-        ready.push_back(Clock::now());
+        shown = std::move(callback);
+    }
+
+    void MarkReady(std::int32_t index) {
+        AgcDriverTracePresent_nid_postfix(width, height);
+        std::function<void(std::int32_t)> callback;
+        {
+            std::lock_guard lock(mutex);
+            ready.push_back(Clock::now());
+            callback = shown;
+        }
+        if (callback) callback(index);
     }
 
     void Failed(std::exception_ptr error) {
@@ -146,18 +159,112 @@ private:
     mutable std::mutex mutex;
     std::vector<Clock::time_point> ready;
     std::exception_ptr failure;
+    std::function<void(std::int32_t)> shown;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
 };
 
+class FlipReader {
+public:
+    using Read = std::function<bool(std::size_t flip, std::int32_t index)>;
+
+    explicit FlipReader(Read read) : read(std::move(read)), reader([this] { run(); }) {}
+    FlipReader(const FlipReader&) = delete;
+    FlipReader& operator=(const FlipReader&) = delete;
+    ~FlipReader() {
+        {
+            const std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        changed.notify_all();
+        reader.join();
+    }
+
+    void Flipped(std::int32_t index) {
+        std::unique_lock lock(mutex);
+        waiting.push_back(index);
+        const bool held = !known.contains(index);
+        heldFlip = heldFlip || held;
+        changed.notify_all();
+        if (held && !issuing) changed.wait(lock, [&] { return waiting.empty() && !reading; });
+    }
+
+    template <typename TFunction>
+    void Issue(TFunction&& flip) {
+        {
+            const struct Issuing {
+                Issuing() { issuing = true; }
+                ~Issuing() { issuing = false; }
+            } scope;
+            flip();
+        }
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [&] { return !heldFlip; });
+    }
+
+    void Finish() {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [&] { return waiting.empty() && !reading; });
+        if (failure != nullptr) std::rethrow_exception(failure);
+    }
+
+    std::size_t Late() const {
+        const std::lock_guard lock(mutex);
+        return late;
+    }
+
+private:
+    void run() {
+        std::unique_lock lock(mutex);
+        while (true) {
+            changed.wait(lock, [&] { return stopping || !waiting.empty(); });
+            if (waiting.empty()) return;
+            const auto index = waiting.front();
+            waiting.pop_front();
+            const auto flip = ++flips;
+            reading = true;
+            lock.unlock();
+            bool learned = false;
+            std::exception_ptr error;
+            try {
+                learned = read(flip, index);
+            } catch (...) {
+                error = std::current_exception();
+            }
+            lock.lock();
+            reading = false;
+            if (learned) known.insert(index);
+            if (failure == nullptr) failure = error;
+            if (waiting.empty()) heldFlip = false;
+            else ++late;
+            changed.notify_all();
+        }
+    }
+
+    static inline thread_local bool issuing = false;
+    Read read;
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::int32_t> waiting;
+    std::set<std::int32_t> known;
+    std::exception_ptr failure;
+    std::size_t flips = 0;
+    std::size_t late = 0;
+    bool heldFlip = false;
+    bool reading = false;
+    bool stopping = false;
+    std::thread reader;
+};
+
 class ReplayFlip final : public AgcDriver::IFlipRequest {
 public:
-    explicit ReplayFlip(Frames& frames) : frames(frames) {}
-    void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override { frames.MarkReady(); }
+    explicit ReplayFlip(Frames& frames, std::int32_t index = -1) : frames(frames), index(index) {}
+    void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override { frames.MarkReady(index); }
     void Fail(std::exception_ptr error) noexcept override { frames.Failed(error); }
 
 private:
     Frames& frames;
+    std::int32_t index;
 };
 
 class ReplayRenderingWait final : public AgcDriver::IRenderingWait {
@@ -168,7 +275,7 @@ public:
 class ReplayOutput final : public AgcDriver::IVideoOutput {
 public:
     explicit ReplayOutput(Frames& frames) : frames(frames) {}
-    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return std::make_shared<ReplayFlip>(frames); }
+    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo& info) override { return std::make_shared<ReplayFlip>(frames, info.index); }
     std::shared_ptr<AgcDriver::IRenderingWait> CaptureRenderingWait(std::uint32_t) override { return std::make_shared<ReplayRenderingWait>(); }
     void Fail(std::exception_ptr error) noexcept override { frames.Failed(error); }
 
@@ -944,6 +1051,7 @@ struct Replay {
     std::map<std::uint64_t, std::vector<const FrameMemoryChunk*>> groups;
     Skipped skipped;
     AgcDriver::PassRecorder* passes = nullptr;
+    FlipReader* flips = nullptr;
     std::atomic<std::uint64_t> paceTimeouts{0};
     std::atomic<std::uint64_t> staleRegistrations{0};
     std::atomic<std::uint64_t> failedRegistrations{0};
@@ -1140,7 +1248,32 @@ struct Replay {
         return kind == FrameCallKind::Submit || kind == FrameCallKind::Flip || kind == FrameCallKind::ReserveEopFlip || kind == FrameCallKind::Suspend;
     }
 
+    void awaitSettled(const FrameCall& call) {
+        const auto began = Clock::now();
+        auto reportAt = began + SettleReportInterval;
+        while (!AgcDriverSettled_nid_postfix()) {
+            const auto now = Clock::now();
+            if (now >= reportAt) {
+                reportAt = now + SettleReportInterval;
+                std::fprintf(stderr, "[frame-replay] call %llu (%s) has waited %.0f s for the driver to settle:%s\n", static_cast<unsigned long long>(call.ordinal), std::string(AgcDriver::FrameCallName(call.kind)).c_str(),
+                             std::chrono::duration<double>(now - began).count(), describeUnsettled().c_str());
+            }
+            if (now - began >= options.busyTimeout) {
+                ++paceTimeouts;
+                if (options.strict) throw std::runtime_error("frame replay: the driver did not settle before call " + std::to_string(call.ordinal));
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        paceWaitedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count();
+    }
+
+    bool issuedAlone(FrameCallKind kind) const {
+        return (kind == FrameCallKind::Submit || kind == FrameCallKind::Flip) && (passes != nullptr || options.oneByOne);
+    }
+
     void pace(const FrameCall& call, Entry& entry) {
+        if (options.oneByOne && recording && issuedAlone(call.kind)) awaitSettled(call);
         if (!options.pace || !recording || !paced(call.kind) || call.accepted < call.completed) return;
         if (stalled.load()) {
             if (progress().second == stalledAt.load()) return;
@@ -1264,9 +1397,12 @@ struct Replay {
             if (++submits % 25 == 0) report();
             return;
         }
-        case FrameCallKind::Flip:
-            entry.UntilAccepted([&] { traced(call, [&] { AgcDriverSubmitFlip_nid_postfix(flipInfo(call)); }); });
+        case FrameCallKind::Flip: {
+            const auto submit = [&] { entry.UntilAccepted([&] { traced(call, [&] { AgcDriverSubmitFlip_nid_postfix(flipInfo(call)); }); }); };
+            if (flips != nullptr) flips->Issue(submit);
+            else submit();
             return;
+        }
         case FrameCallKind::ReserveEopFlip: {
             const auto token = static_cast<std::uint32_t>(call.values.at(4));
             std::uint32_t reserved = 0;
@@ -1746,8 +1882,7 @@ struct Replay {
                         turn.notify_all();
                     };
                     const auto kind = calls[index].kind;
-                    const bool queued = kind == FrameCallKind::Submit || kind == FrameCallKind::Flip;
-                    const bool ordered = kind == FrameCallKind::Memory || kind == FrameCallKind::RegisterVideoOutput || kind == FrameCallKind::UnregisterVideoOutput || (queued && passes != nullptr);
+                    const bool ordered = kind == FrameCallKind::Memory || kind == FrameCallKind::RegisterVideoOutput || kind == FrameCallKind::UnregisterVideoOutput || issuedAlone(kind);
                     try {
                         std::optional<UnderWay> underWay;
                         Entry entry(*this, calls[index].thread);
@@ -1842,8 +1977,8 @@ struct Replay {
 
 int usage() {
     std::fprintf(stderr, "usage: agc_frame_replay <capture directory> [--no-pace] [--pace-timeout-ms <n>] [--no-release] [--release-after-ms <n>] [--strict]\n"
-                         "                        [--repeat <n>] [--cold-pipelines] [--gpu-time] [--dump <address>:<bytes>:<file>]...\n"
-                         "                        [--until <ordinal>] [--fill <address>:<bytes>:<value>]...\n"
+                         "                        [--repeat <n>] [--cold-pipelines] [--gpu-time] [--one-by-one] [--dump <address>:<bytes>:<file>]...\n"
+                         "                        [--until <ordinal>] [--fill <address>:<bytes>:<value>]... [--frames <directory> [--every-flip]]\n"
                          "                        [--passes <directory> [--pass-size draw|targets|replay] [--pass-frames <n>] [--pass-content all|<pass>[,<pass>]...]]\n"
                          "                        [--passes <directory> --pass-reference <directory>] [--count-draws [--probe <x>,<y>]...]\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
@@ -1865,6 +2000,8 @@ int usage() {
                          "  --cold-pipelines    starts with an empty Vulkan pipeline cache instead of the title's pipeline cache file\n"
                          "  --gpu-time          writes a timestamp pair around each recorder batch, so that each pass reports the\n"
                          "                      GPU time of its batches as gpu_busy_ms\n"
+                         "  --one-by-one        issues each submission and flip only when every queue is idle or waits for the title, so that\n"
+                         "                      the queues work in the order of the calls; not for timing, and not with --no-pace\n"
                          "  --shaders           replays nothing and maps no guest memory; lists each shader registration with its code\n"
                          "                      address, size and code hash as the snapshot and the captured writes before it hold them,\n"
                          "                      and how many registrations share that code\n"
@@ -1883,6 +2020,8 @@ int usage() {
                          "                      as opaque previews; pixels_identical and max_channel_diff compare all four bytes\n"
                          "                      of each pixel, alpha included; with --repeat also what each pass left in them, as\n"
                          "                      pass-<pass>-<n>.bmp, with the mean brightness and distance from the first pass\n"
+                         "  --every-flip        with --frames, also writes the display buffer that each flip shows as flip-<flip>-<n>.bmp and\n"
+                         "                      lists its mean brightness, while the queues go on; not for timing, and not with --passes\n"
                          "  --passes <dir>      runs one GPU pass at a time and writes which 4 KiB pages each pass and each captured CPU\n"
                          "                      write changed, with a digest of each page; not for timing; with --frames it also writes\n"
                          "                      each display buffer whose picture a flip finds changed as flip-<flip>-<n>.bmp\n"
@@ -2008,11 +2147,15 @@ public:
         }
     }
 
-    void Write(std::size_t flip) {
+    bool Write(std::size_t flip, std::int32_t index = -1) {
         std::filesystem::create_directories(directory);
+        const auto known = flipped.find(index);
+        std::vector<const Shown*> written;
         for (auto& picture : shown) {
+            if (known != flipped.end() && known->second != &picture) continue;
             auto pixels = AgcDriver::ReadDisplayBuffer(picture.buffer);
             if (pixels == picture.pixels) continue;
+            written.push_back(&picture);
             picture.pixels = std::move(pixels);
             writeFrame(directory / ("flip-" + std::to_string(flip) + "-" + std::to_string(picture.index) + ".bmp"), picture.buffer, picture.pixels);
             if (flip == 0) continue;
@@ -2021,6 +2164,8 @@ public:
             listed += (listed.empty() ? "{\"flip\":" : ",{\"flip\":") + std::to_string(flip) + ",\"buffer\":" + std::to_string(picture.index) + ",\"mean\":" + meanDifference(picture.pixels, black) + ",\"from_first\":" + meanDifference(picture.pixels, first) + ",\"from_previous\":" + (previous.empty() ? "null" : meanDifference(picture.pixels, previous)) + "}";
             previous = picture.pixels;
         }
+        if (index >= 0 && shown.size() > 1 && written.size() == 1) flipped.emplace(index, written.front());
+        return flipped.contains(index);
     }
 
     std::string Json() const { return ",\"pictures\":[" + listed + "]"; }
@@ -2047,6 +2192,7 @@ private:
 
     std::filesystem::path directory;
     std::vector<Shown> shown;
+    std::map<std::int32_t, const Shown*> flipped;
     std::vector<std::byte> first;
     std::vector<std::byte> previous;
     std::string listed;
@@ -2381,6 +2527,12 @@ int run(const Options& options) {
         }
         replay.passes = new AgcDriver::PassRecorder(std::move(recorder), gpuRanges(reader, replay.skipped), reader);
     }
+    std::shared_ptr<FlipReader> flips;
+    if (options.everyFlip) {
+        pictures = std::make_shared<FlipPictures>(reader, options.frames);
+        flips = std::make_shared<FlipReader>([pictures](std::size_t flip, std::int32_t index) { return pictures->Write(flip, index); });
+        replay.flips = flips.get();
+    }
     for (const auto& chunk : reader.Chunks()) {
         if (chunk.kind == FrameMemoryKind::Delta) replay.groups[chunk.group].push_back(&chunk);
     }
@@ -2438,6 +2590,10 @@ int run(const Options& options) {
         std::exception_ptr failure;
         AgcDriverLoadDepthPlanes_nid_no_patch(replay.depthPlanes.data(), replay.depthPlanes.size(), &failure);
         rethrowDriverFailure(failure);
+        if (flips != nullptr) {
+            pictures->Write(0);
+            if (pass == 0) replay.frames.SetShown([flips](std::int32_t index) { flips->Flipped(index); });
+        }
         replay.recording = true;
         const auto workStart = workCounters();
         const auto drawStart = drawProfileTotals();
@@ -2445,6 +2601,7 @@ int run(const Options& options) {
         if (frameStart != calls.end()) replay.runWindow(std::span(calls).subspan(static_cast<std::size_t>(frameStart - calls.begin()) + 1));
         else AgcDriverWaitIdle_nid_postfix();
         replay.endedAt = Clock::now();
+        if (flips != nullptr) flips->Finish();
         if (const auto failure = replay.frames.Failure()) std::rethrow_exception(failure);
         if (workStart.batchStamps && replay.unfinished == 0) AgcDriverWaitIdle_nid_postfix();
         measured.work = workSince(workStart);
@@ -2465,6 +2622,10 @@ int run(const Options& options) {
         if (!options.passes.reference.empty()) recorded += ",\"differing_passes\":" + std::to_string(totals.differingPasses) + ",\"differing_pages\":" + std::to_string(totals.differingPages) + ",\"out_of_step_pages\":" + std::to_string(totals.outOfStepPages) + ",\"unmatched_passes\":" + std::to_string(totals.unmatchedPasses);
         recorded += "}";
         if (pictures != nullptr) recorded += pictures->Json();
+    }
+    if (flips != nullptr) {
+        replay.frames.SetShown({});
+        recorded = pictures->Json() + ",\"late_pictures\":" + std::to_string(flips->Late());
     }
     if (replay.unfinished == 0) {
         for (const auto& dump : options.dumps) writeDump(dump);
@@ -2615,6 +2776,8 @@ int main(int argc, char** argv) {
         } else if (argument == "--trace-serials") options.traceSerials = true;
         else if (argument == "--cold-pipelines") options.coldPipelines = true;
         else if (argument == "--gpu-time") options.gpuTime = true;
+        else if (argument == "--every-flip") options.everyFlip = true;
+        else if (argument == "--one-by-one") options.oneByOne = true;
         else if (argument == "--dump" && index + 1 < count) options.dumps.push_back(parseDump(paths[++index]));
         else if (argument == "--fill" && index + 1 < count) {
             const auto fill = parseFill(arguments[++index]);
@@ -2663,6 +2826,8 @@ int main(int argc, char** argv) {
     if (passes.size == AgcDriver::PassSize::Replay && stepping) return usage();
     if (passes.countDraws ? passes.directory.empty() || passes.size == AgcDriver::PassSize::Replay : !passes.probes.empty()) return usage();
     if (!passes.directory.empty() && (options.repeat != 1 || !options.pace)) return usage();
+    if (options.everyFlip && (options.frames.empty() || !passes.directory.empty())) return usage();
+    if (options.oneByOne && !options.pace) return usage();
     int code = 2;
     const bool listing = options.shaders || options.submits != 0;
     ColdDriverCacheGuard coldDriverCache;

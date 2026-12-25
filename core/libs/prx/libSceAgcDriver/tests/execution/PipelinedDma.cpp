@@ -58,6 +58,13 @@ void Submit(std::vector<std::uint32_t>& words) {
     check(sceAgcDriverSubmitDcb(&packet) == 0, "submission failed");
 }
 
+void WaitForEmptyQueue() {
+    AgcDriverWaitIdle_nid_postfix();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (DrawPipeline::Queue0().Outstanding() != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(DrawPipeline::Queue0().Outstanding() == 0, "the committed items did not leave the queue");
+}
+
 struct Gate {
     std::shared_ptr<std::atomic<bool>> release = std::make_shared<std::atomic<bool>>(false);
     ~Gate() { release->store(true, std::memory_order_release); }
@@ -79,6 +86,16 @@ void ExpectDrains(std::vector<std::uint32_t>& words, std::uint32_t opcode, Gate&
     Submit(words);
     releaser.join();
     check(DrawPipeline::DrainRequestsByOpcode(opcode) == before + 1, what);
+}
+
+void SubmitUntilQueued(std::vector<std::uint32_t>& words) {
+    alignas(256) static std::array<std::uint32_t, 4> last{};
+    const auto address = reinterpret_cast<std::uint64_t>(last.data());
+    Append(words, DmaData(true, 0, 1u, address, sizeof(last)));
+    Submit(words);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!DrawPipeline::Queue0().Overlaps(address, sizeof(last)) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(DrawPipeline::Queue0().Overlaps(address, sizeof(last)), "the last packet was not queued behind the held write");
 }
 
 void ExpectNoDrain(std::uint32_t opcode, std::uint64_t before, const char* what) {
@@ -111,7 +128,7 @@ int main() {
         words.insert(words.end(), fill.begin(), fill.end());
         words.insert(words.end(), copy.begin(), copy.end());
         Submit(words);
-        AgcDriverWaitIdle_nid_postfix();
+        WaitForEmptyQueue();
         for (const auto word : first) check(word == 0x5eed1234u, "the immediate fill did not land");
         for (std::size_t i = 0; i < second.size(); ++i) check(second[i] == (i < 128 ? 0x5eed1234u : 0u), "the copy did not see the fill before it, or wrote past its bytes");
         const auto stores = storesOnCpu.load() + storesSyncedUnimported.load() + storesOnGpu.load() + storesBehindCompletions.load() - cpuBefore;
@@ -131,16 +148,15 @@ int main() {
             Append(words, DmaSelect(2, source, 0, 64));
             Append(words, DmaData(false, source, 0, other, 0));
             Append(words, DmaSelect(1, source, 0, 4));
-            Append(words, DmaData(false, source, 0, other, 2));
             Append(words, std::array<std::uint32_t, 4>{0xc0022000u, 0x41100u, static_cast<std::uint32_t>(held), static_cast<std::uint32_t>(held >> 32u)});
             Append(words, std::array<std::uint32_t, 2>{0xc000102cu, 0x00636261u});
             Append(words, std::array<std::uint32_t, 2>{0xc0001030u, 0u});
-            Submit(words);
-            ExpectNoDrain(0x50, dmaBefore, "a prefetch, a zero-byte copy, a GDS copy or an unaligned copy off the pending range drained");
+            SubmitUntilQueued(words);
+            ExpectNoDrain(0x50, dmaBefore, "a prefetch, a zero-byte copy, a GDS copy or a fill off the pending range drained");
             ExpectNoDrain(0x20, predicationBefore, "a BOOL32 SET_PREDICATION drained the pipeline");
             ExpectNoDrain(0x10, nopBefore, "a marker push or pop drained the pipeline");
         }
-        AgcDriverWaitIdle_nid_postfix();
+        WaitForEmptyQueue();
 
         {
             Gate gate;
@@ -149,7 +165,7 @@ int main() {
             Append(words, DmaData(false, source, 0, held, 2));
             ExpectDrains(words, 0x50, gate, "a copy onto an uncommitted pipeline write did not drain");
         }
-        AgcDriverWaitIdle_nid_postfix();
+        WaitForEmptyQueue();
 
         {
             Gate gate;
@@ -158,7 +174,16 @@ int main() {
             Append(words, DmaData(false, held, 0, other, 2));
             ExpectDrains(words, 0x50, gate, "an unaligned copy of an uncommitted pipeline write did not drain");
         }
-        AgcDriverWaitIdle_nid_postfix();
+        WaitForEmptyQueue();
+
+        {
+            Gate gate;
+            Hold(gate, held, sizeof(pending));
+            words.clear();
+            Append(words, DmaData(false, source, 0, other, 2));
+            ExpectDrains(words, 0x50, gate, "an unaligned copy off the pending range noted its destination ahead of the queued items");
+        }
+        WaitForEmptyQueue();
 
         {
             Gate gate;
@@ -168,7 +193,7 @@ int main() {
             Append(words, std::array<std::uint32_t, 2>{0xc0001301u, 32u});
             ExpectDrains(words, 0x13, gate, "a predicated packet whose predicate overlaps an uncommitted write did not drain");
         }
-        AgcDriverWaitIdle_nid_postfix();
+        WaitForEmptyQueue();
 
         {
             Gate gate;
@@ -177,7 +202,7 @@ int main() {
             Append(words, std::array<std::uint32_t, 4>{0xc0022000u, 0x31100u, static_cast<std::uint32_t>(held), static_cast<std::uint32_t>(held >> 32u)});
             ExpectDrains(words, 0x20, gate, "a BOOL64 SET_PREDICATION whose predicate overlaps an uncommitted write did not drain");
         }
-        AgcDriverWaitIdle_nid_postfix();
+        WaitForEmptyQueue();
 
         {
             Gate gate;
@@ -189,7 +214,7 @@ int main() {
             ExpectDrains(words, 0x50, gate, "the copy after a BOOL64 SET_PREDICATION did not drain");
             ExpectNoDrain(0x20, predicationBefore, "a BOOL64 SET_PREDICATION off the pending range drained");
         }
-        AgcDriverWaitIdle_nid_postfix();
+        WaitForEmptyQueue();
 
         {
             Gate gate;
@@ -197,11 +222,11 @@ int main() {
             const auto resetBefore = DrawPipeline::DrainRequestsByOpcode(0x10);
             words.clear();
             Append(words, std::array<std::uint32_t, 2>{0xc0001024u, 0u});
-            Submit(words);
+            SubmitUntilQueued(words);
             ExpectNoDrain(0x10, resetBefore, "DISPATCH_RESET drained the pipeline");
         }
 
-        AgcDriverWaitIdle_nid_postfix();
+        WaitForEmptyQueue();
 
         {
             const auto bytesAt = [](std::uint64_t address, std::array<std::uint32_t, 4>& words) {
@@ -231,7 +256,7 @@ int main() {
             check(dmaCopiesOfKnownBytes.load() == knownBefore + 2, "the wrong copies were queued as stores of known bytes");
             first.fill(0x99u);
             gate.release->store(true, std::memory_order_release);
-            AgcDriverWaitIdle_nid_postfix();
+            WaitForEmptyQueue();
             check(std::equal(before.begin(), before.end(), elsewhere.begin()) && std::equal(before.begin(), before.end(), second.begin()), "a copy landed other bytes than the ones a read was answered with");
             check(std::equal(pending.begin(), pending.end(), second.begin() + 512), "the copy of the uncommitted write landed other bytes");
             check(second[516] == 0u && second[4] == 0x5eed1234u, "a copy wrote past its bytes");
@@ -255,7 +280,7 @@ int main() {
             partial[5] = 0x99u;
             check(AgcDriver::DriverDetail::DriverTestAccess::CaptureChanged(address, captured), "a CPU write beside the queued bytes of a capture was not noticed");
             gate.release->store(true, std::memory_order_release);
-            AgcDriverWaitIdle_nid_postfix();
+            WaitForEmptyQueue();
         }
 
         {
@@ -277,7 +302,7 @@ int main() {
             check(answer == DrawPipeline::QueuedWrite::Stored && std::equal(read.begin(), read.end(), expected.begin() + 10000), "a queued 64 KiB copy of memory nothing writes does not answer a read inside its destination");
             check(dmaCopiesOfKnownBytes.load() == knownBefore + 1, "a 64 KiB copy of memory nothing writes was not queued as a store of known bytes");
             gate.release->store(true, std::memory_order_release);
-            AgcDriverWaitIdle_nid_postfix();
+            WaitForEmptyQueue();
             check(largeCopy == expected, "a 64 KiB copy landed other bytes than its source held");
         }
 
@@ -313,7 +338,7 @@ int main() {
             check(!returns(two, Soon) && !returns(three, Soon), "a drain returned when an earlier item was committed");
             lateGate.release->store(true, std::memory_order_release);
             check(returns(two, Limit) && returns(three, Limit), "a drain did not return once the item that writes its bytes was committed");
-            AgcDriverWaitIdle_nid_postfix();
+            WaitForEmptyQueue();
         }
 
         LibcRunShutdown_nid_postfix();

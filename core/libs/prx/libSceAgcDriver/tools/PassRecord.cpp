@@ -33,6 +33,12 @@ std::optional<std::uint64_t> numberIn(const JsonValue& entry, std::string_view n
     return found == nullptr ? std::nullopt : std::optional(found->Number());
 }
 
+MemoryRuns runsOf(const JsonValue& list) {
+    MemoryRuns runs;
+    for (const auto& run : list.Items()) runs.emplace_back(run.Items().at(0).Number(), run.Items().at(1).Number());
+    return runs;
+}
+
 }
 
 PassRecord::PassRecord(const std::filesystem::path& directory) {
@@ -84,9 +90,9 @@ void PassRecord::read(std::string_view line, std::span<const std::uint64_t> page
     if (const auto* const targets = entry.Find("targets")) {
         for (const auto& target : targets->Items()) pass.targets.emplace_back(static_cast<std::uint32_t>(target.Items().at(0).Number()), static_cast<std::uint32_t>(target.Items().at(1).Number()));
     }
-    if (const auto* const stores = entry.Find("stores")) {
-        for (const auto& store : stores->Items()) pass.stores.emplace_back(store.Items().at(0).Number(), store.Items().at(1).Number());
-    }
+    if (const auto* const stores = entry.Find("stores")) pass.stores = runsOf(*stores);
+    if (const auto* const owned = entry.Find("gpu_only")) pass.gpuOnly = std::make_shared<const MemoryRuns>(runsOf(*owned));
+    else if (!passes.empty()) pass.gpuOnly = passes.back().gpuOnly;
     if (const auto* const groups = entry.Find("groups")) {
         auto& counts = pass.groups.emplace();
         for (std::size_t axis = 0; axis < counts.size(); ++axis) counts[axis] = static_cast<std::uint32_t>(groups->Items().at(axis).Number());
@@ -94,9 +100,7 @@ void PassRecord::read(std::string_view line, std::span<const std::uint64_t> page
     pass.contentBefore = numberIn(entry, "content_before");
     pass.contentAfter = numberIn(entry, "content_after");
     pass.contentDiffering = numberIn(entry, "content_differing");
-    if (const auto* const runs = entry.Find("out_of_step")) {
-        for (const auto& run : runs->Items()) pass.outOfStep.emplace_back(run.Items().at(0).Number(), run.Items().at(1).Number());
-    }
+    if (const auto* const runs = entry.Find("out_of_step")) pass.outOfStep = runsOf(*runs);
     const auto first = entry.At("pages_at").Number();
     const auto count = entry.At("pages").Number();
     const auto listed = pageWords.size() / PageWords;

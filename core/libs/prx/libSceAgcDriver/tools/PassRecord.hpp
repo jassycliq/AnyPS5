@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,6 +17,8 @@
 #include <vector>
 
 namespace AgcDriver {
+
+using MemoryRuns = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
 struct RecordedPage {
     std::uint64_t address = 0;
@@ -34,12 +37,13 @@ struct RecordedPass {
     bool indirect = false;
     std::vector<std::string> programs;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> targets;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> stores;
+    MemoryRuns stores;
+    std::shared_ptr<const MemoryRuns> gpuOnly;
     std::optional<std::array<std::uint32_t, 3>> groups;
     std::optional<std::uint64_t> contentBefore;
     std::optional<std::uint64_t> contentAfter;
     std::optional<std::uint64_t> contentDiffering;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> outOfStep;
+    MemoryRuns outOfStep;
     std::vector<RecordedPage> pages;
 };
 

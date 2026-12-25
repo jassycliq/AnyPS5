@@ -740,6 +740,31 @@ The last lines are for results that the title asks for by packet. `packets` coun
 
 A record of one frame lists what the next frame would read, so record two and compare with a scene that is right: a program whose result is varied there and all zeros here is worth checking. Reads through raw pointers are not in a record; `reading_through_pointers` counts the passes that make them. The output holds the title's memory layout, so keep it private.
 
+### Compute results against the reference
+
+`agc_compute_check <record> --capture <dir> [--frame <n>] [--pass <id>[,<id>]] [--program <hash>[,<hash>]] [--per-program <n>] [--most <n>] [--groups <n>] [--jobs <n>] [--all]` runs the compute dispatches of a record in the reference interpreter, from the memory each of them found, and compares what they store with what the pass stored. It is for someone who sees a wrong picture and doesn't know whether a translated program computes something else than its instructions say. It names the first dispatch that does, without a second GPU and without a picture that is known to be right. It reads a record made with `--pass-content all` and needs no GPU.
+
+```sh
+agc_frame_replay <capture> --passes stepped --pass-content all --pass-frames 2
+agc_compute_check stepped --capture <capture> --per-program 2
+```
+
+A `dispatch` line is printed for each dispatch that doesn't agree, and with `--all` for the others too. `verdict` is one of these:
+
+| `verdict` | Meaning |
+| --- | --- |
+| `agrees` | every word is the same |
+| `close` | the words that differ are numbers next to each other: floats or halves in the last bits, or texel channels one step apart |
+| `reordered` | the same words in other places, as programs that append to a list in any order leave them |
+| `differs` | other values; `first` has the address of the first one with the value before the dispatch, the interpreter's and the card's, and `places` counts them by output |
+| `unsettled` | differs, but only some groups ran and the program uses atomics, so their results depend on the other groups |
+| `stopped` | the interpreter met an instruction it does not run; `stop` names it, `stop_offset` is its place in the program |
+| `unknown` | the record holds no packet for the dispatch |
+
+A dispatch that needs more than `--most` wave instructions is sampled: `--groups` groups spread over it run alone, and only the words they store are compared (`groups_run`). `--per-program` takes that many dispatches of each program, spread over the record, which is the way to look at a whole frame first. Words that a packet of the same pass stored, and memory that only the GPU held when the record was made, are left out. `reads_what_only_the_card_held` marks a dispatch that reads such memory, so its difference may come from the record. `outside_memory` counts reads and writes outside the captured memory, and `unmeasured_rules` lists rules of the interpreter that no measurement on the console confirms: a difference there can be the interpreter's mistake. The last lines count the verdicts of each program and of all dispatches.
+
+It exits with 0 when every dispatch agrees, is close or is reordered, with 1 when another verdict was given, and with 2 on an error. The output holds the title's memory layout and data, so keep it private.
+
 ### Work and memory of a frame
 
 `agc_pass_census <record> --capture <dir>` counts, for each frame of a record, the draws and dispatches and the memory they reach. It is for someone who looks for what a frame costs: how many small dispatches it has, how often it changes targets, how much of the title's memory it needs near the GPU. It reads a record made with `--pass-content all`, needs no GPU, and exits with 0, or with 2 on an error.

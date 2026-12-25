@@ -28,8 +28,6 @@
 
 namespace AgcDriver {
 
-using MemoryRuns = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
-
 enum class PassSize : std::uint8_t { Draw, Targets, Replay };
 
 struct PassRecorderOptions {

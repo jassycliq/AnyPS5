@@ -63,6 +63,16 @@ public:
         return result;
     }
 
+    std::uint64_t Held(std::uint64_t address, std::uint64_t bytes) const {
+        auto at = address;
+        while (at - address < bytes) {
+            const auto* range = covering(ranges, at);
+            if (range == nullptr) break;
+            at = range->address + range->bytes;
+        }
+        return std::min(at - address, bytes);
+    }
+
     void Apply(std::span<const FrameMemoryChunk* const> chunks) {
         deltas.insert(deltas.end(), chunks.begin(), chunks.end());
     }

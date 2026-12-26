@@ -1266,6 +1266,7 @@ configure_windows_unwind(agc_shader_replay)
 
 add_executable(agc_frame_replay EXCLUDE_FROM_ALL
         tools/FrameReplay.cpp
+        tools/PassRecord.cpp
         tools/PassRecorder.cpp
         Execution/src/FrameCapture.cpp
 )
@@ -1278,6 +1279,22 @@ elseif(APPLE)
 endif()
 set_target_properties(agc_frame_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_frame_replay)
+
+add_executable(agc_pass_compare EXCLUDE_FROM_ALL
+        tools/PassCompare.cpp
+        tools/PassRecord.cpp
+        tools/PassTargets.cpp
+        Execution/src/FrameCapture.cpp
+        Graphics/src/ColorTargetLayout.cpp
+        Graphics/src/GuestTextureResource.cpp
+        Graphics/src/RuntimeSwitches.cpp
+        Graphics/src/TextureFormat.cpp
+        Graphics/src/TextureTiling.cpp
+)
+target_include_directories(agc_pass_compare PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_pass_compare PRIVATE shader_recompiler_agc_driver libc libzstd_static)
+set_target_properties(agc_pass_compare PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pass_compare)
 
 add_executable(agc_pm4_replay EXCLUDE_FROM_ALL
         tools/Pm4Replay.cpp

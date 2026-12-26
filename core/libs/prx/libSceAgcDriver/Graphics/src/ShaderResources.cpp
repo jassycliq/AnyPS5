@@ -10001,10 +10001,25 @@ bool ShaderResources::MovedInputsPending(const CompiledShader& shader) const {
     return false;
 }
 
+namespace {
+
+std::atomic<std::size_t>& drawSnapshotLimit() {
+    static std::atomic<std::size_t> bytes{[] {
+        const char* text = std::getenv("APS5_DRAW_SNAPSHOT_MAX_MIB");
+        const auto mib = text != nullptr ? std::strtoull(text, nullptr, 10) : 64ull;
+        return static_cast<std::size_t>(mib * 1024ull * 1024ull);
+    }()};
+    return bytes;
+}
+
+}
+
 std::size_t ShaderResources::MaxDrawSnapshotBytes() {
-    const char* text = std::getenv("APS5_DRAW_SNAPSHOT_MAX_MIB");
-    const auto mib = text != nullptr ? std::strtoull(text, nullptr, 10) : 64ull;
-    return static_cast<std::size_t>(mib * 1024ull * 1024ull);
+    return drawSnapshotLimit().load(std::memory_order_relaxed);
+}
+
+void ShaderResources::SetMaxDrawSnapshotBytes(std::size_t bytes) {
+    drawSnapshotLimit().store(bytes, std::memory_order_relaxed);
 }
 
 std::size_t ShaderResources::DrawUploadLimit() {

@@ -18,6 +18,7 @@
 #endif
 #endif
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -35,7 +36,9 @@ namespace Memory = AgcDriver::GuestMemory;
 
 constexpr std::size_t Unit = 65536;
 constexpr std::size_t FilledBytes = 16u << 20u;
-constexpr std::size_t MappedBytes = FilledBytes + Unit;
+constexpr unsigned JoinsPerRound = 4;
+constexpr std::size_t MappedBytes = FilledBytes + JoinsPerRound * Unit;
+constexpr std::size_t OverlapBytes = 16;
 constexpr std::size_t PageBytes = 4096;
 constexpr std::size_t ControlOffset = 64;
 constexpr unsigned DefaultRounds = 200;
@@ -125,7 +128,7 @@ public:
 
     ~GuestBlock() {
         GuestAllocations::Mutation().Remove(block);
-        if (upper) GuestAllocations::Mutation().Remove(block + FilledBytes);
+        for (unsigned index = 0; index < uppers; ++index) GuestAllocations::Mutation().Remove(block + FilledBytes + index * Unit);
 #ifdef _WIN32
         GuestArena::GuestArenaReset_nid_postfix(block, MappedBytes);
         GuestArena::GuestArenaRelease_nid_postfix(block, MappedBytes);
@@ -138,9 +141,10 @@ public:
     GuestBlock(const GuestBlock&) = delete;
     GuestBlock& operator=(const GuestBlock&) = delete;
 
-    void AddUpper() {
-        GuestAllocations::Mutation().Add(block + FilledBytes, MappedBytes - FilledBytes, true, true, true);
-        upper = true;
+    std::size_t AddUpper() {
+        GuestAllocations::Mutation().Add(block + FilledBytes + uppers * Unit, Unit, true, true, true);
+        ++uppers;
+        return FilledBytes + uppers * Unit;
     }
 
     const std::uint8_t* Data() const { return block; }
@@ -151,7 +155,7 @@ private:
     SharedFixtureBacking backing;
 #endif
     std::uint8_t* block = nullptr;
-    bool upper = false;
+    unsigned uppers = 0;
 };
 
 struct Count {
@@ -163,26 +167,50 @@ struct Count {
     unsigned roundsWithLoss = 0;
     unsigned runningAtJoin = 0;
     unsigned runningAfterJoin = 0;
+    unsigned runningAcrossJoin = 0;
+    double untilIdleMs = 0;
+    double joinMs = 0;
+    std::uint64_t firstLostDownward = 0;
 };
 
-void Round(AgcDriver::VulkanDevice& device, const Context& context, std::uint8_t previous, std::uint8_t value, bool waitFirst, Count& count) {
+void Round(AgcDriver::VulkanDevice& device, const Context& context, std::uint8_t previous, std::uint8_t value, bool downward, bool waitFirst, Count& count) {
     GuestBlock block(previous);
     const auto address = block.Address();
     const auto word = 0x01010101u * value;
     const std::array<std::uint32_t, 4> pattern{word, word, word, word};
+    constexpr std::size_t Pages = FilledBytes / PageBytes;
     {
         std::lock_guard gpu(Memory::GpuMutex());
-        Require(device.FillBuffer(address, FilledBytes, pattern), Text("the lower range cannot be filled"));
+        for (std::size_t index = 0; index < Pages; ++index) {
+            const auto page = downward ? Pages - 1 - index : index;
+            auto begin = address + page * PageBytes;
+            auto bytes = PageBytes;
+            if (downward && page + 1 < Pages) bytes += OverlapBytes;
+            if (!downward && page != 0) {
+                begin -= OverlapBytes;
+                bytes += OverlapBytes;
+            }
+            Require(device.FillBuffer(begin, bytes, pattern), Text("a page of the lower range cannot be filled"));
+        }
         const auto* own = ExistingHostImportFor(context, address, FilledBytes);
-        Require(own != nullptr && own->base + own->bytes <= address + FilledBytes, Text("the lower range is not imported on its own before the join"));
+        Require(own != nullptr && own->base + own->bytes <= address + FilledBytes, Text("the lower range is not imported on its own before the joins"));
+        const auto submitted = std::chrono::steady_clock::now();
         device.SubmitRecorded();
         if (waitFirst) device.WaitIdle();
-        block.AddUpper();
-        if (device.SubmittedWorkRunning()) ++count.runningAtJoin;
-        const auto* joined = HostImportJoinedFor(context, address, MappedBytes);
-        if (device.SubmittedWorkRunning()) ++count.runningAfterJoin;
-        Require(joined != nullptr && joined->base <= address && joined->base + joined->bytes >= address + MappedBytes, Text("no join was made over both ranges"));
+        for (unsigned join = 0; join < JoinsPerRound; ++join) {
+            const auto joinedBytes = block.AddUpper();
+            const bool before = device.SubmittedWorkRunning();
+            const auto started = std::chrono::steady_clock::now();
+            const auto* joined = HostImportJoinedFor(context, address, joinedBytes);
+            count.joinMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            Require(joined != nullptr && joined->base <= address && joined->base + joined->bytes >= address + joinedBytes, Text("no join was made over the lower range and the ranges after it"));
+            const bool after = device.SubmittedWorkRunning();
+            if (before) ++count.runningAtJoin;
+            if (after) ++count.runningAfterJoin;
+            if (before && after) ++count.runningAcrossJoin;
+        }
         device.WaitIdle();
+        count.untilIdleMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitted).count();
     }
     const auto* data = block.Data();
     std::uint64_t lost = 0;
@@ -194,6 +222,7 @@ void Round(AgcDriver::VulkanDevice& device, const Context& context, std::uint8_t
         if (data[page + ControlOffset] != value) ++count.controlLost;
     }
     count.firstLost += lost;
+    if (downward) count.firstLostDownward += lost;
     count.pages += FilledBytes / PageBytes;
     if (lost != 0) ++count.roundsWithLoss;
     ++count.rounds;
@@ -223,10 +252,10 @@ int main(int argc, char** argv) {
         std::uint8_t previous = 0;
         for (unsigned round = 0; round < rounds; ++round) {
             const auto value = static_cast<std::uint8_t>(previous == 0xffu ? 1u : previous + 1u);
-            Round(*device, context, previous, value, waitFirst, count);
+            Round(*device, context, previous, value, round % 2 == 0, waitFirst, count);
             previous = value;
         }
-        std::printf("join under gpu fill: %u rounds of %zu KiB filled on the GPU, %s; the fill was still running at the join in %u rounds and after it in %u; %llu pages checked: byte 0 differs from the last fill in %llu pages (%llu hold the fill before, %u rounds with a loss), byte %zu in %llu pages\n", count.rounds, FilledBytes >> 10u, waitFirst ? "joined after waiting for the fill" : "joined while the fill was submitted", count.runningAtJoin, count.runningAfterJoin, static_cast<unsigned long long>(count.pages), static_cast<unsigned long long>(count.firstLost), static_cast<unsigned long long>(count.firstPrevious), count.roundsWithLoss, ControlOffset, static_cast<unsigned long long>(count.controlLost));
+        std::printf("join under gpu fill: %u rounds of %zu KiB filled on the GPU page by page, from the top in every other round, %u joins per round %s; the fill was running before %u joins, after %u, before and after %u; from the submit to idle %.2f ms per round, a join %.2f ms; %llu pages checked: byte 0 differs from the last fill in %llu pages (%llu hold the fill before, %llu of them in rounds filled from the top, %u rounds with a loss), byte %zu in %llu pages\n", count.rounds, FilledBytes >> 10u, JoinsPerRound, waitFirst ? "made after waiting for the fill" : "made while the fill was submitted", count.runningAtJoin, count.runningAfterJoin, count.runningAcrossJoin, count.untilIdleMs / count.rounds, count.joinMs / (count.rounds * JoinsPerRound), static_cast<unsigned long long>(count.pages), static_cast<unsigned long long>(count.firstLost), static_cast<unsigned long long>(count.firstPrevious), static_cast<unsigned long long>(count.firstLostDownward), count.roundsWithLoss, ControlOffset, static_cast<unsigned long long>(count.controlLost));
         Require(count.firstLost == 0 && count.controlLost == 0, Text("GPU stores into the joined pages were lost"));
         std::puts("join under gpu fill tests passed");
         return 0;

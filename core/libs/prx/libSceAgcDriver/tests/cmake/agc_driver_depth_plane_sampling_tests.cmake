@@ -17,6 +17,17 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_sampled_depth_htile_precollect agc_driver_unregistered_d16_htile_sampling agc_driver_unregistered_htile_pending_write agc_driver_depth_plane_sampling_evicting agc_driver_depth_plane_sampling_unimported agc_driver_depth_plane_sampling_parallel_atlas agc_driver_depth_plane_sampling_per_use PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_depth_plane_heap_table COMMAND agc_driver_depth_plane_sampling_tests --heap-table)
+    add_test(NAME agc_driver_depth_plane_heap_table_lazy COMMAND agc_driver_depth_plane_sampling_tests --heap-table)
+    set_tests_properties(agc_driver_depth_plane_heap_table PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1;APS5_NO_HOST_IMPORT=1")
+    set_tests_properties(agc_driver_depth_plane_heap_table_lazy PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1;APS5_BINDLESS_LAZY=1;APS5_NO_HOST_IMPORT=1")
+    set_tests_properties(agc_driver_depth_plane_heap_table agc_driver_depth_plane_heap_table_lazy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_heap_table agc_driver_depth_plane_heap_table_lazy PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_depth_plane_epoch_exit COMMAND agc_driver_depth_plane_sampling_tests --epoch-exit)
     set_tests_properties(agc_driver_depth_plane_epoch_exit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     if(WIN32)

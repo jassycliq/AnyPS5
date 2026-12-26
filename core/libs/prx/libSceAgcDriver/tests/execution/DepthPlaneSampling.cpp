@@ -406,7 +406,7 @@ void ReusedArrayCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     Expect(output, Bits(0.625f), "reused D32 array slice 0 dispatched again unchanged");
 }
 
-ShaderRecompiler::RecompileResult CompileTable(AgcDriver::VulkanDevice& device, GuestBlock& block) {
+ShaderRecompiler::RecompileResult CompileTable(AgcDriver::VulkanDevice& device, GuestBlock& block, std::uint32_t textures = TableTextures) {
     const auto base = reinterpret_cast<std::uint64_t>(block.At(0));
     const auto srt = reinterpret_cast<std::uint64_t>(block.At(TableSrtOffset));
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srt), static_cast<std::uint32_t>(srt >> 32u)};
@@ -414,7 +414,7 @@ ShaderRecompiler::RecompileResult CompileTable(AgcDriver::VulkanDevice& device, 
     const std::array<ShaderRecompiler::MemoryRegion, 3> memory{{
         {base, std::as_bytes(code)},
         {srt, std::as_bytes(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(block.At(TableSrtOffset)), 64))},
-        {reinterpret_cast<std::uint64_t>(block.At(TableHeapOffset)), std::as_bytes(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(block.At(TableHeapOffset)), static_cast<std::size_t>(TableTextures) * TableStride / 4u))},
+        {reinterpret_cast<std::uint64_t>(block.At(TableHeapOffset)), std::as_bytes(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(block.At(TableHeapOffset)), static_cast<std::size_t>(textures) * TableStride / 4u))},
     }};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{TableLanes, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -425,6 +425,45 @@ ShaderRecompiler::RecompileResult CompileTable(AgcDriver::VulkanDevice& device, 
     };
     request.useCache = false;
     return ShaderRecompiler::Recompile(request);
+}
+
+void SetTableInputs(GuestBlock& block, std::uint32_t textures) {
+    auto* srt = reinterpret_cast<std::uint32_t*>(block.At(TableSrtOffset));
+    const auto heap = BufferDescriptor(block.At(TableHeapOffset), TableStride, textures);
+    const auto input = BufferDescriptor(block.At(TableInputOffset), 0u, TableLanes * 4u);
+    const auto output = BufferDescriptor(block.At(TableOutputOffset), 0u, TableLanes * 4u);
+    std::copy(heap.begin(), heap.end(), srt);
+    std::copy(input.begin(), input.end(), srt + 8);
+    std::copy(output.begin(), output.end(), srt + 12);
+}
+
+void HeapTableCase(AgcDriver::VulkanDevice& device) {
+    GuestBlock block(TableBlockBytes);
+    std::memcpy(block.At(0), TableCode.data(), sizeof(TableCode));
+    auto* planes = block.At(TableDepthOffset);
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(planes), {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth);
+    FillSlice(planes + SliceBytes, SliceBytes, Bits(0.5f), 4u);
+    const auto words = TextureDescriptor(planes, {Format32Float, 128, 128, Type2DArray, 1, Swizzle64KbZX});
+    std::memcpy(block.At(TableHeapOffset), words.data(), sizeof(words));
+    SetTableInputs(block, 1u);
+    auto* srt = reinterpret_cast<std::uint32_t*>(block.At(TableSrtOffset));
+    srt[11] = srt[15] = 0x31016facu;
+    const auto result = CompileTable(device, block, 1u);
+    Require(result.bindlessHeap, "heap table over depth planes: the program does not read its table through the bindless heap");
+    const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block.At(TableOutputOffset)), TableLanes);
+    const auto dispatch = [&] {
+        std::fill(output.begin(), output.end(), 0xdeadbeefu);
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(block.At(0)));
+        device.WaitIdle();
+    };
+    dispatch();
+    dispatch();
+    Expect(output, Bits(DrawnDepth), "a heap table's D32 array slice 0");
+    dispatch();
+    Expect(output, Bits(DrawnDepth), "a heap table's D32 array slice 0 read again unchanged");
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(planes), {128, 128}, VK_FORMAT_D32_SFLOAT, 0.625f);
+    dispatch();
+    Expect(output, Bits(0.625f), "a heap table's D32 array slice 0 after the surface was drawn again");
 }
 
 void TableOverBoundCase(AgcDriver::VulkanDevice& device) {
@@ -442,13 +481,7 @@ void TableOverBoundCase(AgcDriver::VulkanDevice& device) {
         const std::array<std::uint32_t, 8> words{static_cast<std::uint32_t>(surface >> 8u), static_cast<std::uint32_t>((surface >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (3u << 30u), 1u | (7u << 14u), 0xfacu | (Type2D << 28u), 0u, 0u, 0u, 0u};
         std::memcpy(block.At(TableHeapOffset + static_cast<std::size_t>(texture) * TableStride), words.data(), sizeof(words));
     }
-    auto* srt = reinterpret_cast<std::uint32_t*>(block.At(TableSrtOffset));
-    const auto heap = BufferDescriptor(block.At(TableHeapOffset), TableStride, TableTextures);
-    const auto input = BufferDescriptor(block.At(TableInputOffset), 0u, TableLanes * 4u);
-    const auto output = BufferDescriptor(block.At(TableOutputOffset), 0u, TableLanes * 4u);
-    std::copy(heap.begin(), heap.end(), srt);
-    std::copy(input.begin(), input.end(), srt + 8);
-    std::copy(output.begin(), output.end(), srt + 12);
+    SetTableInputs(block, TableTextures);
     AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uintptr_t>(block.At(0)), TableHeapOffset + std::size_t{TableTextures} * TableStride);
     AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uintptr_t>(surfaces.At(0)), TableSurfaceBlockBytes);
     const auto result = CompileTable(device, block);
@@ -1241,6 +1274,11 @@ int main(int argc, char** argv) {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const std::span<std::uint32_t> epochOutput(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
+        if (argc > 1 && std::string(argv[1]) == "--heap-table") {
+            HeapTableCase(*device);
+            std::puts("depth plane heap table tests passed");
+            return 0;
+        }
         if (argc > 1 && std::string(argv[1]) == "--epoch-exit-plane") {
             if (!EpochExitPlaneCase(*device, block)) return VulkanTestSkipped;
             std::puts("depth plane epoch exit tests passed");

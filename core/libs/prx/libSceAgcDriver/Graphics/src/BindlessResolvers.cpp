@@ -219,7 +219,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.bytes = prepared.bytes;
     resolution.generation = prepared.generation;
     resolution.dcc = state->resource.dccAddress != 0u;
-    resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
+    resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || texture->HasReuseLookup() || resolution.dcc;
     if (state->samplerClass != Heap::NoSamplerClass) {
         const bool table = state->samplerClass == Heap::TableSamplerClass;
         auto descriptor = DecodeSamplerResource(state->sampler, false, !table, false);

@@ -411,6 +411,7 @@ public:
     std::optional<std::vector<MovedBuffer>> MovedDispatchBuffers(const CompiledShader& shader, Recorder* recorder, std::size_t maxBytes, MoveProof& proof) const;
     bool MovedInputsPending(const CompiledShader& shader) const;
     static std::size_t MaxDrawSnapshotBytes();
+    static void SetMaxDrawSnapshotBytes(std::size_t bytes);
     static std::size_t DrawUploadLimit();
     void WriteBack();
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU

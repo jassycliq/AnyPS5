@@ -553,24 +553,16 @@ void Imported(AgcDriver::VulkanDevice& device) {
     Settle(device, scene, "import (after)");
 }
 
-void SetSnapshotLimit(const char* mib) {
-#ifdef _WIN32
-    _putenv_s("APS5_DRAW_SNAPSHOT_MAX_MIB", mib);
-#else
-    setenv("APS5_DRAW_SNAPSHOT_MAX_MIB", mib, 1);
-#endif
-}
-
 void ClearTarget() {
     std::memset(Target->base, 0, TargetBytes);
 }
 
 void ReboundWithoutSnapshot(AgcDriver::VulkanDevice& device) {
-    SetSnapshotLimit("0");
+    AgcDriver::Graphics::ShaderResources::SetMaxDrawSnapshotBytes(0);
     auto& scene = NewScene();
     Build(device, scene);
     Settle(device, scene, "rebound without snapshot");
-    SetSnapshotLimit("64");
+    AgcDriver::Graphics::ShaderResources::SetMaxDrawSnapshotBytes(64 * 1024 * 1024);
     {
         std::lock_guard lock(GuestMemory::GpuMutex());
         AgcDriver::Graphics::ClearCachedTextures(device.Device());

@@ -568,6 +568,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         const auto windowSubmitWaits = SubmitWaits();
     #endif
         buffering.store(false, std::memory_order_relaxed);
+        if (windowClosedForTest != nullptr) windowClosedForTest();
     #ifdef _WIN32
         const auto windowAllocations = AllocationTotals();
         const auto windowTransfers = TransferredBytes();

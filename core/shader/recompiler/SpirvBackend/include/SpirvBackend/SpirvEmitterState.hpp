@@ -378,7 +378,6 @@ struct SpirvEmitterState {
     std::uint32_t tableMapVariable = 0;
     bool bindlessImages = false;
     bool reuseBindlessProbes = false;
-    bool sharedBindlessProbes = false;
     std::vector<SpirvTableImageVariable> bindlessImageVariables;
     std::uint32_t bindlessSamplerVariable = 0;
     std::uint32_t bindlessHeaderVariable = 0;
@@ -387,7 +386,6 @@ struct SpirvEmitterState {
     bool bindlessQuadUniform = false;
     bool bindlessHoistPlanned = false;
     std::unordered_map<const IrBlock*, const IrBlock*> bindlessDominators;
-    std::unordered_set<const IrBlock*> bindlessWriteBlocks;
     std::unordered_map<const IrBlock*, std::vector<const IrValue*>> bindlessHoistAt;
     std::map<std::vector<std::uint32_t>, std::vector<std::pair<const IrBlock*, SpirvBindlessProbe>>> bindlessHoisted;
     std::map<std::vector<std::uint32_t>, SpirvBindlessProbe> bindlessBlockProbes;

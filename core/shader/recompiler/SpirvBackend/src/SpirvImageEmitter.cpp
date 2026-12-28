@@ -4566,7 +4566,6 @@ SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& 
 }
 
 bool BindlessDominates(const SpirvEmitterState& state, const IrBlock* dominator, const IrBlock* block);
-bool BindlessWriteBetween(const SpirvEmitterState& state, const IrBlock* from, const IrBlock* to);
 
 SpirvBindlessProbe BindlessProbeFor(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
     auto& state = ctx.state;
@@ -4574,7 +4573,7 @@ SpirvBindlessProbe BindlessProbeFor(SpirvValueEmitContext& ctx, const IrValue& i
     const auto key = BindlessKeyOf(ctx, BindlessInputsOf(ctx, inst, memory));
     if (const auto found = state.bindlessHoisted.find(key); found != state.bindlessHoisted.end()) {
         for (const auto& [block, probe] : found->second) {
-            if (BindlessDominates(state, block, state.currentBlock) && !BindlessWriteBetween(state, block, state.currentBlock)) return probe;
+            if (BindlessDominates(state, block, state.currentBlock)) return probe;
         }
     }
     if (state.bindlessProbeBlock != state.currentBlock) {
@@ -4992,26 +4991,6 @@ bool BindlessDominates(const SpirvEmitterState& state, const IrBlock* dominator,
     return false;
 }
 
-bool BindlessWriteBetween(const SpirvEmitterState& state, const IrBlock* from, const IrBlock* to) {
-    const auto& writeBlocks = state.bindlessWriteBlocks;
-    if (writeBlocks.empty()) return false;
-    if (writeBlocks.contains(to)) return true;
-    std::vector<const IrBlock*> work;
-    std::unordered_set<const IrBlock*> visited{to};
-    for (const IrBlock* pred : to->Predecessors()) {
-        if (pred != from && visited.insert(pred).second) work.push_back(pred);
-    }
-    while (!work.empty()) {
-        const IrBlock* current = work.back();
-        work.pop_back();
-        if (writeBlocks.contains(current)) return true;
-        for (const IrBlock* pred : current->Predecessors()) {
-            if (pred != from && visited.insert(pred).second) work.push_back(pred);
-        }
-    }
-    return false;
-}
-
 void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
     auto& state = ctx.state;
     state.bindlessHoistPlanned = true;
@@ -5068,14 +5047,33 @@ void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
         const auto image = ImageOpcodeInfoOf(opcode).access;
         return buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || address == AddressAccess::Write || address == AddressAccess::Atomic || image == ImageAccess::Write || image == ImageAccess::Atomic || opcode == IrOpcode::Barrier;
     };
+    std::unordered_set<const IrBlock*> writeBlocks;
     for (const IrBlock* candidate : order) {
         for (const IrValue* inst : candidate->Instructions()) {
             if (writesGuestMemory(inst->Opcode())) {
-                state.bindlessWriteBlocks.insert(candidate);
+                writeBlocks.insert(candidate);
                 break;
             }
         }
     }
+    const auto hasWriteBetween = [&](const IrBlock* from, const IrBlock* to) {
+        if (writeBlocks.empty()) return false;
+        if (writeBlocks.contains(to)) return true;
+        std::vector<const IrBlock*> work;
+        std::unordered_set<const IrBlock*> visited{to};
+        for (const IrBlock* pred : to->Predecessors()) {
+            if (pred != from && visited.insert(pred).second) work.push_back(pred);
+        }
+        while (!work.empty()) {
+            const IrBlock* current = work.back();
+            work.pop_back();
+            if (writeBlocks.contains(current)) return true;
+            for (const IrBlock* pred : current->Predecessors()) {
+                if (pred != from && visited.insert(pred).second) work.push_back(pred);
+            }
+        }
+        return false;
+    };
     const auto& info = state.program.Info();
     const auto stage = state.program.Resources().stage;
     for (const IrBlock* block : order) {
@@ -5087,7 +5085,7 @@ void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
             const auto found = idom.find(target);
             target = found == idom.end() || found->second == target ? nullptr : found->second;
         }
-        if (target == nullptr || BindlessWriteBetween(state, target, block)) continue;
+        if (target == nullptr || hasWriteBetween(target, block)) continue;
         for (const IrValue* inst : block->Instructions()) {
             if (ImageOpcodeInfoOf(inst->Opcode()).access == ImageAccess::None) continue;
             const auto& memory = ctx.Memory(*inst);
@@ -5124,16 +5122,13 @@ void EmitBindlessEntryProbes(SpirvValueEmitContext& ctx) {
     auto& state = ctx.state;
     if (!state.bindlessImages || !state.reuseBindlessProbes) return;
     if (!state.bindlessHoistPlanned) PlanBindlessHoists(ctx);
-    if (state.sharedBindlessProbes && state.bindlessProbeBlock == state.currentBlock) {
-        for (const auto& [key, probe] : state.bindlessBlockProbes) state.bindlessHoisted[key].emplace_back(state.currentBlock, probe);
-    }
     const auto planned = state.bindlessHoistAt.find(state.currentBlock);
     if (planned == state.bindlessHoistAt.end()) return;
     for (const IrValue* inst : planned->second) {
         const auto& memory = ctx.Memory(*inst);
         const auto key = BindlessKeyOf(ctx, BindlessInputsOf(ctx, *inst, memory));
         auto& probes = state.bindlessHoisted[key];
-        if (std::any_of(probes.begin(), probes.end(), [&](const auto& probe) { return probe.first == state.currentBlock || (BindlessDominates(state, probe.first, state.currentBlock) && !BindlessWriteBetween(state, probe.first, state.currentBlock)); })) continue;
+        if (std::any_of(probes.begin(), probes.end(), [&](const auto& probe) { return BindlessDominates(state, probe.first, state.currentBlock); })) continue;
         probes.emplace_back(state.currentBlock, EmitBindlessProbe(ctx, *inst, memory));
     }
 }

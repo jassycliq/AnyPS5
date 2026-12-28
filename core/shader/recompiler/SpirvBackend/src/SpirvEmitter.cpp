@@ -359,9 +359,11 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks || state.requirements.gdsAtomicLocks) state.requirements.subgroupBallot = true;
     state.bindlessImages = target.bindlessImages && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     const auto& shader = program.Info();
-    state.reuseBindlessProbes = state.bindlessImages && !shader.bdaWrites &&
+    static const bool sharedProbes = std::getenv("APS5_NO_SHARED_BINDLESS_PROBES") == nullptr;
+    state.sharedBindlessProbes = state.bindlessImages && sharedProbes;
+    state.reuseBindlessProbes = state.bindlessImages && (sharedProbes || (!shader.bdaWrites &&
         std::ranges::none_of(shader.buffers, [](const auto& buffer) { return buffer.written || buffer.atomic; }) &&
-        std::ranges::none_of(shader.images, [](const auto& image) { return image.written || image.atomic; });
+        std::ranges::none_of(shader.images, [](const auto& image) { return image.written || image.atomic; })));
     const auto supports = [&](spv::Capability capability) { return std::ranges::find(target.supportedCapabilities, static_cast<std::uint32_t>(capability)) != target.supportedCapabilities.end(); };
     state.bindlessQuadUniform = state.bindlessImages && target.bindlessFragmentSubgroups && program.Resources().stage == IrShaderStage::Pixel && !HostSubgroupSingleLane(state) && supports(spv::CapabilityGroupNonUniformQuad) && supports(spv::CapabilityGroupNonUniformBallot);
     if (state.bindlessQuadUniform) {

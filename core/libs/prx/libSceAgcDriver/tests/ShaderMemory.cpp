@@ -9113,6 +9113,76 @@ void verifySplitWaterfallImageTable() {
     }
 }
 
+void verifySharedBindlessLookups() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(4096) static TableGuest guest;
+    guest.heap.fill(TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D));
+    FillTableSrt(guest, guest.heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    using Code = std::vector<std::uint32_t>;
+    const Code head(TableWholeCode.begin(), TableWholeCode.begin() + 12);
+    const Code first{0xf09c0f08u, 0x00450400u};
+    const Code second{0xf09c0f08u, 0x00450800u};
+    const Code storeFirst{0xe0700000u, 0x80070400u};
+    const Code storeSecond{0xe0700004u, 0x80070800u};
+    const Code skipTwoWords{0x7e100280u, 0xbf068010u, 0xbf850002u};
+    const Code loopHead{0xbe910380u};
+    const Code loopBackOverFive{0x80118111u, 0xbf0a1011u, 0xbf85fffbu};
+    const Code loopBackOverSeven{0x80118111u, 0xbf0a1011u, 0xbf85fff9u};
+    struct Case {
+        const char* name;
+        std::vector<Code> parts;
+        std::size_t today;
+        std::size_t shared;
+        bool loops;
+        bool inside;
+    };
+    const Case cases[]{
+        {"no write between two reads", {first, second, storeFirst, storeSecond}, 4u, 1u, false, false},
+        {"a write between two reads", {first, storeFirst, second, storeSecond}, 4u, 2u, false, false},
+        {"the second read in a branch", {first, skipTwoWords, second, storeFirst, storeSecond}, 4u, 1u, false, false},
+        {"a write in a branch before the second read", {first, skipTwoWords, storeFirst, second, storeSecond}, 4u, 2u, false, false},
+        {"a read in a loop", {loopHead, first, loopBackOverFive, storeFirst}, 2u, 1u, true, false},
+        {"a read and a write in a loop", {loopHead, first, storeFirst, loopBackOverSeven}, 2u, 1u, true, true},
+    };
+    std::uint64_t address = 0x3e000u;
+    for (const auto& test : cases) {
+        auto code = head;
+        for (const auto& part : test.parts) code.insert(code.end(), part.begin(), part.end());
+        code.push_back(0xbf810000u);
+        auto request = TableRequest(code, userData);
+        request.shader.codeAddress = address;
+        address += 0x1000u;
+        request.target.bindlessImages = true;
+        const auto compiled = CompileTable(request);
+        const std::string where = std::string("shared bindless lookups: ") + test.name + ": ";
+        require(compiled.result && compiled.result->bindlessHeap, (where + "not lowered to the bindless heap").c_str());
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+        static_cast<void>(ValidateAndOptimizeSpirv(compiled.result->spirv.Words(), request.target.vulkanVersion, request.target.spirvVersion));
+#endif
+        const auto words = compiled.result->spirv.Words();
+        std::set<std::uint32_t> probes;
+        std::size_t calls = 0;
+        std::size_t loop = 0;
+        std::size_t lastCall = 0;
+        for (std::size_t cursor = 5; cursor < words.size(); cursor += words[cursor] >> 16u) {
+            const auto opcode = words[cursor] & 0xffffu;
+            if (opcode == spv::OpName && std::string_view(reinterpret_cast<const char*>(&words[cursor + 2])).starts_with("bindless_probe")) probes.insert(words[cursor + 1]);
+            if (opcode == spv::OpFunction) loop = calls == 0u ? 0u : loop;
+            if (opcode == spv::OpLoopMerge) loop = cursor;
+            if (opcode != spv::OpFunctionCall || !probes.contains(words[cursor + 3])) continue;
+            ++calls;
+            lastCall = cursor;
+        }
+        const bool shares = std::getenv("APS5_NO_SHARED_BINDLESS_PROBES") == nullptr;
+        const auto expected = shares ? test.shared : test.today;
+        require(calls == expected, (where + std::to_string(calls) + " look-ups instead of " + std::to_string(expected)).c_str());
+        if (test.loops) require((loop < lastCall) == (test.inside || !shares), (where + "the look-up is on the wrong side of the loop's start").c_str());
+    }
+    std::cout << "shared bindless lookups passed\n";
+}
+
 void verifyBindlessHeapLowering() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -18265,6 +18335,7 @@ int main(int argc, char** argv) {
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
             verifyBindlessGcnHeapLowering();
+            verifySharedBindlessLookups();
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
@@ -18350,6 +18421,10 @@ int main(int argc, char** argv) {
             std::cout << "outlined regions passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-bindless-lookups") {
+            verifySharedBindlessLookups();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--descriptor-phis") {
             verifyDescriptorPhis();
             return 0;
@@ -18407,6 +18482,7 @@ int main(int argc, char** argv) {
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
         verifyBindlessGcnHeapLowering();
+        verifySharedBindlessLookups();
         verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();

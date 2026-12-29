@@ -6023,7 +6023,8 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
 }
 
 void ShaderResources::subscribeBuilt(std::span<const CompiledShader> shaders) {
-    if (!reusable || !EpochRevalidate() || std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr) return;
+    static const bool noFastRevalidate = std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr;
+    if (!reusable || !EpochRevalidate() || noFastRevalidate) return;
     subscribeIndex(shaders);
     if (writeSubscription == nullptr) return;
     const auto generation = GuestMemory::SubscriptionGeneration(*writeSubscription);
